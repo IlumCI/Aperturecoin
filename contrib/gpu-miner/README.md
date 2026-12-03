@@ -63,8 +63,37 @@ Verification status
 | CUDA device code, sm_75/80/86/90 | Compiles to cubins (clang 18 + CUDA 12.9 headers, `check_compile.sh`). The PTX contains `wmma.mma.sync…m16n16k16.s32.s8.s8.s32` and `dp4a.s32.s32`. |
 | Host link, including `aperture-sv2-miner -kernel=cuda` | Links against libcudart. Without a GPU it reports "no GPU device". |
 | Device math on the host | `HostCheck` passes. Deliberate bugs in Fold and in the BLAKE3 message permutation are caught. |
-| Kernels on a GPU | **Not run yet**: the development container has no GPU. Run `gpu_selftest` on a CUDA machine before mining with it. |
+| Kernels on a GPU | **Run and passed** on an NVIDIA GeForce RTX 3050 Laptop GPU (sm_86), CUDA 13.5, 2026-12-03. Every ticket of every path is bit-identical to the CPU reference at r = 8, 16 and 32, on both the portable and the tensor-core path, and `Search` picks the same ticket as the CPU. Measured on that device: portable 1,974,667 tickets/s (64.7 GMAC/s of ticket work), tensor-core 11,045,028 tickets/s (361.9 GMAC/s). The tensor-core path is 5.6x the portable path, which confirms that the ticket shape is not the bottleneck it was assumed to be at this scale. |
 | HIP | **Not compiled yet**: no ROCm toolchain was available. |
+
+The v1 proof of work has no GPU kernel
+--------------------------------------
+
+`contrib/gpu-miner` covers **v2 only**. ApertureMatMul v1
+(`doc/matmulpow.md`) has no device implementation, so v1 mining is CPU-only
+today. This is worth knowing before choosing a PoW for a launch, because the
+two shapes behave very differently on a tensor unit:
+
+- **v2's ticket shape is 32x32 tiles.** A tensor unit's setup cost does not
+  amortise over a matrix that small. GLaDOS measured the same effect on
+  kHeavyHash's 64x64 GF(16) step: WMMA int8 beat `dp4a` by only 3%
+  (`GLaDOS/design/xpu.md`).
+- **v1's shape is a 512x512x512 int8 GEMM** (about 1.3e8 MACs at n = 512),
+  which is large. On the device measured above, the v2 tensor-core path
+  reaches 361.9 GMAC/s, so v1's larger matrices should do at least as well.
+
+A v1 device kernel is tractable for a reason that a float GEMM is not: every
+entry of the product is at most `n * 128 * 128` in absolute value, which is
+2^23 at n = 512 - **256 times below the int32 maximum**. No partial sum can
+overflow, so integer addition is associative and commutative and the
+reduction order cannot change the result. The device product is therefore
+bit-identical to the CPU reference for any tiling, any split-K and any
+instruction mix, with no reduction order to pin.
+
+Implementing it needs device-side BLAKE3 for two cases the v2 kernel does not
+have: a long XOF for the two matrices (2*n*n bytes, 512 KB at n = 512) and a
+full tree hash for the product (4*n*n bytes, 1 MB). Both must match
+`src/crypto/blake3/blake3.c` exactly, including the chunk-stack merge rule.
 
 `check_compile.sh <cuda-root>` repeats the compile checks without nvcc or a
 GPU. The CUDA root can be assembled from the `nvidia-cuda-runtime-cu12`,

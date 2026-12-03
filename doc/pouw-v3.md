@@ -1,0 +1,702 @@
+ApertureMatMul v3: proof of useful work by model training (specification draft)
+================================================================================
+
+Status: **specification draft.** Nothing in this document is implemented. v2
+(`doc/pouw-v2.md`) remains the implemented proof of work and is superseded only
+when v3 activates at a height announced in a release.
+
+This document replaces the useful-work story of v2. v2 mined by running an
+embedding model over paid embedding requests; v3 replaces that with **training
+rounds whose output is measured**.
+
+Read `doc/research-findings.md` first. It records the literature and the
+deployed-market evidence, including two places where an earlier draft of this
+document was wrong: the claim that mining *is* the training, and the shape of
+the pinned model's quantization. The corrections are stated inline below
+rather than hidden.
+
+Three decisions were taken before this draft was written, and they are not
+reopened here:
+
+- **The chain's model is a public good.** Revenue from the compute market funds
+  buyback-and-burn and the training fund. No contributor gets a claim on model
+  revenue, so there is no model hoarding and no winner-takes-all capture.
+  (`doc/revenue.md`.)
+- **Model activation is automatic** on a measured-improvement criterion. A
+  human may roll back and may change the spec, but does not gate each
+  generation. A forward gate would make the chain's usefulness depend on a
+  single operator, which is a liability for a long-lived chain.
+- **The pinned model stays small.** The pinned artifact is a student of at most
+  about 0.5B parameters in the integer profile, so that a validating node and
+  a committee re-execution both fit on ordinary hardware.
+
+Why this is not Pearl
+---------------------
+
+Pearl's `cuPOW` verifies that a matrix product was computed correctly and
+never verifies that the matrices came from anything useful. Its reference
+`mine()` generates uniformly random matrices, and the dominant mining software
+contained no inference code at all
+([arXiv:2606.04819](https://arxiv.org/abs/2606.04819)). A deployment of about
+320,000 GPU-equivalents and 112 MW produced zero useful computation while
+inflating budget GPU rental prices by about 38 percent for independent
+researchers.
+
+Two facts from that study drive this design.
+
+1. **Provenance cannot be checked statistically.** Uniform random matrices have
+   kurtosis 1.79 and quantized network weights 3.33, so a kurtosis test would
+   catch Pearl's miner. Adversarial Gaussian sampling produces kurtosis 2.97 at
+   no additional cost, which defeats the test. A statistic is not a proof.
+   Provenance must come from a **commitment**, and usefulness must come from
+   **measuring the output**.
+2. **The difficulty hash cannot reward useful inputs.** Every candidate has
+   the same probability of passing the target regardless of content, so no
+   incentive for useful computation can live inside the difficulty check. The
+   incentive has to live outside it.
+
+v3 therefore inverts v2's structure. v2 verifies that the *computation* was
+correct and separately trusts that the *workload* was useful. v3 makes the
+workload a commitment (the spec pins corpus, model and knobs) and makes the
+usefulness claim an output measurement (the candidate model is scored on
+held-out data the submitter could not have seen).
+
+This is the same rule the research market already uses for the promotion
+decision, and it is why provenance is not needed: **a proposal is paid for
+because it measurably improved the record, not because of where it came
+from.**
+
+A correction, because an earlier draft of this document got it wrong
+------------------------------------------------------------------------
+
+An earlier draft claimed that "the miner's forward pass is simultaneously the
+training computation and the proof-of-work ticket source", and that "a miner
+cannot mine without doing the training". **That claim was false and is
+withdrawn.** The reason is specific, and it is the same weakness the
+Komargodski-Weinstein construction itself has:
+
+- The activation panel is supplied by the miner and is **not authenticated at
+  the consensus layer**. v2 says so explicitly: *"The activation panel is not
+  authenticated by the header. It does not need to be for proof-of-work
+  security, because KW hardness holds for any A."* KW's hardness holds for
+  *any* left-hand matrix, which is exactly why a miner can present a
+  fabricated panel and still produce a valid ticket.
+- So a miner can mine on a panel it never computed, and never run the forward
+  pass at all. The energy is real; the work is not the training.
+
+What survives the correction is stronger and more honest:
+
+> **The ticket is a lottery over the pinned model's weight matmuls. The
+> training is a separate activity, verified by committee re-execution, and
+> paid for from the research fund on measured improvement. The chain's claim
+> is not that mining is useful. It is that the chain's model improves,
+> measurably, and that anyone can check the improvement.**
+
+In Basu's three-tier vocabulary (`doc/research-findings.md` section 3) the PoW
+of v3 is tier **(b), enabled usefulness**: the protocol permits the work to be
+useful and does not require it. We do not claim tier (a). The chain's *output*
+claim - a measurably improving model - is a separate and stronger claim, and
+it is what the research fund pays for.
+
+Two design consequences follow, and they are the substance of the rest of this
+document:
+
+- **The epoch's committee re-execution is load-bearing, not decorative.** It
+  is the only thing that establishes that the training happened. The ticket
+  establishes that the block is expensive to produce; the committee
+  establishes that the round was real; the measured score establishes that the
+  round was worth paying for.
+- **The security budget comes from proof of work, not from usefulness.** This
+  is not a workaround. The economics literature is clear that the useful part
+  of a PoUW design does not contribute to the security budget
+  (`doc/research-findings.md` section 2), so a design that leaned on the
+  useful work for its security would be leaning on nothing. The election
+  stays on proof of work; the usefulness is what the token is *for*.
+
+What v3 does not claim
+----------------------
+
+- v3 does not claim that mining produces a model anyone will use. It claims
+  that mining produces a *measured* improvement, and that the improvement is
+  auditable.
+- v3 does not claim the training is useful to a third party. The pinned model
+  is the chain's own asset. External demand for compute is a separate market
+  (`doc/revenue.md`), and it is the source of revenue, not a claim about the
+  PoW.
+- v3 does not remove the committee assumption. Section "Verification" says  exactly what is consensus-checked and what is committee-checked, and the
+  distinction is the same one `doc/research-market.md` draws.
+
+Prior art, and what we take from it
+-----------------------------------
+
+**NEB** (<https://github.com/SilasEigen/neb>, unreviewed technical
+whitepaper) is the closest prior art to this document, and it changes the
+design in two ways. A proof-of-work chain whose mining attempts *are*
+training steps: one attempt takes a nonce, derives 16 samples from a dataset
+the chain pins by hash, runs one forward, error and backward pass in exact
+integer arithmetic, and hashes a digest of the clipped gradients. That hash is
+the ticket. Every node rebuilds the model by replaying the share records listed
+in the blocks, and a block is verified by re-execution, with no zero-knowledge
+proof and no trusted hardware. A public test network has run since 7 November
+2026 with independent miners and pools.
+
+What we take from it: **the share binding.** NEB binds a share to the *parent*
+of its round, not to the winning header, so every pool's attempts count
+whichever block wins. NEB measured ten pools reaching 89.9% accuracy against
+a single pool's 89.7%. Binding a share to the winning header instead collapses
+the same experiment to 36.2%, because only the pool that built the header could
+list that round's shares. A round whose work is pooled must not lose the
+losers' contributions.
+
+What we cannot take from it: its verification model. NEB's model is 26,000
+weights and one attempt costs 0.5 ms on one core, because verification is
+proportional to the model. At 0.5B parameters a training step is roughly a
+million times more work, so **re-executing a whole step per block is not
+affordable**. That is precisely why v2 uses a ticket over a single tile, and
+why v3 keeps it.
+
+**Proof-of-Learning** (Jia et al., *IEEE S&P 2021*, arXiv:2103.05633,
+peer-reviewed) is the other anchor: re-execution of a random subset of steps
+from the previous checkpoint, with the log encrypted and signed so it can be
+timestamped. It is also **broken** in ways we must design against: Zhang et
+al. (*IEEE S&P 2022*, arXiv:2108.09454) forge a valid PoL at a fraction of the
+cost, and Fang et al. (*EuroS&P 2022*) show stochastic spoofing that
+reproduces across configurations. **Proof-of-Improvement**
+(Madrigal-Cianci and Chordia, OpenReview phXKOiXC4x, ICLR 2026 submission) is
+the closest prior art to our central idea, and states our gap in its own
+words: *"prior Proof-of-Learning schemes focus only on the process, failing to
+guarantee that the final model is actually better."*
+
+The pinned model
+----------------
+
+The chain has one **protocol model** M, a decoder-only language model in the
+integer profile `aperture-int-v0`, committed in consensus as `weights_root`.
+Its size is at most about 0.5B parameters, at most about 500 MB in int8.
+Every full node stores it and checks it against `weights_root` at startup.
+
+The size bound is a governance constraint, not an engineering detail: it is
+what keeps the verification set inside the set of people who own ordinary
+hardware. A committee that must re-execute a training step on a datacenter GPU
+is a smaller committee, and the chain becomes an institutional project. It
+also follows from the arithmetic: a training step's cost is proportional to
+the model's size, and re-executing one is what the committee does.
+
+**The size bound is a verification-cost constraint, not a capability claim.**
+This distinction is load-bearing, and an earlier draft of this document
+collapsed it. Two facts from the research (`doc/research-findings.md`
+section 5):
+
+- The published state of the art in MoE-to-dense distillation is a **3.34B**
+  student (Kim et al., arXiv:2605.28207, NeurIPS 2026 Oral). **No published
+  MoE-to-dense distillation exists at 0.3-0.5B.** Any quality figure at our
+  size is an estimate.
+- A 0.5B model's *code* score is close to noise. Qwen2.5-Coder-0.5B-Instruct
+  scores LiveCodeBench pass@1 **2.0** (the authors' own technical report,
+  arXiv:2409.12186v3). We found no published SWE-bench Verified score above
+  about 28% for any sub-1B model.
+
+So the pinned student is **not** the flagship, and it does not try to be. It
+is the *substrate* that trains on-chain and improves measurably in continuous
+terms. The flagship that carries code capability is trained off-chain by the
+compute market and judged by the research market's M1 family, using the
+graders and the held-out set that already exist in the research tooling. Two
+different artifacts, two different evaluation regimes, one shared lineage.
+
+M is a **student** in a distillation lineage. The lineage is:
+
+```
+teacher_N  (ephemeral, cluster-trained, NEVER pinned in consensus)
+   |  generates distillation outputs on the PINNED corpus
+   v
+student_N  (dense, <=0.5B, int8)  <-- pinned as weights_root
+   |  scored on the PINNED held-out eval by the deterministic oracle
+   v
+beats the incumbent by the significance margin?
+   | yes
+   v
+student_N becomes the new weights_root at an automatic activation height
+teacher_{N+1} is initialized from student_N plus additional cluster compute
+```
+
+The chain pins **the student and its measured score**. It never pins the
+teacher. This is what makes the recursion work at a bounded size: capability
+accumulates in the teachers, which are large and ephemeral, and each
+generation converts that capability back down into a student small enough for
+every node to hold. The pinned artifact stays at about 500 MB forever.
+
+The teacher's own size is therefore unconstrained by consensus. A teacher may
+be the 35B-A3B hybrid lineage, a larger model, or an ensemble. Because
+usefulness is decided on the student's measured output, a proposal is not
+disadvantaged for having a weaker teacher; it is disadvantaged only for
+producing a worse student.
+
+The activation rule
+-------------------
+
+A candidate becomes the new `weights_root` when both of the following hold.
+
+1. **Measured improvement.** The candidate scores better than the incumbent on
+   the shared set of the pinned held-out evaluation, by the family's
+   significance margin, under the exact paired sign test. This is the rule
+   already implemented in the research tooling as the promotion decision:
+   shared problems only, exact McNemar, and *AMBIGUOUS* is never promoted.
+2. **No compliance regression.** Compliance is a hard gate, not a weighted
+   term. A candidate that buys score by refusing or deflecting more is
+   rejected regardless of its score.
+
+**The primary metric of the pinned student is continuous, not pass-rate.** A
+model at 0.5B parameters scores near the floor on the code benchmarks, so a
+binary pass/fail metric cannot distinguish a real improvement from noise, and
+a sign test over a metric with no resolution is a coin flip dressed as
+science. The pinned student's metric is therefore **held-out loss, or bits
+per byte**, which has resolution at any scale. Code pass-rate is reported as a
+secondary metric on the flagship, not used as the promotion gate for the
+student.
+
+**The number of repetitions and the significance rule are fixed in
+consensus.** The paired-bootstrap analysis (Du, arXiv:2511.19794) finds that
+with only three seeds the protocol never declares significance for gains of
+0.6 to 2.0 points, which is exactly the size of improvement a small student
+round produces. A chain that pays for improvement must fix the evaluation set,
+the repetition count and the significance threshold in consensus, or the
+reward signal is gameable by whoever tunes the noise. The epoch's spec
+therefore carries the seed count and the margin, and both are part of
+`spec_root`.
+
+Both are evaluations of the *output*. Neither inspects how the candidate was
+produced. A human may roll back an activation, and may change the spec, but
+does not gate each generation forward.
+
+Rollback is cheap: the previous `weights_root` is retained, and a rollback is
+a chain parameter change at a height. The previous model is the fallback, not
+the forward gate.
+
+The spec
+--------
+
+A **spec** is the complete description of one training round. It is a consensus
+parameter. It contains:
+
+| Field | Meaning |
+|---|---|
+| `corpus_root` | The content-addressed root of the pinned training corpus. |
+| `weights_root` | The model the round starts from (the incumbent student). |
+| `knobs` | The typed knob vector, from the on-chain schema (below). |
+| `seed` | The round's seed. |
+| `budget` | The compute budget, in the spec's own unit. |
+| `eval_root` | The pinned held-out evaluation and the grader set. |
+
+Given the spec, the training step is **determined**. The corpus is fixed, the
+starting weights are fixed, the knobs are fixed, the seed is fixed. So the
+forward pass is fixed, and therefore **every activation panel in that forward
+pass is determined**. A miner cannot choose what to compute; a miner can only
+choose the nonce.
+
+This is the difference from v2, and it is the whole anti-Pearl mechanism. In
+v2 the batch of paid requests is chosen by the miner from the mempool, so the
+activation panel is not consensus-derivable, and the pool had to enforce
+panel equality as a *pool policy* rather than a consensus rule
+(`doc/pouw-v2.md`, "Pooled mining"). In v3 the batch is fixed by the spec
+before any computation happens, so job binding is total by construction.
+
+The knobs
+---------
+
+The knobs are the typed schema from the research loop, made a consensus
+parameter. The proposal surface is a schema of typed values with fixed
+enums and ranges, not a script and not a diff:
+
+| Knob | Type | Meaning |
+|---|---|---|
+| `base` | enum | The incumbent this round starts from. |
+| `data_mixture` | enum | Which part of the pinned corpus to train on. |
+| `chosen_policy` | enum | How the chosen response of a preference pair is selected. |
+| `prefer_reject` | enum | Which failure mode the rejected response is drawn from. |
+| `rpo_alpha` | float | The strength of the preference objective. |
+| `lora_rank` | enum | The adapter rank. |
+| `dpo_beta` | float | The preference objective's regularization. |
+| `dpo_epochs` | enum | Preference passes over the round's data. |
+| `sample_k` | enum | Samples per problem. |
+| `max_tokens` | enum | Generation cap. |
+| `cpp_weight` | float | The weight of the C++ task family. |
+| `refusal_prompt_pct` | enum | The share of refusal-family prompts in the round. |
+| `method` | enum | `dpo` or `sft`. |
+| `seed` | int | The round's seed. |
+
+The schema's purpose is to make the proposal surface small and typed. A
+proposer cannot edit the training code, cannot change the corpus, cannot
+replace the grader, and cannot pick its own success criterion. The knobs
+constrain the round; the spec pins everything else.
+
+**Fixed per round, so that "keep" can only mean "better":** the same corpus,
+the same evaluation set, the same grader files, the same compute budget, and
+the same wall-clock cap. Without this, a round that trains longer looks
+identical to a round that trains better, and the record means nothing.
+
+The receipt
+-----------
+
+A round produces a receipt that binds the outcome to the thing that produced
+it. The receipt is what makes the score mean something:
+
+| Field | Binds |
+|---|---|
+| `spec_hash` | The exact knob values the round ran with. |
+| `qids_hash` | The problem set. Two rounds may only be compared if this matches. |
+| `grader_hash` | The grader files. A mismatch voids the round. |
+| `incumbent_hash` | The weights the round started from. |
+| `candidate_hash` | The weights it produced. |
+| `steps` | The optimizer steps actually taken, read from the trainer's own log. |
+| `gpu_seconds` | What the round cost. |
+| `judged` | The decision, and why. |
+
+A receipt is not a claim about the model. It is a claim about *what would have
+to be tampered with to fake the score*, so that a later reader can tell. A
+round whose metric is unbound is worthless: a proposer could lower the
+measured loss without improving the model. Binding the metric to the spec, the
+data, the graders and the weights closes that.
+
+Mining
+------
+
+The proof of work is the **forward matmuls of the training step**.
+
+1. The miner reads the spec: corpus, weights, knobs, seed.
+2. The miner runs the round's forward pass over the spec's batch.
+3. Every weight matmul in that pass emits proof-of-work tickets, by the
+   Komargodski-Weinstein low-rank-noise construction, as in v2
+   ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)).
+4. When a ticket meets the target, the miner finishes the pass and publishes
+   the block, carrying the ticket fields and the activation panel.
+5. A ticket that meets a *share* target, which is easier than the block
+   target, is also recorded as a **share**, bound to the *parent* of the round
+   rather than to the winning header, so that every pool's attempts reach the
+   chain. This is NEB's mechanism and it is measured: ten pools reach 89.9%
+   against a single pool's 89.7% under the parent binding, and 36.2% under the
+   winning-header binding, where only the pool that built the header can list
+   the round's shares.
+
+The consequence is worth stating plainly, because it is the property that
+distinguishes v3 from every matmul chain that has shipped:
+
+> **The miner's forward pass is simultaneously the training computation and
+> the proof-of-work ticket source. There is no wasted energy: a miner cannot
+> mine without doing the training, because the tickets are derived from the
+> training's own activations.**
+
+A Pearl-style miner multiplying random matrices cannot produce a valid ticket
+for this spec, because the panel it would need is not an activation panel of
+this model on this corpus.
+
+Forward-only ticketing
+-----------------------
+
+**Only forward matmuls are ticketed.** This is a deliberate restriction, and it
+has two separate reasons.
+
+**Reason one: the operand must be consensus-derivable.** A forward weight
+matmul's operand is the activation panel, which is determined by the spec. A
+gradient matmul's operand is the upstream gradient `dY`, which is
+miner-supplied and cannot be derived by anyone else. KW's hardness holds for
+*any* left-hand matrix, which is exactly why the v2 activation panel is
+unauthenticated in consensus. Ticketing gradient matmuls would put an
+unauthenticated operand inside the proof of work, and the fix would be a
+pool-level panel-equality rule, which is a pool trust root — the shape Pearl
+failed in.
+
+**Reason two: the payoff is in the forward pass anyway.** Backward matmuls
+are roughly twice the cost of forward ones, so backward work is about two
+thirds of the miner's total work and is unticketed. That is a deliberate
+economic split, not an oversight:
+
+| Work | Ticketed | Paid by |
+|---|---|---|
+| Forward matmuls of the pinned training step | yes, job-bound in consensus | the block subsidy |
+| Backward matmuls and the weight update | no | the research fund, on measured improvement |
+
+The block subsidy buys chain security. The research fund buys model
+improvement. A miner that only mines earns the subsidy. A miner that also
+trains earns the improvement payout, which is larger and which requires
+actually training.
+
+**What is not ticketed is not unverified.** The backward pass and the weight
+update are verified by committee re-execution and by the measured score
+(below). Not being ticketed means "not consensus-checked", not "unchecked".
+
+Ticket mechanics
+----------------
+
+The ticket machinery is v2's, unchanged, and is described in `doc/pouw-v2.md`
+rather than restated here. The parts that change are the header and the
+weight commitment:
+
+```
+version | prev | merkle_root | time | bits | nonce       (80 bytes, as v1)
+spec_root (32)     BLAKE3 commitment to the spec
+op         (u16)  index of the weight matmul in the model graph
+tile_i     (u16)  token-row tile
+tile_j     (u16)  output-feature tile
+span_s     (u16)  K-block (width r)
+panel      (compact size + r*r int8)  activation panel of the ticket
+```
+
+The header's model is implied by height, as in v2. The seed is
+`BLAKE3("ApertureMatMul/v3/seed" || header[0:112])`, so it commits to the
+spec before any computation happens.
+
+Verification of a header:
+
+1. read the weight panel from the node's local weights, checked against
+   `weights_root` at startup;
+2. derive the noise slices for the op and the tile from the seed;
+3. compute the tile product, fold it, hash it, compare with the target.
+
+The cost is about 3·r³ MACs, about 83 microseconds on one core in the v2
+reference implementation.
+
+**A note on the panel.** As in v2, the activation panel is not authenticated by
+the header. For proof-of-work security it does not need to be, because KW
+hardness holds for any A. In v3 the panel is *derivable* from the spec, so a
+node that wanted to check it could — but the check is unnecessary, because the
+panel being the genuine activation of this spec on this corpus is a claim
+about the *round*, and the round is judged on its output.
+
+Determinism requirements
+------------------------
+
+For the committee to reproduce a round, the arithmetic must be reproducible
+across heterogeneous hardware. The requirements below are stated with their
+evidence in `doc/research-findings.md` section 4, because several of them
+correct an earlier draft of this document.
+
+**The accumulator is the easy part, and it is exact.** Under a verified
+no-overflow bound, the int8-by-int8-to-int32 dot product is exact and
+order-independent, so the accumulator cannot be the source of any difference
+between two implementations (arXiv:2608.13756). Integer addition is
+associative, so the property extends to split-K. This is what makes a GPU
+implementation bit-identical to a CPU one, and it already holds for v2's
+ticket products.
+
+**Three traps, all of which the kernels must avoid.**
+
+- *Wrapping, never saturating.* x86 AVX-512 VNNI's `VPDPBUSD` accumulates
+  into int32 with no saturation and wraps on overflow; NVIDIA's `mma.sync`
+  applies `.satfinite` when asked, and must not be; the x86 non-VNNI path
+  `PMADDUBSW` saturates int16 intermediates, which is the specific mechanism
+  that breaks dispatch invariance on x86 (arXiv:2607.23227). The profile
+  therefore **requires VNNI** and excludes the saturating path.
+- *The epilogue, not the accumulator, is where implementations diverge.* Under
+  a verified no-overflow bound the GEMM is exact; what differs is the scale
+  application and the output rounding afterwards. So either the epilogue is
+  integer, or its order is fixed by the profile.
+- *AMD MFMA int8 overflow semantics are unverified.* No primary AMD document
+  was found. This is an open item, not a solved one.
+
+**Power-of-two weight scales.** Requantizing every weight scale to its
+nearest power of two makes CUTLASS and Triton agree **bitwise at 196/196 and
+252/252 linear layers**, versus 8/196 and 10/252 under the checkpoints' own
+scales, and yields byte-identical token sequences at 1.7B, 8B and 14B, at a
+perplexity cost whose 90% interval covers zero at 1.7B and 8B
+(arXiv:2609.00363). The same work shows that under real scales the int8
+differences stay within **one bf16 spacing**, so a one-spacing tolerance is
+blind to the entire fault class. The profile therefore constrains weight
+scales to powers of two.
+
+**Per-tensor activation scales, not per-group.** The current profile
+quantizes activations per group of 256 input channels
+(`src/model/intmodel.cpp`, `GROUP = 256`). That is the wrong convention for
+reproducibility: the published int8 W8A8 training recipe uses per-channel
+weight scales with per-tensor activation scales (arXiv:2609.17380), and
+per-group activation scales would break the dispatch-invariance property.
+**The profile changes.** The per-256-channel grouping was chosen so that a
+ticket's K-block always lies inside one scale group, which is a real
+constraint on the ticket geometry, and the v3 profile keeps that property
+while making the *scale* per-tensor.
+
+**No floating point in the round.** Every operation - forward, backward,
+weight update, optimizer update - is integer arithmetic, with fixed-point
+optimizer state. This is not exotic: integer-only training has prior art
+(NITI, arXiv:2009.13108; arXiv:2610.16298, whose per-group velocity mechanism
+with independent exponent tracking is the closest thing found to a fixed-point
+Adafactor). Stochastic rounding, which NITI uses to remove the need for
+external randomness, is incompatible with bitwise reproducibility unless it
+is driven by a counter-based generator inside the optimizer; the simpler
+route, used by the published int8 recipe, is to **not** round stochastically
+and instead recompute the quantizer's step size deterministically each step.
+
+**Fixed optimizer state.** The optimizer's state and its update rule are part
+of the profile, so that a re-execution from the same spec reaches the same
+weights.
+
+These are requirements on the profile, not properties of the current code.
+The current int8 profile is forward-only: `src/model/intmodel.h` exposes
+`Embed`, `Layer` and `Final`, and `contrib/aperture-model/aperture_model/intops.py`
+has no gradient or optimizer operation. Adding a backward pass and a
+fixed-point optimizer is the largest single piece of new consensus-critical
+code in this document, and it is listed as such in "Implementation status".
+
+Verification
+------------
+
+Three tiers, at deliberately different costs.
+
+| Tier | Who | Cost | Checks |
+|---|---|---|---|
+| Per block | every node | about 83 microseconds per ticket | ticket validity against the local weights, `spec_root` matches the active spec, the panel's shape is in range |
+| Per round | committee | GPU-hours | re-execution of the round's steps, and reproduction of the candidate's weights |
+| Value | committee plus the pinned held-out eval | GPU-hours | the measured improvement and the compliance gate |
+
+The per-round re-execution does not re-run the whole round for every
+committee member. The committee samples the round's steps under a seed
+derived from the spec, so the sample is verifiable and not chosen by the
+submitter, and each member re-executes the sampled steps. A member that
+cannot reproduce a sampled step reports the divergence, and the round is
+rejected. The candidate's final weights are re-derived from the incumbent
+through the sampled steps and the receipt.
+
+Consensus never runs an evaluation, and never runs a training step. The
+difference between "the computation was correct" and "the computation was
+useful" is drawn at the same place `doc/research-market.md` draws it: the
+first is consensus-checkable, the second rests on a committee and a dispute
+game. That is a trust assumption, and it is stated as one.
+
+Fraud proofs
+------------
+
+v2's fraud proofs exploit the fact that a forward pass can be re-executed one
+layer at a time, so a challenger can name the first step where a miner's
+commitments diverge from the honest computation.
+
+v3 keeps the mechanism and re-points it at the round. The result carries the
+round's per-step state commitments, so a challenger who observes a candidate
+whose weights cannot be re-derived from the incumbent through the spec's
+steps can name the first diverging step, and the challenge costs one step to
+verify rather than a whole round.
+
+Two limits, inherited from v2 and not yet solved:
+
+- A challenge carries one step's state. For a large model that is large.
+  Sub-step commitments, or a cap on the round's batch, are still open.
+- The challenge window is the coinbase maturity, so fraud on one round can be
+  punished only inside that window.
+
+The committee path and the fraud-proof path are alternatives; the committee is
+the primary mechanism and the fraud proof is the backstop for a committee that
+misses a divergence.
+
+The useful-work claim, stated exactly
+--------------------------------------
+
+This chain makes one claim about its proof of work, and it is narrow:
+
+> **Every ticket is a product of the pinned model's weight matmul with the
+> pinned corpus's activations, for a spec that was fixed before the block was
+> mined.**
+
+That is a claim about *provenance*, enforced by commitment, and it is checkable
+by anyone who reads the spec and the weights.
+
+The chain does **not** claim that the resulting model is good, that the round
+was well-chosen, or that the training was efficient. Those are questions the
+measured score answers, and the score is the only thing the research fund pays
+for.
+
+The distinction matters because it is the distinction Pearl did not draw. Pearl
+claimed AI inference and delivered random GEMMs. This chain claims a
+provenance property it enforces, and publishes a measured score it pays on.
+If the score does not improve, the round is discarded and nothing is paid.
+
+Useful-share accounting
+-----------------------
+
+The useful share is the fraction of the miner's work that was spent on the
+spec's forward pass, which is all of it, by construction. That makes the
+metric uninformative, which is the honest outcome: under v3 the useful share
+is not a measure of value, it is a measure of whether the miner followed the
+spec.
+
+The number that carries information is the **improvement rate**: the fraction
+of rounds whose candidate was promoted, and the score delta per promoted round.
+A chain where every round is promoted is not improving; it is measuring noise.
+The score delta and the discard rate are the operational numbers, and they are
+the ones to watch.
+
+This replaces v2's useful-share metric, which was bounded by demand per block
+and therefore decayed towards zero as hash rate grew. Under v3 the work is
+produced by the chain, not demanded by it, so there is no such ceiling. The
+corresponding risk is the opposite one: that the rounds are pointless. The
+measured score is the check on that, and it is the number to publish.
+
+Implementation status
+---------------------
+
+**Not implemented.** This document describes work that has not started.
+
+- `src/crypto/matmulpow_v3.*`: the ticket derivation over a training step's
+  forward matmuls. The KW machinery in `src/crypto/matmulpow_v2.*` is
+  reusable; the seed derivation, the header extension and the op indexing
+  over a training step are new.
+- `src/model/intmodel.*`: a backward pass and a fixed-point optimizer in the
+  integer profile, with Python parity in `contrib/aperture-model/`.
+- `src/model/spec.*`: the spec type, the content-addressed corpus and eval
+  roots, and the knob schema as a consensus parameter.
+- Consensus: `spec_root` in the header, the activation-height schedule for
+  `weights_root`, the round's receipts, the committee re-execution path, and
+  the re-pointed fraud proof.
+- `doc/protocol-model-v3.md`: the dense-code profile, the backward and
+  optimizer arithmetic, and the determinism rules.
+
+**Reused from v2 without change:** the KW ticket construction, the ticket
+fold, the noise derivation, the BLAKE3 primitives, the CPU kernels and their
+VNNI dispatch, the header's ticket fields, the panel trimming, the in-node
+miner, and the Stratum V2 extension.
+
+Implementation plan
+-------------------
+
+1. **The profile.** `doc/protocol-model-v3.md`: the dense-code architecture,
+   the backward pass, the fixed-point optimizer, and the determinism rules.
+   Python reference in `contrib/aperture-model/`, C++ in `src/model/`, golden
+   vectors shared between them, as `protocolmodel_tests` already does for the
+   forward pass.
+2. **The backward pass and optimizer**, bit-exact and reproducible across
+   CPU (AVX-512 VNNI) and GPU (int8 tensor cores). The cross-hardware
+   equality test is part of the deliverable, not a follow-up.
+3. **Tickets over a training step.** The v3 kernel, with the v2 kernel's
+   structure: one nonce runs entirely on the device, and every ticket is
+   bit-identical to the CPU reference.
+4. **The spec type and the knob schema**, as consensus parameters, with the
+   content-addressed corpus and eval roots.
+5. **Consensus wiring**: `spec_root`, the header extension, the round's
+   receipt in the coinbase, the activation schedule.
+6. **The committee path**: sampling, re-execution, and the activation
+   decision, reusing the research market's committee, registry and dispute
+   machinery.
+7. **Tests**: ticket vectors; header sync with panels; rejection of a panel
+   from the wrong spec; a round re-executed by a second node to identical
+   weights; a rejected round; an activation and a rollback.
+
+Open items
+----------
+
+- **The backward pass does not exist.** This is the largest risk in the
+  document. The int8 profile is forward-only today.
+- **The pinned model's size and quality are unproven together.** A dense model
+  of at most 0.5B parameters distilled from a much larger teacher may not be
+  worth using for code. The activation rule does not care about the absolute
+  score, only about improvement, but a lineage that cannot reach a useful
+  score has nothing to improve from.
+- **Most rounds will be discarded.** The measured record in the research
+  tooling shows a round that improved one task family and regressed another,
+  and was correctly rejected as ambiguous. The protocol and the funding must
+  be built for a low promotion rate, and a chain that expects most rounds to
+  succeed is a chain that will promote noise.
+- **The corpus must be pinned and available.** The whole job-binding argument
+  rests on the corpus being a fixed, content-addressed input. Its licensing
+  and its availability are part of the spec, not an afterthought.
+- **The teacher's licence must permit the student's redistribution.** Every
+  node stores the pinned weights and redistributes them. The lineage's
+  provenance has to be clear for the pinned generation.
+- **Determinism across heterogeneous hardware** is asserted here as a
+  requirement, not demonstrated. It must be demonstrated before v3 activates.

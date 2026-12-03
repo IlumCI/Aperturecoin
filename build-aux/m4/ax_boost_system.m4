@@ -108,7 +108,31 @@ AC_DEFUN([AX_BOOST_SYSTEM],
 
             fi
             if test "x$ax_lib" = "x"; then
-                AC_MSG_ERROR(Could not find a version of the Boost::System library!)
+                # Boost.System became header-only in Boost 1.69; the library was
+                # removed in later releases. When the header alone is enough
+                # there is nothing to link against, and requiring a library
+                # that no longer exists makes configure fail on a current
+                # distro. Fall back to the header-only case, which is what
+                # every Boost 1.69+ user has.
+                AC_MSG_CHECKING([whether boost::system is header-only])
+                AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+                    #include <boost/system/error_code.hpp>
+                    #include <boost/system/system_error.hpp>
+                ]],[[
+                    boost::system::error_code ec;
+                    (void)ec;
+                ]])],
+                [ax_cv_boost_system_header_only=yes],
+                [ax_cv_boost_system_header_only=no])
+                AC_MSG_RESULT([$ax_cv_boost_system_header_only])
+                if test "x$ax_cv_boost_system_header_only" = "xyes"; then
+                    BOOST_SYSTEM_LIB=""
+                    AC_SUBST(BOOST_SYSTEM_LIB)
+                    link_system="yes"
+                    AC_DEFINE(HAVE_BOOST_SYSTEM_HEADER_ONLY,,[define if boost::system is available header-only])
+                else
+                    AC_MSG_ERROR(Could not find a version of the Boost::System library!)
+                fi
             fi
 			if test "x$link_system" = "xno"; then
 				AC_MSG_ERROR(Could not link against $ax_lib !)
