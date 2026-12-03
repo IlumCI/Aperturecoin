@@ -1,5 +1,10 @@
-aperture-gpu: GPU kernels for ApertureMatMul v2
-===============================================
+aperture-gpu: GPU kernels for ApertureMatMul v1 and v2
+======================================================
+
+GPU mining for the ApertureMatMul proofs of work: v2
+(`doc/pouw-v2.md`), the proof of useful work, and v1 (`doc/matmulpow.md`),
+the production proof of work. The v1 kernel is described at the end of this
+file.
 
 GPU mining for the v2 proof of useful work (`doc/pouw-v2.md`). One nonce runs
 entirely on the device, for each weight matmul of the protocol model's forward
@@ -66,21 +71,21 @@ Verification status
 | Kernels on a GPU | **Run and passed** on an NVIDIA GeForce RTX 3050 Laptop GPU (sm_86), CUDA 13.5, 2026-12-03. Every ticket of every path is bit-identical to the CPU reference at r = 8, 16 and 32, on both the portable and the tensor-core path, and `Search` picks the same ticket as the CPU. Measured on that device: portable 1,974,667 tickets/s (64.7 GMAC/s of ticket work), tensor-core 11,045,028 tickets/s (361.9 GMAC/s). The tensor-core path is 5.6x the portable path, which confirms that the ticket shape is not the bottleneck it was assumed to be at this scale. |
 | HIP | **Not compiled yet**: no ROCm toolchain was available. |
 
-The v1 proof of work has no GPU kernel
---------------------------------------
+The v1 proof of work has a GPU kernel
+------------------------------------------
 
-`contrib/gpu-miner` covers **v2 only**. ApertureMatMul v1
-(`doc/matmulpow.md`) has no device implementation, so v1 mining is CPU-only
-today. This is worth knowing before choosing a PoW for a launch, because the
-two shapes behave very differently on a tensor unit:
+`contrib/gpu-miner` covers **v2 and v1**. ApertureMatMul v1
+(`doc/matmulpow.md`) has a device implementation
+(`src/aperture_gpu_v1.cu`): one nonce runs entirely on the device, in four
+launches.
 
-- **v2's ticket shape is 32x32 tiles.** A tensor unit's setup cost does not
-  amortise over a matrix that small. GLaDOS measured the same effect on
-  kHeavyHash's 64x64 GF(16) step: WMMA int8 beat `dp4a` by only 3%
-  (`GLaDOS/design/xpu.md`).
-- **v1's shape is a 512x512x512 int8 GEMM** (about 1.3e8 MACs at n = 512),
-  which is large. On the device measured above, the v2 tensor-core path
-  reaches 361.9 GMAC/s, so v1's larger matrices should do at least as well.
+1. **Matrices.** The BLAKE3 XOF of `"ApertureMatMul/v1" || header` gives the
+   two n x n int8 matrices; one thread per 64-byte block of the stream.
+2. **Product.** `C = A * B` with an int8 GEMM and int32 accumulation
+   (`dp4a` dot products, CUDA sm_61+ and HIP).
+3. **Tree.** The product's chunk chaining values, one thread per chunk.
+4. **Hash.** The tree's merge levels, the digest, and the proof-of-work hash
+   against the target.
 
 A v1 device kernel is tractable for a reason that a float GEMM is not: every
 entry of the product is at most `n * 128 * 128` in absolute value, which is
@@ -90,12 +95,49 @@ reduction order cannot change the result. The device product is therefore
 bit-identical to the CPU reference for any tiling, any split-K and any
 instruction mix, with no reduction order to pin.
 
-Implementing it needs device-side BLAKE3 for two cases the v2 kernel does not
-have: a long XOF for the two matrices (2*n*n bytes, 512 KB at n = 512) and a
-full tree hash for the product (4*n*n bytes, 1 MB). Both must match
-`src/crypto/blake3/blake3.c` exactly, including the chunk-stack merge rule.
+The device's BLAKE3 - the long XOF and the full tree hash, which the v2
+kernel does not have - lives in `src/aperture_gpu_v1_b3.h` and is shared with
+the host check, so there is one implementation and it is the one the device
+runs. Two things keep it honest:
+
+- Only two constants are transcribed: the initialisation vector and the
+  message permutation. The reference's seven-row message schedule is *not*
+  transcribed; it is derived from the permutation, because the second row is
+  the permutation and the later rows are the permutation applied again.
+- The host check compares the compression against the reference's own portable
+  implementation over randomised inputs (every block length, counter and flag
+  combination), the tree against the reference library at 52 lengths, the XOF
+  against the reference library, and the whole proof-of-work hash against
+  `src/crypto/matmulpow.cpp` at n = 32 and n = 512.
+
+The tree is the reference's left-complete tree, but it is not built by
+recursion: merging adjacent pairs level by level and carrying an odd leftover
+up unchanged produces the same tree, and the level is one function that the
+host check and the device both call.
+
+```
+cmake -S contrib/gpu-miner -B build-gpu -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-gpu
+build-gpu/aperture_gpu_v1_hostcheck   # no GPU needed
+build-gpu/aperture_gpu_v1_selftest    # needs a GPU
+```
+
+`aperture_gpu_v1_selftest` checks the device's proof-of-work hash against the
+node's CPU reference at n = 16, 32, 64, 128 and 512, checks that the target
+comparison finds and misses the same hashes the CPU does, and reports the
+throughput against the CPU. Exit codes: 0 passed, 1 mismatch, 77 no GPU.
+
+Measured on an RTX 3050 Laptop (sm_86), CUDA 13.5, 2026-12-03: the device's
+hash is bit-identical to the node's reference at every dimension, and the
+device is **37x** the optimised CPU at n = 512 (2,951 hashes/s = 0.339 ms per
+nonce, against 78.9 hashes/s = 12.67 ms per nonce). The phase times are XOF
+0.104 ms, transpose 0.008 ms, GEMM 0.090 ms, chunk chaining values 0.097 ms,
+tree 0.033 ms - so on the device it is the **BLAKE3, not the GEMM**, that
+costs the time, and the next step for a faster kernel is a 4-way 32-bit SIMD
+compression rather than an int8 tensor-core GEMM.
 
 `check_compile.sh <cuda-root>` repeats the compile checks without nvcc or a
 GPU. The CUDA root can be assembled from the `nvidia-cuda-runtime-cu12`,
 `nvidia-cuda-nvcc-cu12`, `nvidia-curand-cu12` and `nvidia-cuda-cccl-cu12`
 wheels, plus `fatbinary` from conda-forge's `cuda-nvcc-tools`.
+

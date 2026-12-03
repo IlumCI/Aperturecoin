@@ -6,7 +6,9 @@
 #define APERTURE_GPU_V1_H
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 /**
  * GPU backend for ApertureMatMul v1 mining (doc/matmulpow.md).
@@ -14,13 +16,13 @@
  * The v1 proof of work is:
  *
  *   S      = BLAKE3-XOF("ApertureMatMul/v1" || header, 2*n*n bytes)
- *   A, B   = the two n x n int8 matrices inside S
+ *   A, B   = S[0:n*n], S[n*n:2*n*n] as row-major int8 n x n matrices
  *   C      = A * B, exact integer product with int32 accumulation
  *   digest = BLAKE3(C serialized row-major as int32 little-endian)
  *   pow    = BLAKE3(header || digest)
  *
- * One nonce runs entirely on the device: the XOF, the GEMM, and the hash of
- * the product.
+ * One nonce runs entirely on the device: the XOF, the GEMM, the tree hash of
+ * the product, and the final hash.
  *
  * Why this is bit-exact with the CPU reference
  * ---------------------------------------------
@@ -34,6 +36,12 @@
  *
  * That is the property a floating-point GEMM does not have, and it is why a
  * v1 device kernel is tractable.
+ *
+ * The BLAKE3 side has the same property, but it is established rather than
+ * assumed: the tree hash and the compression live in
+ * contrib/gpu-miner/src/aperture_gpu_v1_b3.h, which the host check includes
+ * too, and the host check compares them against the reference BLAKE3
+ * implementation byte for byte.
  */
 namespace aperture_gpu_v1 {
 
@@ -55,16 +63,21 @@ public:
     Miner(const Miner&) = delete;
     Miner& operator=(const Miner&) = delete;
 
-    /** Enables the int8 tensor-core path; requires n a multiple of 16 and sm_72+. */
-    void SetTensorCores(bool enabled) { m_tensor_cores = enabled; }
-
-    /** Runs one nonce's hash on the device. out_digest receives the digest of the product. */
-    bool Hash(const unsigned char header[80], unsigned char out_digest[32]);
+    /**
+     * Runs one nonce's hash on the device.
+     *
+     * out_pow receives the 32-byte proof-of-work hash, which is what the node
+     * compares against the target.
+     */
+    bool Hash(const unsigned char header[80], unsigned char out_pow[32]);
 
     /**
      * Runs one nonce and compares the proof-of-work hash with the target.
-     * found is set when the hash is at or below the target. The target is the
-     * 32-byte little-endian value the node compares against.
+     *
+     * The target is the 32-byte little-endian form the node compares against,
+     * that is arith_uint256's own byte order (see ArithToUint256).
+     *
+     * found is set when the hash is at or below the target.
      */
     bool HashAndCheck(const unsigned char header[80], const unsigned char target[32], bool& found);
 
@@ -72,13 +85,19 @@ public:
     const unsigned char* LastPoWHash() const { return m_last_pow; }
 
 private:
-    bool m_tensor_cores{false};
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
     unsigned char m_last_pow[32]{};
+
+    /** Runs one nonce on the device; see Hash. */
+    bool RunNonce(const unsigned char header[80], const unsigned char* target, bool have_target);
 };
 
 /**
- * Runs the device's BLAKE3 and GEMM math on the host against the consensus
- * reference, so the check runs on any machine with no GPU present.
+ * Reports where the device math is checked against the consensus reference.
+ *
+ * The comparison itself lives in contrib/gpu-miner/src/aperture_gpu_v1_checks.h
+ * and is run by the aperture_gpu_v1_hostcheck binary, which needs no GPU.
  */
 bool DeviceMathCheck(std::string& report);
 

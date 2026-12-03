@@ -14,6 +14,7 @@ get_filename_component(APERTURE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE
 if(APERTURE_GPU_HIP)
   enable_language(HIP)
   set_source_files_properties(src/aperture_gpu.cu PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(src/aperture_gpu_v1.cu PROPERTIES LANGUAGE HIP)
 else()
   enable_language(CUDA)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -40,7 +41,36 @@ target_link_libraries(aperture_gpu PUBLIC aperture_blake3)
 
 add_executable(gpu_selftest src/gpu_selftest.cpp)
 target_link_libraries(gpu_selftest aperture_gpu)
+
+# The ApertureMatMul v1 kernel: the production proof of work.
+#
+# The BLAKE3 and the tree hash live in src/aperture_gpu_v1_b3.h, which the
+# device kernel and the host check share, so the check below tests the code
+# the device runs.
+add_library(aperture_gpu_v1 STATIC
+  src/aperture_gpu_v1.cu
+  ${APERTURE_SRC}/src/crypto/matmulpow.cpp
+)
+target_include_directories(aperture_gpu_v1 PUBLIC src ${APERTURE_SRC}/src)
+target_link_libraries(aperture_gpu_v1 PUBLIC aperture_blake3)
+
+# The host check: the device math against the consensus reference, no GPU
+# needed.
+add_executable(aperture_gpu_v1_hostcheck
+  src/aperture_gpu_v1_hostcheck.cpp
+  src/aperture_gpu_v1_refportable.c
+  ${APERTURE_SRC}/src/crypto/matmulpow.cpp
+)
+target_include_directories(aperture_gpu_v1_hostcheck PRIVATE src ${APERTURE_SRC}/src)
+target_link_libraries(aperture_gpu_v1_hostcheck aperture_blake3)
+
+# The device check: the device's hash against the node's reference, and the
+# throughput against it.
+add_executable(aperture_gpu_v1_selftest src/aperture_gpu_v1_selftest.cpp)
+target_link_libraries(aperture_gpu_v1_selftest aperture_gpu_v1)
+
 if(NOT APERTURE_GPU_HIP)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(aperture_gpu PUBLIC CUDA::cudart)
+  target_link_libraries(aperture_gpu_v1 PUBLIC CUDA::cudart)
 endif()
