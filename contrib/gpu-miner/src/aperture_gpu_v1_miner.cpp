@@ -100,8 +100,28 @@ public:
         m_auth = "Basic " + Base64(user + ":" + password);
     }
 
-    /** Call a method and return the "result" field. */
+    /**
+     * Call a method and return the "result" field.
+     *
+     * A node that is restarting answers with a connection error rather than a
+     * refusal, so the call is retried a few times before the miner gives up.
+     */
     UniValue Call(const char* method, const UniValue& params)
+    {
+        std::string last;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            try {
+                return CallOnce(method, params);
+            } catch (const std::exception& e) {
+                last = e.what();
+                std::this_thread::sleep_for(std::chrono::milliseconds(500 * (attempt + 1)));
+            }
+        }
+        throw std::runtime_error(std::string("the node did not answer ") + method + ": " + last);
+    }
+
+private:
+    UniValue CallOnce(const char* method, const UniValue& params)
     {
         UniValue request(UniValue::VOBJ);
         request.pushKV("jsonrpc", "1.0");
@@ -122,7 +142,6 @@ public:
         return parsed["result"];
     }
 
-private:
     std::string Post(const std::string& body)
     {
         addrinfo hints{};
@@ -489,7 +508,9 @@ int main(int argc, char** argv)
         }
 
         int found_blocks = 0;
+        int submitted = 0;
         uint64_t hashes = 0;
+        double last_report = 0;
         const auto started = std::chrono::steady_clock::now();
 
         for (;;) {
@@ -519,6 +540,14 @@ int main(int argc, char** argv)
                 ++hashes;
                 if (!HashUnderTarget(pow, t.target)) continue;
 
+                // The tip may have moved while the nonce was being searched;
+                // a block on the old tip would only be rejected.
+                const UniValue tip = rpc.Call("getbestblockhash", UniValue(UniValue::VARR));
+                if (tip.get_str() != t.prev.GetHex()) {
+                    std::printf("the tip moved while mining; the solution is stale\n");
+                    break;
+                }
+
                 const std::string block = BuildBlock(header, coinbase, t);
                 UniValue submit_params(UniValue::VARR);
                 submit_params.push_back(block);
@@ -526,20 +555,28 @@ int main(int argc, char** argv)
                 const std::string verdict = result.isNull() ? "accepted" : result.get_str();
                 std::printf("found block %s at height %u, nonce %u (%s)\n", t.prev.GetHex().c_str(), t.height, nonce,
                             verdict.c_str());
-                ++found_blocks;
+                if (verdict == "accepted") ++found_blocks;
+                ++submitted;
                 if (opt.max_blocks > 0 && found_blocks >= opt.max_blocks) break;
                 break;  // a new template for the next block
             }
 
             if (opt.max_blocks > 0 && found_blocks >= opt.max_blocks) break;
 
+            // The rate is reported every half minute, not every block: at the
+            // real difficulty a block takes hours, and the RPC round trips
+            // dominate on regtest.
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-            std::printf("hashes %llu (%.1f/s)\n", static_cast<unsigned long long>(hashes), hashes / seconds);
+            if (seconds - last_report >= 30) {
+                last_report = seconds;
+                std::printf("%d block(s) accepted, %llu hashes (%.1f hashes/s)\n", found_blocks,
+                            static_cast<unsigned long long>(hashes), hashes / seconds);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        std::printf("%d block(s), %llu hashes in %.1f s (%.1f hashes/s)\n", found_blocks,
+        std::printf("%d block(s) accepted, %d submitted, %llu hashes in %.1f s (%.1f hashes/s)\n", found_blocks, submitted,
                     static_cast<unsigned long long>(hashes), seconds, hashes / seconds);
         return 0;
     } catch (const std::exception& e) {
