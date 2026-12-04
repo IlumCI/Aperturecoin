@@ -74,6 +74,14 @@ The context-free checks are in `CheckTransaction`; the rest are in
 
 These rules are active from genesis on every network.
 
+The token layer is permissionless and stays that way. Anyone may create a
+category for anything: an agent, a model built on the chain's protocol model,
+or a token nobody wants. Nothing here enforces usefulness, and no rule
+should: the emphasis is carried by affordances, not by gates. A token that
+binds a model can *prove* it - the commitment can carry the 32-byte model id,
+which anyone can check against the pinned model and its lineage - without
+anyone being stopped from minting something else.
+
 RPC
 ---
 

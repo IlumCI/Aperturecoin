@@ -124,6 +124,60 @@ Two bounds on the provider's payment are enforced without any cooperation:
 - the *consensus* rule on fungible tokens requires the payment not to exceed
   the escrow, so a provider cannot take more than the buyer escrowed.
 
+The redemption: providers are paid in SCIENCE
+----------------------------------------------
+
+The credit is the buyer's money and the token is the provider's money, so
+somebody has to convert between them. The chain's treasury does, and it does
+it with the machinery this document already uses.
+
+A redemption is a batch auction whose commodity is the *credit category*:
+
+- the **reserve** (the treasury) posts a buy order: it escrows SCIENCE and
+  receives credits;
+- the **provider** posts a sell order: it escrows the credits it earned and
+  receives SCIENCE.
+
+The settlement moves the two assets the other way round - the credits go to
+the reserve, the SCIENCE goes to the provider - at one clearing price, which
+is the exchange rate. Nothing new is needed for it: these are the ordinary
+orders of `doc/batch-auctions.md` with the credit category instead of the
+token category.
+
+That makes the loop this:
+
+```
+renters  --credits-->  the market  --redemption-->  providers (in SCIENCE)
+   |  dollars              |  credits retired at the reserve
+   v                       v
+ the treasury         the reserve: the burned SCIENCE
+```
+
+The market's margin is the spread between the job's price and the redemption's
+rate, and it is spent on the chain's own rounds - the collective's money buys
+the collective's compute.
+
+Two things this raises, and they are the economics rather than the code:
+
+- **Is the burn a destruction or a lock?** The slice built it as a
+  destruction: the minting covenant requires the mint to burn SCIENCE to a
+  provably unspendable output, so the burned SCIENCE is gone. But then the
+  reserve has no SCIENCE to redeem against, and the reserve has to be funded
+  from somewhere else. If the burn instead *locks* the SCIENCE in the
+  reserve's order, the reserve is self-funding and every credit is backed on
+  chain; the cost is that the reserve's order has to be a fixed script for
+  the minting covenant to be able to pin it, which means a fixed exchange
+  rate rather than a discovered one. **The recommendation is the lock**: it
+  is the only version where "every credit in circulation is backed by burned
+  SCIENCE" is true rather than aspirational, and a fixed rate is what a
+  stablecoin is.
+- **Who stands behind the dollar?** The on-chain floor is the reserve, in
+  SCIENCE. The dollar value is the treasury's promise, which is a real credit
+  risk taken by the party that also runs the model. That is the price of a
+  semi-decentralised chain with a trusted core, and it should be stated
+  rather than smoothed over (`doc/revenue.md`, "Who is on the hook for the
+  credit").
+
 What this slice does not do
 ---------------------------
 
@@ -133,14 +187,16 @@ What this slice does not do
   does not extend to summing over several providers. The multi-provider case
   is the next piece of the market, and it wants the order's escrow split into
   one escrow per provider.
-- **The peg.** The credit is a token category with a protocol-defined burn
-  ratio; what keeps it at a dollar is a market mechanism that is not decided
-  yet (`doc/revenue.md`, "Open items").
+- **The peg and the redemption.** The mechanism is decided
+  (`doc/revenue.md`, "Who is on the hook for the credit"): the treasury issues
+  the credit, the reserve of burned SCIENCE is the on-chain floor, and a
+  redemption converts credits into SCIENCE. What is not decided is whether
+  the burn destroys the SCIENCE or locks it in the reserve, and whether the
+  redemption's rate is fixed or discovered - see "The redemption" above.
 - **Revenue routing.** Market revenue to buyback-and-burn and to the training
-  fund is a chain-level policy decision, and the providers here are paid in
-  credits rather than in SCIENCE. The plan's "providers receive SCIENCE, from
-  the burned pool" needs a redemption path from the credits to the burned
-  SCIENCE, which is the same open item as the peg.
+  fund is a chain-level policy decision. The revenue is the credits the
+  reserve retires, and the spending side is the chain's own rounds, which
+  would pay their providers in credits.
 - **Sampling and slashing.** The acceptance test is enforced by the buyer's own
   re-execution, which is enough for a market where the buyer is the verifier.
   A committee that re-executes a random fraction of jobs, and the slashing

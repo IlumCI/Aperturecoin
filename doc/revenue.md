@@ -130,6 +130,54 @@ This is the pattern that Render converged on and that the peer-reviewed
 tokenomics review names as *fiat-denominated pricing rails*. We should adopt
 it deliberately rather than rediscover it.
 
+#### Who is on the hook for the credit
+
+The chain is **semi-decentralised**: the market is open to anyone (anyone may
+create a token category, anyone may post an order, anyone may mine), while
+the model work and the chain's own treasury are operated by one party. The
+credit is where that shows, and it decides the shape of the money.
+
+The renter's dollars have to become credits somehow, and the answer is that
+**the issuer does it**: the chain's treasury issues credits against a burn of
+SCIENCE, and the burned SCIENCE is the reserve. So:
+
+- **The on-chain floor.** A credit redeems for SCIENCE out of the reserve, at
+  the protocol's ratio. The redeemer's floor is the reserve, not the issuer's
+  promise, and the reserve grows with every mint.
+- **The dollar peg is the issuer's promise.** The issuer holds the fiat and
+  stands behind the credit's dollar value; that is a real credit risk, taken
+  deliberately, by the party that is already trusted with the model.
+- **Providers are paid in SCIENCE** out of the reserve, so the provider is the
+  one who carries the token's volatility - which is the point: the buyer is
+  insulated and the provider is the token's counterparty.
+
+This is the one place where the design is *not* neutral, and it should be
+stated rather than smoothed over: the credit's dollar peg is a promise by the
+issuer, and the issuer is the party that also runs the model. The mitigations
+are the same ones the rest of the design uses: the reserve is on chain and
+redeemable, the burn is enforced by a covenant rather than by policy, and the
+chain's own spending of the revenue is bounded by the research fund's
+disbursement limits.
+
+#### The circulation of a credit
+
+A credit is minted against a burn and retired against a delivery, so the
+reserve's backing does not drain as the market runs:
+
+```
+renters  --credits-->  the market  --SCIENCE-->  providers
+   |                        |
+   | dollars                | credits retired here
+   v                        v
+ the issuer            the reserve (the burned SCIENCE)
+```
+
+The market's revenue is the credits it retires, and it is spent on the
+chain's own rounds - the collective's money buys the collective's compute.
+That is the loop the whole design turns on, and it is why the peg is worth
+anything: the credit is not a promise about the future, it is a claim on work
+that has already been done.
+
 ### The receipt
 
 A receipt is what makes the market a market rather than a marketplace of
@@ -255,9 +303,11 @@ Open items
 - **Does anyone buy?** The evidence says the buyers who pay are enterprises
   with a problem to solve, not the sector's own participants. Finding them is
   a business task, not a protocol task, and no protocol fixes it.
-- **The credit category's peg** needs a mechanism. If the peg is
-  issuer-backed, there is an issuer. If it is algorithmic, it is a stablecoin
-  design with its own risk, and it is not our problem to solve badly.
+- **The credit category's peg** now has a mechanism: the issuer (the chain's
+  treasury) stands behind the dollar value, and the burned reserve is the
+  on-chain floor (see "Who is on the hook for the credit"). What is left is
+  the issuer's own credit risk and the ratio at which the reserve redeems,
+  which is a governance parameter rather than a design question.
 - **Verification cost for a training job** is a committee re-execution, which
   is GPU-hours. If a job costs less to run than to check, the market does not
   clear. Jobs need to be big enough that checking is worth it, or the

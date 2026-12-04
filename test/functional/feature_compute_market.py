@@ -22,6 +22,7 @@ import sys
 from decimal import Decimal
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
+from aperture_sdk.auction import Order, marker_script as auction_marker  # noqa: E402
 from aperture_sdk.market import BURN_SCRIPT, BuyOrder, CreditMint, SellOrder, marker_script  # noqa: E402
 from aperture_sdk.mandate import xonly  # noqa: E402
 
@@ -230,6 +231,61 @@ class ComputeMarketTest(BitcoinTestFramework):
         assert_equal(buyer_out["tokenData"]["nft"]["commitment"], RESULT_ROOT.hex())
         provider_out = self.node.decoderawtransaction(ToHex(tx))["vout"][1]
         assert_equal(provider_out["tokenData"]["amount"], str(ESCROW))
+
+        # ------------------------------------------------------------------
+        # The redemption: the provider converts the credits into SCIENCE.
+        #
+        # That is the ordinary batch auction with the credit category as the
+        # commodity: the reserve buys the credits and pays SCIENCE, the
+        # provider sells them and receives SCIENCE.
+        # ------------------------------------------------------------------
+        self.log.info("The provider redeems the credits for SCIENCE")
+        reserve_key = generate_privkey()
+        # One script for both sides: self.spk() would mint a new address on
+        # every call, and the orders' leaves compare their own script.
+        payee = self.spk()
+        redeem_sell = Order("sell", self.credit_category, ESCROW, 1, xonly(reserve_key), payee)
+        redeem_buy = Order("buy", self.credit_category, ESCROW, 1, xonly(provider_key), payee)
+
+        credits = next(o for o in self.node.listtokens()["outputs"]
+                       if o.get("tokenData", {}).get("category") == self.credit_category)
+        science = next(u for u in self.node.listunspent() if u["amount"] > 1)
+        redeem_txid = self.fund([
+            CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
+                                 bytes(redeem_sell.script_pubkey))),
+            CTxOut(100_000, CScript(bytes(redeem_buy.script_pubkey))),
+        ], token_inputs=[credits])
+
+        # The settlement: the reserve receives the credits and keeps the
+        # change, the provider receives the SCIENCE.
+        solver = next(u for u in self.node.listunspent() if u["amount"] > 1)
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vin = [CTxIn(COutPoint(int(redeem_txid, 16), 1)), CTxIn(COutPoint(int(redeem_txid, 16), 2))]
+        tx.vin.append(CTxIn(COutPoint(int(solver["txid"], 16), solver["vout"])))
+        # The outputs are in the order of the inputs: the seller's payout, the
+        # buyer's payout, the change, the marker.
+        tx.vout = [
+            CTxOut(ESCROW + DUST, CScript(payee)),
+            CTxOut(100_000 - ESCROW, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) + payee)),
+            CTxOut(int(solver["amount"] * 10**8) - 20_000, CScript(self.spk())),
+            CTxOut(0, auction_marker(self.credit_category, 1)),
+        ]
+        signed = FromHex(CTransaction(), self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
+        signed.wit.vtxinwit[0].scriptWitness.stack = redeem_sell.fill_witness(1)
+        signed.wit.vtxinwit[1].scriptWitness.stack = redeem_buy.fill_witness(1)
+        signed.rehash()
+        self.check(signed, True)
+        self.node.sendrawtransaction(ToHex(signed))
+        self.node.generatetoaddress(1, self.addr)
+
+        out = self.node.decoderawtransaction(ToHex(signed))["vout"]
+        # The provider holds the SCIENCE and no credits.
+        assert out[0].get("tokenData") is None
+        assert_equal(int(out[0]["value"] * 10**8), ESCROW + DUST)
+        # The reserve holds the credits and the change.
+        assert_equal(out[1]["tokenData"]["amount"], str(ESCROW))
+        assert_equal(int(out[1]["value"] * 10**8), 100_000 - ESCROW)
 
         self.log.info("The buyer cancels an unfilled order and gets the escrow back")
         spent = CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
