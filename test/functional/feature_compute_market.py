@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The ApertureCoin developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""The compute market: jobs with checkable results (doc/compute-market.md).
+
+The buyer escrows credits, the provider holds the job's minting capability, and
+one settlement delivers the result and pays the provider at one price. What is
+checked here:
+
+- credits can only be minted against a burn of SCIENCE;
+- a settlement at the wrong price is rejected;
+- a settlement that pays the provider a different amount is rejected;
+- a settlement that delivers a result the buyer did not pin is rejected;
+- the settlement at the clearing price is accepted, the buyer holds the
+  result, the provider holds the credits;
+- the buyer can cancel an unfilled order and get the escrow back.
+"""
+
+import os
+import sys
+from decimal import Decimal
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
+from aperture_sdk.market import BURN_SCRIPT, BuyOrder, CreditMint, SellOrder, marker_script  # noqa: E402
+from aperture_sdk.mandate import xonly  # noqa: E402
+
+from test_framework.key import generate_privkey  # noqa: E402
+from test_framework.messages import (  # noqa: E402
+    COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, FromHex, ToHex,
+)
+from test_framework.script import CScript  # noqa: E402
+from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
+from test_framework.tokens import encode_token_prefix  # noqa: E402
+from test_framework.util import assert_equal  # noqa: E402
+
+DUST = 10_000
+BURN_MIN = 100_000
+ESCROW = 5_000
+PRICE = 5_000
+RESULT_ROOT = bytes(range(32))
+
+
+class ComputeMarketTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 1
+        self.setup_clean_chain = True
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def spk(self):
+        return bytes.fromhex(self.node.getaddressinfo(self.node.getnewaddress())["scriptPubKey"])
+
+    def fund(self, outputs, token_inputs=()):
+        """A wallet-funded transaction carrying the given outputs and token inputs."""
+        utxo = next(u for u in self.node.listunspent() if u["amount"] > 1)
+        vin = [{"txid": utxo["txid"], "vout": utxo["vout"]}]
+        total = int(utxo["amount"] * 10**8)
+        for t in token_inputs:
+            vin.append({"txid": t["txid"], "vout": t["vout"]})
+            total += int(t["value"] * 10**8)
+        change = Decimal(total - sum(o.nValue for o in outputs) - 100_000) / 10**8
+        tx = FromHex(CTransaction(), self.node.createrawtransaction(vin, [{self.node.getnewaddress(): change}]))
+        tx.vout += outputs
+        txid = self.node.sendrawtransaction(self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
+        self.node.generatetoaddress(1, self.addr)
+        return txid
+
+    def check(self, tx, allowed, reason=None):
+        result = self.node.testmempoolaccept([ToHex(tx)])[0]
+        if not result["allowed"]:
+            self.log.info("rejected: %s / %s", result.get("reject-reason", ""), result.get("reject-details", ""))
+        assert_equal(result["allowed"], allowed)
+        if reason:
+            assert reason in result["reject-reason"], result
+
+    def run_test(self):
+        self.node = self.nodes[0]
+        self.addr = self.node.getnewaddress()
+        self.node.generatetoaddress(110, self.addr)
+
+        # ------------------------------------------------------------------
+        # The credit: a category whose minting is locked to a burn.
+        # ------------------------------------------------------------------
+        self.log.info("The credit category is created with a minting capability")
+        genesis = self.node.tokengenesis(self.node.getnewaddress(), 0,
+                                        {"capability": "minting"})
+        self.credit_category = genesis["category"]
+        self.node.generatetoaddress(1, self.addr)
+        minting_utxo = next(o for o in self.node.listtokens()["outputs"] if o.get("tokenData", {}).get("category") == self.credit_category)
+
+        mint_key = generate_privkey()
+        mint = CreditMint(xonly(mint_key), BURN_MIN)
+        minting_txid = self.fund([
+            CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, nft="minting") + bytes(mint.script_pubkey))),
+        ], token_inputs=[minting_utxo])
+        self.node.generatetoaddress(1, self.addr)
+        # The minting capability now sits in the covenant-locked output.
+        minting_utxo = {"txid": minting_txid, "vout": 1}
+
+        # ------------------------------------------------------------------
+        # Minting credits: the burn is required by the covenant.
+        # ------------------------------------------------------------------
+        self.log.info("Credits are minted against a burn of SCIENCE")
+        buyer = self.spk()
+
+        def mint_tx(burn, amount=ESCROW):
+            """The minting transaction: the minting input, the SCIENCE, the credits.
+
+            It re-creates the minting capability, so the credit supply can
+            grow with demand: every mint is a fresh burn.
+            """
+            science = next(u for u in self.node.listunspent() if u["amount"] > 1)
+            science_value = int(science["amount"] * 10**8)
+            tx = CTransaction()
+            tx.nVersion = 2
+            tx.vin = [CTxIn(COutPoint(int(minting_utxo["txid"], 16), minting_utxo["vout"])),
+                      CTxIn(COutPoint(int(science["txid"], 16), science["vout"]))]
+            tx.vout = [CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=amount) + buyer))]
+            if burn:
+                tx.vout.append(CTxOut(BURN_MIN, CScript(BURN_SCRIPT)))
+            tx.vout.append(CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, nft="minting") +
+                                                 bytes(mint.script_pubkey))))
+            tx.vout.append(CTxOut(science_value - (BURN_MIN if burn else 0) - DUST - 20_000, CScript(buyer)))
+            # The wallet signs the SCIENCE input; the minting input is signed
+            # by its covenant, whose witness is set afterwards (a P2WPKH
+            # signature does not commit to the other inputs' witnesses).
+            signed = FromHex(CTransaction(), self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
+            signed.wit.vtxinwit[0].scriptWitness.stack = mint.mint_witness()
+            signed.rehash()
+            return signed
+
+        self.log.info("A mint without the burn is rejected")
+        self.check(mint_tx(burn=False), False, "EQUALVERIFY")
+
+        self.log.info("The mint with the burn is accepted")
+        tx = mint_tx(burn=True)
+        self.check(tx, True)
+        self.node.sendrawtransaction(ToHex(tx))
+        self.node.generatetoaddress(1, self.addr)
+
+        self.log.info("The minting capability survives, so the supply can grow")
+        # The mint re-created the minting capability in its third output.
+        minting_utxo = {"txid": tx.rehash(), "vout": 2}
+        tx = mint_tx(burn=True)
+        self.check(tx, True)
+        self.node.sendrawtransaction(ToHex(tx))
+        self.node.generatetoaddress(1, self.addr)
+
+        # ------------------------------------------------------------------
+        # The job: a category whose minting capability the provider holds.
+        # ------------------------------------------------------------------
+        self.log.info("The job's category is created with a mutable capability")
+        job_genesis = self.node.tokengenesis(self.node.getnewaddress(), 0,
+                                              {"capability": "mutable"})
+        self.job_category = job_genesis["category"]
+        self.node.generatetoaddress(1, self.addr)
+        job_utxo = next(o for o in self.node.listtokens()["outputs"] if o.get("tokenData", {}).get("category") == self.job_category)
+
+        provider_key = generate_privkey()
+        provider = self.spk()
+        sell = SellOrder(self.job_category, self.credit_category, 1, PRICE, xonly(provider_key), provider)
+        sell_txid = self.fund([
+            CTxOut(DUST, CScript(encode_token_prefix(self.job_category, nft="mutable") + bytes(sell.script_pubkey))),
+        ], token_inputs=[job_utxo])
+        self.node.generatetoaddress(1, self.addr)
+
+        # ------------------------------------------------------------------
+        # The buyer's order: the credits escrowed, the job hidden.
+        # ------------------------------------------------------------------
+        self.log.info("The buyer escrows the credits in a sealed order")
+        buyer_key = generate_privkey()
+        buy = BuyOrder(self.job_category, RESULT_ROOT, self.credit_category, 1, ESCROW, PRICE,
+                       xonly(buyer_key), buyer)
+        credits_utxos = [o for o in self.node.listtokens()["outputs"]
+                         if o.get("tokenData", {}).get("category") == self.credit_category]
+        # Two orders: one to be filled, one to be cancelled.
+        cancel_order = BuyOrder(self.job_category, RESULT_ROOT, self.credit_category, 1, ESCROW, PRICE,
+                                xonly(buyer_key), buyer)
+        buy_txid = self.fund([
+            CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) + bytes(buy.script_pubkey))),
+            CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
+                                 bytes(cancel_order.script_pubkey))),
+        ], token_inputs=credits_utxos)
+        self.node.generatetoaddress(1, self.addr)
+
+        # ------------------------------------------------------------------
+        # The settlement.
+        # ------------------------------------------------------------------
+        def settlement(price, payment, result_root=RESULT_ROOT, result_to=None):
+            solver = next(u for u in self.node.listunspent() if u["amount"] > 1)
+            tx = CTransaction()
+            tx.nVersion = 2
+            tx.vin = [CTxIn(COutPoint(int(buy_txid, 16), 1)), CTxIn(COutPoint(int(sell_txid, 16), 1))]
+            tx.vin.append(CTxIn(COutPoint(int(solver["txid"], 16), solver["vout"])))
+            tx.vout = [
+                CTxOut(DUST, CScript(encode_token_prefix(self.job_category, nft="none", commitment=result_root) +
+                                     (result_to or buyer))),
+                CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=payment) + provider)),
+                CTxOut(int(solver["amount"] * 10**8) - 20_000, CScript(self.spk())),
+                CTxOut(0, marker_script(self.job_category, price)),
+            ]
+            signed = FromHex(CTransaction(), self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
+            signed.wit.vtxinwit[0].scriptWitness.stack = buy.fill_witness(price)
+            signed.wit.vtxinwit[1].scriptWitness.stack = sell.fill_witness(price)
+            signed.rehash()
+            return signed
+
+        self.log.info("A settlement at the wrong price is rejected")
+        self.check(settlement(PRICE + 1, ESCROW), False, "OP_VERIFY")
+
+        self.log.info("A settlement that pays the provider less than the price is rejected")
+        self.check(settlement(PRICE, ESCROW - 1), False, "NUMEQUALVERIFY")
+
+        self.log.info("A settlement that pays the provider more than the escrow is rejected")
+        self.check(settlement(PRICE, ESCROW + 1), False, "bad-txns-token-amount-inflation")
+
+        self.log.info("A settlement that delivers another result is rejected")
+        self.check(settlement(PRICE, ESCROW, result_root=bytes(reversed(RESULT_ROOT))), False, "EQUALVERIFY")
+
+        self.log.info("The settlement at the clearing price is accepted")
+        tx = settlement(PRICE, ESCROW)
+        self.check(tx, True)
+        self.node.sendrawtransaction(ToHex(tx))
+        self.node.generatetoaddress(1, self.addr)
+
+        buyer_out = self.node.decoderawtransaction(ToHex(tx))["vout"][0]
+        assert_equal(buyer_out["tokenData"]["category"], self.job_category)
+        assert_equal(buyer_out["tokenData"]["nft"]["commitment"], RESULT_ROOT.hex())
+        provider_out = self.node.decoderawtransaction(ToHex(tx))["vout"][1]
+        assert_equal(provider_out["tokenData"]["amount"], str(ESCROW))
+
+        self.log.info("The buyer cancels an unfilled order and gets the escrow back")
+        spent = CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
+                                     bytes(cancel_order.script_pubkey)))
+        destination = CScript(encode_token_prefix(self.credit_category, amount=ESCROW) + buyer)
+        cancel = cancel_order.cancel((buy_txid, 2), spent, buyer_key, destination, 5_000)
+        self.check(cancel, True)
+        self.node.sendrawtransaction(ToHex(cancel))
+        self.node.generatetoaddress(1, self.addr)
+        refunded = [o for o in self.node.listtokens()["outputs"]
+                    if o.get("tokenData", {}).get("category") == self.credit_category]
+        # The escrow came back: the buyer holds the credits again.
+        assert ESCROW in [int(o["tokenData"]["amount"]) for o in refunded]
+
+
+if __name__ == '__main__':
+    ComputeMarketTest().main()

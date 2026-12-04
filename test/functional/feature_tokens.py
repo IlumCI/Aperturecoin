@@ -122,6 +122,14 @@ class TokenConsensusTest(BitcoinTestFramework):
         self.assert_accepted(self.build(mut_in, [(token_script(cat_mut, lock, nft="mutable", commitment=b"\xcc\xdd"), TOKEN_VALUE)]))
         assert_equal(self.token_utxo(cat_mut)["tokenData"]["nft"]["commitment"], "ccdd")
 
+        self.log.info("Minting capability: fungible tokens of the category may be created")
+        cat_mint = self.node.tokengenesis(self.node.getnewaddress(), 0, {"capability": "minting"})["category"]
+        self.node.generatetoaddress(1, self.miner_addr)
+        mint_nft = self.token_utxo(cat_mint)
+        self.assert_accepted(self.build([(mint_nft["txid"], mint_nft["vout"])],
+                                        [(token_script(cat_mint, lock, amount=500), TOKEN_VALUE)]))
+        assert_equal(self.node.listtokens()["balances"][cat_mint]["amount"], "500")
+
         self.log.info("Immutable NFT: commitment cannot change, pass-through is accepted")
         imm = self.token_utxo(cat_imm)
         imm_in = [(imm["txid"], imm["vout"])]

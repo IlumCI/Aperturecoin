@@ -1,0 +1,171 @@
+The compute market: jobs with checkable results
+=================================================
+
+Status: **first slice implemented.** The credit rail, the job order, the
+settlement and the escrow work and are tested
+(`test/functional/feature_compute_market.py`). The pieces that need a design
+decision - the peg's maintenance, the multi-provider clearing, the revenue
+routing - are listed at the end and are not implemented.
+
+This is the Phase A market of `doc/revenue.md`: an open market on the chain's
+own uniform-price batch auction (`doc/batch-auctions.md`), where the
+commodity is **a job** rather than a GPU-hour.
+
+What is sold
+------------
+
+A job is a pinned description of a computation. The provider returns the
+result and a receipt; the buyer verifies the receipt by re-execution and byte
+comparison. The job is the unit of sale, and the acceptance test is what makes
+it a market rather than a rental desk.
+
+In this slice the job is pinned by three things:
+
+| | |
+|---|---|
+| `job_root` | the job's description: the corpus, the model, the knobs, the seed |
+| `result_root` | the root of the result the buyer asked for |
+| the job's category | a token category that holds the result |
+
+The result is a token of the job's own category: an NFT whose commitment is
+the `result_root`. Because the computation is deterministic, the result root
+is known before anyone runs the job, so the buyer can put it in the order and
+the provider's result is checked against it on chain. The provider holds the
+category's *mutable* capability, which is what lets it issue the result; that
+capability is the job's authorisation, and it is consumed by the settlement.
+
+The receipt
+-----------
+
+The receipt binds a result to the job that produced it:
+
+```
+job_root      the pinned job description
+result_root   the committed result
+steps         the optimizer steps actually taken
+seconds       the wall clock it cost
+```
+
+In this slice the receipt's binding part - `result_root` - is on chain, as the
+commitment of the result token. The rest (the steps and the seconds) is what
+the provider reports and what the buyer checks by re-execution; it is not
+consensus-enforced yet.
+
+The credit: the unit the buyer pays in
+---------------------------------------
+
+The buyer pays in a credit: a fungible token category whose value is pegged to
+the dollar. A credit is minted **only against a burn of SCIENCE**:
+
+- the category holds a *minting* capability, in a covenant-locked output;
+- the covenant requires the minting transaction to contain a burn: an output
+  of at least `burn_min_sats` SCIENCE to a provably unspendable Taproot output
+  (the nothing-up-my-sleeve key with no script path);
+- so every credit in circulation is backed by burned SCIENCE, and the burn is
+  the mechanism rather than a slogan;
+- the minting transaction re-creates the minting capability, so the supply can
+  grow with demand and every new credit is a fresh burn.
+
+The *peg* - what keeps the credit worth a dollar - is a market question, not a
+consensus one, and the mechanism for it is an open item (see the end).
+
+The orders
+----------
+
+Both orders are sealed Taproot outputs: the price, the job and the result root
+stay hidden in a tapleaf until settlement. Each order has a **fill** leaf and a
+**cancel** leaf.
+
+- The **buyer's order** holds the credits (the escrow). Its fill leaf requires
+  that the clearing price is at or below its limit, that *its* output carries
+  the result - the buyer's script, the job's category and the `result_root` -
+  and that the provider's output carries exactly `quantity x price` credits of
+  the credit category, and no more than the escrow.
+- The **provider's order** holds the job's mutable capability. Its fill leaf
+  requires that the clearing price is at least its minimum, that its output is
+  its own, and that it is paid exactly `quantity x price` credits of the
+  credit category.
+
+Both leaves compute `quantity x price` from the same price, so the two sides
+cannot disagree about it: that is what makes the price uniform without a
+consensus rule, the same way `doc/batch-auctions.md` does it.
+
+The settlement
+--------------
+
+One transaction clears the job:
+
+```
+inputs   the buyer's order (the escrow), the provider's order (the capability)
+outputs  0: the result token, to the buyer
+         1: the credits, to the provider
+         2: the change
+         3: the marker: OP_RETURN "APXM" || job category || price
+```
+
+The marker's price is what both fill leaves read, so the settlement has one
+price. The outputs are in the order of the inputs: the buyer's result is at
+the buyer's input index and the provider's payment at the provider's, and each
+leaf checks its own.
+
+The escrow
+----------
+
+The buyer's credits sit in the order until the settlement. The provider cannot
+take them without delivering a result that matches the `result_root` the buyer
+pinned, and the buyer does not sign the settlement until it has re-executed
+the job and compared the bytes. An unfilled order can be cancelled, and the
+cancel leaf returns the escrow to the buyer.
+
+Two bounds on the provider's payment are enforced without any cooperation:
+
+- the *script* requires the payment to be exactly `quantity x price`, so
+  neither side can be paid a different price than the marker says;
+- the *consensus* rule on fungible tokens requires the payment not to exceed
+  the escrow, so a provider cannot take more than the buyer escrowed.
+
+What this slice does not do
+---------------------------
+
+- **More than one provider per job.** The clearing price is uniform and the
+  escrow is bounded, but the level of one job is one renter and one provider:
+  the buyer's leaf checks the provider's output at its own input index, which
+  does not extend to summing over several providers. The multi-provider case
+  is the next piece of the market, and it wants the order's escrow split into
+  one escrow per provider.
+- **The peg.** The credit is a token category with a protocol-defined burn
+  ratio; what keeps it at a dollar is a market mechanism that is not decided
+  yet (`doc/revenue.md`, "Open items").
+- **Revenue routing.** Market revenue to buyback-and-burn and to the training
+  fund is a chain-level policy decision, and the providers here are paid in
+  credits rather than in SCIENCE. The plan's "providers receive SCIENCE, from
+  the burned pool" needs a redemption path from the credits to the burned
+  SCIENCE, which is the same open item as the peg.
+- **Sampling and slashing.** The acceptance test is enforced by the buyer's own
+  re-execution, which is enough for a market where the buyer is the verifier.
+  A committee that re-executes a random fraction of jobs, and the slashing
+  ladder that goes with it, are Phase B's business (`doc/research-market.md`).
+
+A consensus change
+------------------
+
+The token layer did not allow a minting capability to create fungible tokens,
+only NFTs (`doc/tokens.md`, rule 4). The CashTokens specification allows both,
+and the credit needs a growing supply, so the rule now reads:
+
+> For each non-genesis category that is not being minted, the fungible amount in
+> the outputs must not exceed the amount in the inputs. A category whose
+> minting capability is in the inputs may create fungible tokens of that
+> category.
+
+The chain is pre-launch, so this is a change to the rules rather than an
+activation. `feature_tokens.py` covers it.
+
+Code
+----
+
+| | |
+|---|---|
+| `contrib/aperture-sdk/aperture_sdk/market.py` | the credit mint, the two orders, the marker |
+| `test/functional/feature_compute_market.py` | the end-to-end test |
+| `src/consensus/tx_verify.cpp` | the fungible minting rule |

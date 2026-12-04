@@ -238,7 +238,10 @@ bool CheckTokenConservation(const CTransaction& tx, TxValidationState& state, co
     }
 
     for (const auto& [category, amount] : ft_out) {
-        if (genesis.count(category)) continue;
+        // A minting capability (or genesis) may create fungible tokens of its
+        // category, as the CashTokens specification allows: a minting NFT
+        // mints the category's supply, not only its NFTs.
+        if (genesis.count(category) || minting_in.count(category)) continue;
         if (amount > ft_in[category]) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-token-amount-inflation",
                                  strprintf("category %s: %d out > %d in", category.GetHex(), amount, ft_in[category]));

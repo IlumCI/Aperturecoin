@@ -56,9 +56,11 @@ The context-free checks are in `CheckTransaction`; the rest are in
    Any fungible supply and any NFTs may be created at genesis.
 3. **Known categories.** Every output category must appear in an input or be
    a genesis category (`bad-txns-token-category`).
-4. **Fungible conservation.** For each non-genesis category, the fungible
-   amount in the outputs must not exceed the amount in the inputs
-   (`bad-txns-token-amount-inflation`). Burning is allowed.
+4. **Fungible conservation.** For each non-genesis category that is not being
+   minted, the fungible amount in the outputs must not exceed the amount in
+   the inputs (`bad-txns-token-amount-inflation`). Burning is allowed. A
+   category whose minting capability is in the inputs may create fungible
+   tokens of that category, as the CashTokens specification allows.
 5. **NFTs.**
    - A **minting** NFT in the inputs (or genesis) allows any NFTs of its
      category.
