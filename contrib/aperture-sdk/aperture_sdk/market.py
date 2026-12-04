@@ -59,6 +59,35 @@ from .payments import NUMS_XONLY
 #: The market's marker tag. The batch auction's is "APXP".
 TAG = b"APXM"
 
+def clearing_price_whole(bids, asks):
+    """The market's price discovery for whole jobs.
+
+    A job is one result, so it is filled by one provider: the renter's bid
+    against the providers' asks. Both sides' prices are sealed on chain (the
+    orders are), so this runs where the parties agree - the renter's client,
+    or the miner that builds the settlement.
+
+    `bids` is a list of (bid, renter) and `asks` a list of (ask, provider),
+    with the prices in credit base units. The result is (price, provider) for
+    the best pair: the cheapest ask that the highest bid covers.
+
+    Two properties matter for the on-chain part. The price is one price, so
+    the fill cannot discriminate between the sides - and with one fill per
+    job there is nobody to discriminate against. And the pairing is chosen
+    by whoever builds the settlement, which the batch auction leaves to the
+    miner as well (doc/batch-auctions.md, "Not enforced, and documented as
+    such").
+    """
+    best = None
+    for bid, renter in sorted(bids, key=lambda b: -b[0]):
+        for ask, provider in sorted(asks, key=lambda a: a[0]):
+            if ask <= bid:
+                if best is None or ask < best[0]:
+                    best = (ask, renter, provider)
+                break
+    return best if best is not None else (None, None, None)
+
+
 #: The rate: how much SCIENCE one credit redeems for. It is a protocol
 #: constant, not a market price, which is what makes the peg a peg rather
 #: than a floating rate: the reserve's orders are fixed at this rate, so
@@ -75,24 +104,29 @@ def ReserveOrder(category_hex, quantity, owner_xonly, owner_spk, rate=PEG_RATE):
     return auction.Order("buy", category_hex, quantity, rate, owner_xonly, owner_spk)
 
 
-def marker_prefix(job_category_hex):
-    """The marker of a settlement of this job: OP_RETURN "APXM" || category."""
-    payload = TAG + bytes.fromhex(job_category_hex)[::-1]
-    return bytes([OP_RETURN, len(payload)]) + payload
+def marker_prefix():
+    """The marker of a market settlement: OP_RETURN "APXM".
+
+    It carries no category: the job's result and the credit are different
+    categories, and several providers may hold a minting capability for the
+    same job, so the marker identifies the market and the price, and the
+    leaves identify the rest.
+    """
+    return bytes([OP_RETURN, len(TAG)]) + TAG
 
 
-def marker_script(job_category_hex, price):
+def marker_script(price):
     p = scriptnum.encode(price)
-    return CScript(marker_prefix(job_category_hex) + bytes([len(p)]) + p)
+    return CScript(marker_prefix() + bytes([len(p)]) + p)
 
 
-def _marker_check(job_category_hex):
+def _marker_check():
     """Check that the last output is this market's marker for the price on the stack.
 
     The price stays on the stack: this tree's OP_SIZE does not pop its operand,
     which is what makes the check reusable.
     """
-    return [OP_DUP, OP_SIZE, OP_SWAP, OP_CAT, marker_prefix(job_category_hex), OP_SWAP, OP_CAT,
+    return [OP_DUP, OP_SIZE, OP_SWAP, OP_CAT, marker_prefix(), OP_SWAP, OP_CAT,
             OP_TXOUTPUTCOUNT, OP_1SUB, OP_OUTPUTBYTECODE, OP_EQUALVERIFY]
 
 
@@ -159,9 +193,7 @@ class BuyOrder:
     buyer's limit is a ceiling on it.
     """
 
-    def __init__(self, job_category_hex, result_root, credit_category_hex, quantity, escrow, max_price,
-                 owner_xonly, owner_spk):
-        self.job_category = job_category_hex
+    def __init__(self, result_root, credit_category_hex, quantity, escrow, max_price, owner_xonly, owner_spk):
         self.result_root = result_root
         self.credit_category = credit_category_hex
         self.quantity = quantity
@@ -170,11 +202,12 @@ class BuyOrder:
         self.owner_spk = bytes(owner_spk)
         fill = CScript([
             OP_DUP, max_price, OP_LESSTHANOREQUAL, OP_VERIFY,
-            *_marker_check(job_category_hex),
-            # My output carries the result: my script, the job's category, and
-            # the result root the buyer pinned.
+            *_marker_check(),
+            # My output carries the result: my script, and the result root
+            # the buyer pinned. The result's identity is its commitment, so the
+            # category is the issuer's business - which is what lets several
+            # providers deliver the same job.
             OP_INPUTINDEX, OP_OUTPUTBYTECODE, self.owner_spk, OP_EQUALVERIFY,
-            OP_INPUTINDEX, OP_OUTPUTTOKENCATEGORY, bytes.fromhex(job_category_hex)[::-1], OP_EQUALVERIFY,
             OP_INPUTINDEX, OP_OUTPUTTOKENCOMMITMENT, result_root, OP_EQUALVERIFY,
             # The provider's output (the one after mine) carries exactly the
             # credits: quantity times the clearing price, of the credit
@@ -232,7 +265,7 @@ class SellOrder:
         self.owner_spk = bytes(owner_spk)
         fill = CScript([
             OP_DUP, min_price, OP_GREATERTHANOREQUAL, OP_VERIFY,
-            *_marker_check(job_category_hex),
+            *_marker_check(),
             OP_INPUTINDEX, OP_OUTPUTBYTECODE, self.owner_spk, OP_EQUALVERIFY,
             # I am paid exactly quantity times the clearing price, in credits.
             OP_DUP, quantity, OP_MUL,

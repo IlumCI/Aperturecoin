@@ -24,7 +24,8 @@ from decimal import Decimal
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
 from aperture_sdk.auction import Order, marker_script as auction_marker  # noqa: E402
 from aperture_sdk.market import (  # noqa: E402
-    BuyOrder, CreditMint, PEG_RATE, ReserveOrder, SellOrder, marker_script,
+    BuyOrder, CreditMint, PEG_RATE, ReserveOrder, SellOrder, clearing_price_whole,
+    marker_script,
 )
 from aperture_sdk.mandate import xonly  # noqa: E402
 
@@ -187,13 +188,11 @@ class ComputeMarketTest(BitcoinTestFramework):
         # ------------------------------------------------------------------
         self.log.info("The buyer escrows the credits in a sealed order")
         buyer_key = generate_privkey()
-        buy = BuyOrder(self.job_category, RESULT_ROOT, self.credit_category, 1, ESCROW, PRICE,
-                       xonly(buyer_key), buyer)
+        buy = BuyOrder(RESULT_ROOT, self.credit_category, 1, ESCROW, PRICE, xonly(buyer_key), buyer)
         credits_utxos = [o for o in self.node.listtokens()["outputs"]
                          if o.get("tokenData", {}).get("category") == self.credit_category]
         # Two orders: one to be filled, one to be cancelled.
-        cancel_order = BuyOrder(self.job_category, RESULT_ROOT, self.credit_category, 1, ESCROW, PRICE,
-                                xonly(buyer_key), buyer)
+        cancel_order = BuyOrder(RESULT_ROOT, self.credit_category, 1, ESCROW, PRICE, xonly(buyer_key), buyer)
         buy_txid = self.fund([
             CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) + bytes(buy.script_pubkey))),
             CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
@@ -215,7 +214,7 @@ class ComputeMarketTest(BitcoinTestFramework):
                                      (result_to or buyer))),
                 CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=payment) + provider)),
                 CTxOut(int(solver["amount"] * 10**8) - 20_000, CScript(self.spk())),
-                CTxOut(0, marker_script(self.job_category, price)),
+                CTxOut(0, marker_script(price)),
             ]
             signed = FromHex(CTransaction(), self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
             signed.wit.vtxinwit[0].scriptWitness.stack = buy.fill_witness(price)
@@ -298,6 +297,85 @@ class ComputeMarketTest(BitcoinTestFramework):
         assert_equal(int(out[0]["value"] * 10**8), ESCROW * PEG_RATE + DUST)
         # The reserve holds the credits it redeemed.
         assert_equal(out[1]["tokenData"]["amount"], str(ESCROW))
+
+        # ------------------------------------------------------------------
+        # A whole job: one result, so one provider is paid.
+        #
+        # The providers' asks are sealed, so the market's discovery runs
+        # where the parties agree; the renter's bid against the asks' prices
+        # picks the pair and the price, and the settlement fills that one ask.
+        # A second job, with its own category, so the two providers can both
+        # hold a minting capability for it.
+        # ------------------------------------------------------------------
+        self.log.info("Two providers ask for the same job; the cheaper ask wins")
+        second_key = generate_privkey()
+        second_spk = self.spk()
+        # The result's identity is its commitment, so the category is the
+        # issuer's: each provider publishes under its own, and the buyer's
+        # order pins the result root rather than a category.
+        cheap_cat = self.node.tokengenesis(self.node.getnewaddress(), 0, {"capability": "mutable"})["category"]
+        dear_cat = self.node.tokengenesis(self.node.getnewaddress(), 0, {"capability": "mutable"})["category"]
+        self.node.generatetoaddress(1, self.addr)
+        cheap_nft = next(o for o in self.node.listtokens()["outputs"]
+                         if o.get("tokenData", {}).get("category") == cheap_cat)
+        dear_nft = next(o for o in self.node.listtokens()["outputs"]
+                        if o.get("tokenData", {}).get("category") == dear_cat)
+
+        cheap = SellOrder(cheap_cat, self.credit_category, 1, 4000, xonly(provider_key), provider)
+        dear = SellOrder(dear_cat, self.credit_category, 1, 6000, xonly(second_key), second_spk)
+        asks_txid = self.fund([
+            CTxOut(DUST, CScript(encode_token_prefix(cheap_cat, nft="mutable") + bytes(cheap.script_pubkey))),
+            CTxOut(DUST, CScript(encode_token_prefix(dear_cat, nft="mutable") + bytes(dear.script_pubkey))),
+        ], token_inputs=[cheap_nft, dear_nft])
+        self.node.generatetoaddress(1, self.addr)
+
+        # The market's discovery: the renter's bid against the asks.
+        price, _, winner = clearing_price_whole([(5000, "renter")], [(4000, "cheap"), (6000, "dear")])
+        assert_equal((price, winner), (4000, "cheap"))
+
+        # The renter's order, escrowing exactly the price it will pay.
+        renter_order = BuyOrder(RESULT_ROOT, self.credit_category, 1, price, 5000, xonly(buyer_key), buyer)
+        credits = next(o for o in self.node.listtokens()["outputs"]
+                       if o.get("tokenData", {}).get("category") == self.credit_category)
+        order_txid = self.fund([
+            CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=price) +
+                                 bytes(renter_order.script_pubkey))),
+        ], token_inputs=[credits])
+        self.node.generatetoaddress(1, self.addr)
+
+        def whole_settlement(fill_cheap, pay):
+            """The settlement of the whole job: the renter's order and the
+            winning ask, in the order of the inputs."""
+            solver = next(u for u in self.node.listunspent() if u["amount"] > 1)
+            winner_out = 1 if fill_cheap else 2
+            tx = CTransaction()
+            tx.nVersion = 2
+            tx.vin = [CTxIn(COutPoint(int(order_txid, 16), 1)),
+                      CTxIn(COutPoint(int(asks_txid, 16), winner_out)),
+                      CTxIn(COutPoint(int(solver["txid"], 16), solver["vout"]))]
+            tx.vout = [
+                CTxOut(DUST, CScript(encode_token_prefix(cheap_cat if fill_cheap else dear_cat, nft="none",
+                                                             commitment=RESULT_ROOT) + buyer)),
+                CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=pay) + provider)),
+                CTxOut(int(solver["amount"] * 10**8) - 20_000, CScript(self.spk())),
+                CTxOut(0, marker_script(price)),
+            ]
+            signed = FromHex(CTransaction(), self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
+            signed.wit.vtxinwit[0].scriptWitness.stack = renter_order.fill_witness(price)
+            signed.wit.vtxinwit[1].scriptWitness.stack = (cheap if fill_cheap else dear).fill_witness(price)
+            signed.rehash()
+            return signed
+
+        self.log.info("The losing ask cannot be filled at that price")
+        self.check(whole_settlement(False, price), False, "OP_VERIFY")
+
+        self.log.info("Only the winning ask is filled, at the clearing price")
+        signed = whole_settlement(True, price)
+        self.check(signed, True)
+        self.node.sendrawtransaction(ToHex(signed))
+        self.node.generatetoaddress(1, self.addr)
+        out = self.node.decoderawtransaction(ToHex(signed))["vout"]
+        assert_equal(out[1]["tokenData"]["amount"], str(price))
 
         self.log.info("The buyer cancels an unfilled order and gets the escrow back")
         spent = CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +

@@ -25,14 +25,20 @@ In this slice the job is pinned by three things:
 |---|---|
 | `job_root` | the job's description: the corpus, the model, the knobs, the seed |
 | `result_root` | the root of the result the buyer asked for |
-| the job's category | a token category that holds the result |
 
-The result is a token of the job's own category: an NFT whose commitment is
-the `result_root`. Because the computation is deterministic, the result root
-is known before anyone runs the job, so the buyer can put it in the order and
-the provider's result is checked against it on chain. The provider holds the
-category's *mutable* capability, which is what lets it issue the result; that
-capability is the job's authorisation, and it is consumed by the settlement.
+The result is an NFT whose commitment is the `result_root`. Because the
+computation is deterministic, the result root is known before anyone runs the
+job, so the buyer can put it in the order and the provider's result is
+checked against it on chain.
+
+**The result's identity is its commitment, not its category.** The category is
+the issuer's own - a provider publishes under its own - which is what lets
+several providers deliver the same job, and what makes the result checkable
+by anyone: the commitment is the binding, and the buyer pins it.
+
+The provider holds a *mutable* capability, which is what lets it issue the
+result; that capability is the job's authorisation, and it is consumed by the
+settlement.
 
 The receipt
 -----------
@@ -185,17 +191,16 @@ Two things this raises, and they are the economics rather than the code:
 What this slice does not do
 ---------------------------
 
-- **More than one provider per job.** The clearing price is uniform and the
-  escrow is bounded, but the level of one job is one renter and one provider.
-  The multi-provider case is not just a matter of summing: the batch
-  auction's multi-seller structure works because the commodity is divisible
-  (each seller hands over a share of the tokens and the buyer receives all of
-  them), while a job's *result* is one artifact. So the multi-provider job
-  needs either a divisible job - the result composed from shares, with the
-  acceptance test on the composition - or providers competing for the whole
-  job, which is not the uniform-price fill at all. Both are design choices
-  about what a job is, not about the auction, and they are the next thing to
-  settle.
+- **Several providers per job: the whole model.** A job's result is one
+  artifact, so a job is filled by one provider. The providers post asks and
+  the renter's bid is matched against them, and the cheapest ask the bid
+  covers is the one that gets filled - the discovery runs where the parties
+  agree, because both sides' prices are sealed. On chain there is still one
+  price, one fill and no price discrimination, and the pairing is chosen by
+  whoever builds the settlement, exactly as the batch auction leaves it to
+  the miner. What this gives up is the auction's *batch-wide* single price:
+  each job clears at its own price. What it keeps is the sealed bid, the
+  bounded escrow and the checkable result.
 - **The peg and the redemption.** Decided (`doc/revenue.md`, "Who is on the
   hook for the credit"): the treasury issues the credit, the reserve of
   locked SCIENCE is the on-chain floor at a protocol rate, and a redemption
