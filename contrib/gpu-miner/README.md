@@ -136,8 +136,38 @@ tree 0.033 ms - so on the device it is the **BLAKE3, not the GEMM**, that
 costs the time, and the next step for a faster kernel is a 4-way 32-bit SIMD
 compression rather than an int8 tensor-core GEMM.
 
+The ApertureMatMul v1 GPU solo miner
+-----------------------------------
+
+`src/aperture_gpu_v1_miner.cpp` is a solo miner for ApertureMatMul v1 that
+computes the proof of work on the GPU. It talks to the node over JSON-RPC:
+`getblocktemplate` for the work, `submitblock` for the result. The coinbase
+transaction, the merkle root and the witness commitment are built with the
+node's own transaction and merkle code, so the block is the block the node
+would have assembled itself.
+
+```
+cmake -S contrib/gpu-miner -B build-gpu -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-gpu
+build-gpu/aperture-gpu-v1-miner --rpcuser=<user> --rpcpassword=<password> \
+    --rpcport=9432 --address=<address> --dim=512
+```
+
+The dimension is the consensus parameter of the proof of work: 512 on mainnet
+and testnet, 32 on regtest. `--payout` takes a scriptPubKey as hex instead of
+an address. The miner loops over nonces, and the device computes the whole
+proof of work for each one: the XOF that generates the matrices, the int8
+GEMM, the tree hash of the product, and the final hash.
+
+**Verified on an RTX 3050 Laptop (sm_86), CUDA 13.5, 2026-12-04**: against a
+regtest node, the miner mined blocks that the node accepted, at 2,950 hashes per
+second (0.339 ms per nonce) - 37x the optimised CPU's 12.67 ms per nonce. The
+device's proof-of-work hash is bit-identical to the node's own reference at
+every dimension (`aperture_gpu_v1_selftest`).
+
 `check_compile.sh <cuda-root>` repeats the compile checks without nvcc or a
 GPU. The CUDA root can be assembled from the `nvidia-cuda-runtime-cu12`,
 `nvidia-cuda-nvcc-cu12`, `nvidia-curand-cu12` and `nvidia-cuda-cccl-cu12`
 wheels, plus `fatbinary` from conda-forge's `cuda-nvcc-tools`.
+
 

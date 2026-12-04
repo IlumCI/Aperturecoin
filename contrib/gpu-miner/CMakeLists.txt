@@ -69,6 +69,27 @@ target_link_libraries(aperture_gpu_v1_hostcheck aperture_blake3)
 add_executable(aperture_gpu_v1_selftest src/aperture_gpu_v1_selftest.cpp)
 target_link_libraries(aperture_gpu_v1_selftest aperture_gpu_v1)
 
+# The v1 GPU solo miner: the proof of work on the device, the block assembly
+# with the node's own transaction and merkle code.
+add_executable(aperture-gpu-v1-miner
+  src/aperture_gpu_v1_miner.cpp
+  ${APERTURE_SRC}/src/primitives/transaction.cpp
+  ${APERTURE_SRC}/src/consensus/merkle.cpp
+  ${APERTURE_SRC}/src/script/script.cpp
+  ${APERTURE_SRC}/src/hash.cpp
+  ${APERTURE_SRC}/src/uint256.cpp
+  ${APERTURE_SRC}/src/crypto/sha256.cpp
+  ${APERTURE_SRC}/src/crypto/sha512.cpp
+  ${APERTURE_SRC}/src/crypto/hmac_sha512.cpp
+  ${APERTURE_SRC}/src/util/strencodings.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_get.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_read.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_write.cpp
+)
+target_include_directories(aperture-gpu-v1-miner PRIVATE src ${APERTURE_SRC}/src ${APERTURE_SRC}/src/univalue/include)
+target_link_libraries(aperture-gpu-v1-miner aperture_gpu_v1)
+
 if(NOT APERTURE_GPU_HIP)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(aperture_gpu PUBLIC CUDA::cudart)
