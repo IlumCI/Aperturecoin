@@ -70,6 +70,8 @@ Verification status
 | Device math on the host | `HostCheck` passes. Deliberate bugs in Fold and in the BLAKE3 message permutation are caught. |
 | Kernels on a GPU | **Run and passed** on an NVIDIA GeForce RTX 3050 Laptop GPU (sm_86), CUDA 13.5, 2026-12-03. Every ticket of every path is bit-identical to the CPU reference at r = 8, 16 and 32, on both the portable and the tensor-core path, and `Search` picks the same ticket as the CPU. Measured on that device: portable 1,974,667 tickets/s (64.7 GMAC/s of ticket work), tensor-core 11,045,028 tickets/s (361.9 GMAC/s). The tensor-core path is 5.6x the portable path, which confirms that the ticket shape is not the bottleneck it was assumed to be at this scale. |
 | HIP | **Not compiled yet**: no ROCm toolchain was available. |
+| v1 device code | Compiles for sm_86 (CUDA 13.5) and **runs**: `aperture_gpu_v1_selftest` passes on an RTX 3050 Laptop GPU. The device's proof-of-work hash is bit-identical to the node's reference at n = 16, 32, 64, 128 and 512, on both product paths (the portable dp4a path and the int8 tensor cores), and the target comparison finds and misses the same hashes the CPU does. |
+| v1 miner against a node | **Run and passed**: against a regtest node the miner mined blocks that the node accepted (heights 2 to 12), at 3,310 hashes/s (0.302 ms per nonce) with the tensor cores against the optimised CPU's 12.67 ms - a speedup of 37x to 42x. |
 
 The v1 proof of work has a GPU kernel
 ------------------------------------------
