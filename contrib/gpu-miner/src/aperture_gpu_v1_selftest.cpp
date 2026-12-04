@@ -45,6 +45,23 @@ int main()
         failures += !ok;
     }
 
+    // Both product paths must give the same hash: the int8 tensor cores and
+    // the portable dp4a path, where the device supports them.
+    {
+        unsigned char header[80];
+        for (auto& b : header) b = static_cast<unsigned char>(rng() & 0xff);
+        unsigned char want[32], portable[32], tensor[32];
+        matmulpow::Hash(header, 512, want);
+        aperture_gpu_v1::Miner miner(devices[0].index, 512);
+        miner.SetTensorCores(false);
+        miner.Hash(header, portable);
+        miner.SetTensorCores(true);
+        miner.Hash(header, tensor);
+        const bool ok = memcmp(want, portable, 32) == 0 && memcmp(want, tensor, 32) == 0;
+        std::printf("n= 512 both product paths: %s\n", ok ? "bit-identical to the node's reference" : "MISMATCH");
+        failures += !ok;
+    }
+
     // The target comparison: the same hash must be found and not found in the
     // same places as on the CPU.
     {
@@ -107,6 +124,20 @@ int main()
         }
         const double gpu_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
+        // The same with the int8 tensor cores, where the device has them.
+        double tensor_s = 0;
+        {
+            aperture_gpu_v1::Miner tc(devices[0].index, n);
+            tc.SetTensorCores(true);
+            tc.Hash(header, out);
+            const auto t1 = std::chrono::steady_clock::now();
+            for (int i = 0; i < rounds; ++i) {
+                header[0] = static_cast<unsigned char>(i);
+                tc.Hash(header, out);
+            }
+            tensor_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        }
+
         t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < rounds; ++i) {
             header[0] = static_cast<unsigned char>(i);
@@ -116,6 +147,7 @@ int main()
 
         std::printf("n=%u: GPU %.1f hashes/s (%.3f ms/nonce), CPU %.1f hashes/s (%.3f ms/nonce), speedup %.1fx\n", n,
                     rounds / gpu_s, 1000.0 * gpu_s / rounds, rounds / cpu_s, 1000.0 * cpu_s / rounds, cpu_s / gpu_s);
+        std::printf("       tensor cores: %.1f hashes/s (%.3f ms/nonce)\n", rounds / tensor_s, 1000.0 * tensor_s / rounds);
     }
 
     std::printf("%s\n", failures ? "FAILED" : "PASSED");

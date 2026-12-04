@@ -480,6 +480,9 @@ int main(int argc, char** argv)
         std::unique_ptr<aperture_gpu_v1::Miner> miner;
         try {
             miner = std::make_unique<aperture_gpu_v1::Miner>(devices[opt.device].index, opt.dim);
+            // The int8 tensor cores, where the device and the dimension have
+            // them; the product is the same either way.
+            miner->SetTensorCores(true);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "the device could not be prepared: %s\n", e.what());
             return 1;

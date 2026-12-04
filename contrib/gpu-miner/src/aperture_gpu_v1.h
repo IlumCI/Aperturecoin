@@ -64,6 +64,15 @@ public:
     Miner& operator=(const Miner&) = delete;
 
     /**
+     * Enables the int8 tensor-core path for the product.
+     *
+     * It needs sm_75+ and a dimension that is a multiple of 64 (the
+     * production dimension, 512, is); with anything else the portable dp4a
+     * path is used, and the result is the same either way.
+     */
+    void SetTensorCores(bool enabled);
+
+    /**
      * Runs one nonce's hash on the device.
      *
      * out_pow receives the 32-byte proof-of-work hash, which is what the node

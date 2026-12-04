@@ -159,11 +159,18 @@ an address. The miner loops over nonces, and the device computes the whole
 proof of work for each one: the XOF that generates the matrices, the int8
 GEMM, the tree hash of the product, and the final hash.
 
+The product has two paths on the device: the portable `dp4a` path (CUDA sm_61+
+and HIP) and the int8 tensor cores (WMMA m16n16k16, sm_75+, dimension a
+multiple of 64 - the production dimension 512 is). Both give the same hash, bit
+for bit, because the product is exact integer arithmetic and the reduction
+order cannot change it.
+
 **Verified on an RTX 3050 Laptop (sm_86), CUDA 13.5, 2026-12-04**: against a
-regtest node, the miner mined blocks that the node accepted, at 2,950 hashes per
-second (0.339 ms per nonce) - 37x the optimised CPU's 12.67 ms per nonce. The
+regtest node, the miner mined blocks that the node accepted, at 3,306 hashes per
+second (0.302 ms per nonce) with the tensor cores and 2,916 (0.343 ms) with
+the portable path - 37x to 42x the optimised CPU's 12.67 ms per nonce. The
 device's proof-of-work hash is bit-identical to the node's own reference at
-every dimension (`aperture_gpu_v1_selftest`).
+every dimension and on both product paths (`aperture_gpu_v1_selftest`).
 
 `check_compile.sh <cuda-root>` repeats the compile checks without nvcc or a
 GPU. The CUDA root can be assembled from the `nvidia-cuda-runtime-cu12`,

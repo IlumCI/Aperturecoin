@@ -69,6 +69,8 @@
 __device__ inline int Dp4a(int a, int b, int c) { return __builtin_amdgcn_sdot4(a, b, c, false); }
 #else
 #include <cuda_runtime.h>
+#include <mma.h>
+using namespace nvcuda;
 #define gpuError_t cudaError_t
 #define gpuSuccess cudaSuccess
 #define gpuMalloc cudaMalloc
@@ -246,6 +248,95 @@ __global__ void KGemm(const int8_t* a, const int8_t* bt, int32_t* c, unsigned n)
 }
 
 // ---------------------------------------------------------------------------
+// The int8 GEMM on the tensor cores.
+//
+// The dp4a path above is portable (CUDA sm_61+ and HIP). On sm_75+ the int8
+// tensor cores do the same product faster: WMMA m16n16k16 with int32
+// accumulation.
+//
+// The operands are staged the other way round from the dp4a path: A stays
+// row-major (i-major, k-minor) and B stays row-major too (k-major,
+// j-minor), so a WMMA fragment of B is a plain row-major 16x16 tile and no
+// transpose of B is needed. The accumulation is exact for the same reason as
+// in the dp4a path: |C[i][j]| <= n * 128 * 128, which is 256 times below the
+// int32 maximum at n = 512, so the result does not depend on the order of the
+// additions.
+//
+// The tile is 64x64 and each of the four warps computes a 32x32 corner of it
+// as 2x2 fragments of 16x16. The dimension must be a multiple of 64, which
+// the production dimension (512) is; other dimensions use the dp4a path.
+// ---------------------------------------------------------------------------
+
+#if !defined(APERTURE_HIP)
+
+#define WMMA_TILE 64
+#define WMMA_STRIDE 64
+
+__global__ void KGemmWmma(const int8_t* a, const int8_t* b, int32_t* c, unsigned n)
+{
+    __shared__ __align__(32) int8_t sa[WMMA_TILE][WMMA_STRIDE];
+    __shared__ __align__(32) int8_t sb[WMMA_TILE][WMMA_STRIDE];
+
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned i0 = blockIdx.y * WMMA_TILE, j0 = blockIdx.x * WMMA_TILE;
+    const unsigned wm = (warp / 2) * 32, wn = (warp % 2) * 32;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int> acc[2][2];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) wmma::fill_fragment(acc[mi][ni], 0);
+
+    for (unsigned k0 = 0; k0 < n; k0 += WMMA_TILE) {
+        // The tiles: 16 bytes per thread, fully coalesced.
+        for (unsigned idx = threadIdx.x * 16; idx < WMMA_TILE * WMMA_TILE; idx += blockDim.x * 16) {
+            const unsigned r = idx / WMMA_TILE, c = idx % WMMA_TILE;
+            *reinterpret_cast<int4*>(&sa[r][c]) =
+                *reinterpret_cast<const int4*>(a + static_cast<size_t>(i0 + r) * n + k0 + c);
+            *reinterpret_cast<int4*>(&sb[r][c]) =
+                *reinterpret_cast<const int4*>(b + static_cast<size_t>(k0 + r) * n + j0 + c);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned kk = 0; kk < WMMA_TILE; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::row_major> fb;
+            // Each accumulator needs its own pair of fragments: acc[mi][ni]
+            // covers rows wm+mi*16 and columns wn+ni*16.
+            wmma::load_matrix_sync(fa, &sa[wm + 0 * 16][kk], WMMA_STRIDE);
+            wmma::load_matrix_sync(fb, &sb[kk][wn + 0 * 16], WMMA_STRIDE);
+            wmma::mma_sync(acc[0][0], fa, fb, acc[0][0]);
+            wmma::load_matrix_sync(fb, &sb[kk][wn + 16], WMMA_STRIDE);
+            wmma::mma_sync(acc[0][1], fa, fb, acc[0][1]);
+            wmma::load_matrix_sync(fa, &sa[wm + 16][kk], WMMA_STRIDE);
+            wmma::load_matrix_sync(fb, &sb[kk][wn + 0 * 16], WMMA_STRIDE);
+            wmma::mma_sync(acc[1][0], fa, fb, acc[1][0]);
+            wmma::load_matrix_sync(fb, &sb[kk][wn + 16], WMMA_STRIDE);
+            wmma::mma_sync(acc[1][1], fa, fb, acc[1][1]);
+        }
+        __syncthreads();
+    }
+
+    __shared__ int32_t sc[WMMA_TILE][WMMA_TILE + 4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            wmma::store_matrix_sync(&sc[wm + mi * 16][wn + ni * 16], acc[mi][ni], WMMA_TILE + 4, wmma::mem_row_major);
+        }
+    }
+    __syncwarp();
+    for (unsigned t = lane; t < 32 * 32; t += 32) {
+        const unsigned r = t / 32, cc = t % 32;
+        const unsigned gi = i0 + wm + r, gj = j0 + wn + cc;
+        if (gi < n && gj < n) c[static_cast<size_t>(gi) * n + gj] = sc[wm + r][wn + cc];
+    }
+}
+
+#endif  // !APERTURE_HIP
+
+// ---------------------------------------------------------------------------
 // The tree hash.
 //
 // The chunk chaining values are computed one chunk per thread: the chunks are
@@ -355,6 +446,8 @@ __global__ void KTree(const uint8_t* product, uint64_t n_bytes, uint32_t* buf_a,
 struct Miner::Impl {
     int device{0};
     unsigned int n{0};
+    bool tensor_cores{false};      //!< the caller asked for the tensor-core path
+    bool tensor_cores_ok{false};   //!< and the device and the dimension allow it
     int8_t* d_a{nullptr};
     int8_t* d_b{nullptr};
     int8_t* d_bt{nullptr};
@@ -403,6 +496,13 @@ Miner::Miner(int device, unsigned int n) : m_impl(new Impl())
     m_impl->n = n;
     const size_t nn = static_cast<size_t>(n) * n;
 
+    // The int8 tensor cores need sm_75+ (and HIP has no equivalent, so the
+    // portable path is the only one there).
+    gpuDeviceProp prop;
+    if (gpuGetDeviceProperties(&prop, device) == gpuSuccess) {
+        m_impl->tensor_cores_ok = prop.major >= 7 && n % 64 == 0;
+    }
+
     GPU_CHECK(gpuMalloc(&m_impl->d_a, nn));
     GPU_CHECK(gpuMalloc(&m_impl->d_b, nn));
     GPU_CHECK(gpuMalloc(&m_impl->d_bt, nn));
@@ -435,18 +535,27 @@ bool Miner::RunNonce(const unsigned char header[80], const unsigned char* target
     GPU_CHECK(gpuGetLastError());
 
     // 2. C = A * B.
-    if (n % 32 == 0) {
-        KTranspose<32><<<dim3(n / 32, n / 32), dim3(32, 8)>>>(im.d_b, im.d_bt, n);
+    bool tensor_cores{false};
+#if !defined(APERTURE_HIP)
+    tensor_cores = im.tensor_cores && im.tensor_cores_ok;
+#endif
+    if (tensor_cores) {
+        // The tensor-core path reads B as it is, so there is no transpose.
+        KGemmWmma<<<dim3(n / 64, n / 64), 128>>>(im.d_a, im.d_b, im.d_c, n);
     } else {
-        KTranspose<16><<<dim3(n / 16, n / 16), dim3(16, 8)>>>(im.d_b, im.d_bt, n);
-    }
-    GPU_CHECK(gpuGetLastError());
-    if (n % 64 == 0) {
-        KGemm<64><<<dim3(n / 64, n / 64), 256>>>(im.d_a, im.d_bt, im.d_c, n);
-    } else if (n % 32 == 0) {
-        KGemm<32><<<dim3(n / 32, n / 32), 64>>>(im.d_a, im.d_bt, im.d_c, n);
-    } else {
-        KGemm<16><<<dim3(n / 16, n / 16), 16>>>(im.d_a, im.d_bt, im.d_c, n);
+        if (n % 32 == 0) {
+            KTranspose<32><<<dim3(n / 32, n / 32), dim3(32, 8)>>>(im.d_b, im.d_bt, n);
+        } else {
+            KTranspose<16><<<dim3(n / 16, n / 16), dim3(16, 8)>>>(im.d_b, im.d_bt, n);
+        }
+        GPU_CHECK(gpuGetLastError());
+        if (n % 64 == 0) {
+            KGemm<64><<<dim3(n / 64, n / 64), 256>>>(im.d_a, im.d_bt, im.d_c, n);
+        } else if (n % 32 == 0) {
+            KGemm<32><<<dim3(n / 32, n / 32), 64>>>(im.d_a, im.d_bt, im.d_c, n);
+        } else {
+            KGemm<16><<<dim3(n / 16, n / 16), 16>>>(im.d_a, im.d_bt, im.d_c, n);
+        }
     }
     GPU_CHECK(gpuGetLastError());
 
@@ -471,6 +580,8 @@ bool Miner::RunNonce(const unsigned char header[80], const unsigned char* target
     GPU_CHECK(gpuDeviceSynchronize());
     return true;
 }
+
+void Miner::SetTensorCores(bool enabled) { m_impl->tensor_cores = enabled; }
 
 bool Miner::Hash(const unsigned char header[80], unsigned char out_pow[32])
 {
