@@ -186,11 +186,16 @@ What this slice does not do
 ---------------------------
 
 - **More than one provider per job.** The clearing price is uniform and the
-  escrow is bounded, but the level of one job is one renter and one provider:
-  the buyer's leaf checks the provider's output at its own input index, which
-  does not extend to summing over several providers. The multi-provider case
-  is the next piece of the market, and it wants the order's escrow split into
-  one escrow per provider.
+  escrow is bounded, but the level of one job is one renter and one provider.
+  The multi-provider case is not just a matter of summing: the batch
+  auction's multi-seller structure works because the commodity is divisible
+  (each seller hands over a share of the tokens and the buyer receives all of
+  them), while a job's *result* is one artifact. So the multi-provider job
+  needs either a divisible job - the result composed from shares, with the
+  acceptance test on the composition - or providers competing for the whole
+  job, which is not the uniform-price fill at all. Both are design choices
+  about what a job is, not about the auction, and they are the next thing to
+  settle.
 - **The peg and the redemption.** Decided (`doc/revenue.md`, "Who is on the
   hook for the credit"): the treasury issues the credit, the reserve of
   locked SCIENCE is the on-chain floor at a protocol rate, and a redemption
