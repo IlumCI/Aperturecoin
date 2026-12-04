@@ -951,6 +951,12 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 case OP_SIZE:
                 {
                     // (in -- in size)
+                    // ApertureCoin: the operand stays on the stack, unlike
+                    // Bitcoin Core, which pops it. The batch auction's and the
+                    // compute market's marker checks read the clearing price
+                    // out of the stack after an OP_SIZE and depend on this.
+                    // script_OP_SIZE_keeps_its_operand pins the behaviour; see
+                    // doc/covenants.md, "A deviation from Bitcoin Core".
                     if (stack.size() < 1)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
                     CScriptNum bn(stacktop(-1).size());

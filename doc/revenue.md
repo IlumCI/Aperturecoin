@@ -247,6 +247,55 @@ market jobs are exactly that. The chain's own training rounds are authorized
 by consensus, committed before the round, and fresh per epoch - the same
 shape, which is why the same formality applies to both.
 
+### Where the money comes from, and where it goes
+
+The chain's revenue has to fund the compute and the research, and it has to be
+worth something to the party that runs them. Those are the same money, and
+the way they are connected is what makes the design honest rather than a
+charity:
+
+```
+renters (dollars)
+   |  the treasury issues credits against a burn of SCIENCE
+   v
+the market: jobs for credits
+   |  the providers are paid in SCIENCE, redeemed from the reserve
+   v
+providers (SCIENCE)          the market's margin: the treasury's spread
+   |                                    |
+   v                                    v
+the owners of SCIENCE            the research fund: the chain's own rounds
+```
+
+**The owner's money is the token's value.** The development fund, the mining
+revenue and the treasury's holdings are all denominated in SCIENCE, so what
+the owner earns is what the token is worth. And the token is worth what the
+market's volume is worth, because the buyers are the ones who put real money
+in and they only do that if the chain is useful. So the owner's revenue and
+the chain's usefulness are the same quantity, measured from two ends: the
+owner earns by the market being useful, and the VDR is the check on whether
+it is.
+
+**The market's margin is the collective's compute.** The spread between what
+the renters pay and what the providers receive is the market's margin, and it
+is spent on the chain's own training rounds - the collective's money buys the
+collective's compute. That is what makes the credit worth something that is
+not the token's price: the credit is a claim on work that has been done.
+
+Two consequences worth naming:
+
+- **The owner's incentive to make the chain useful is structural, not
+  sentimental.** If the market has no external buyers, there is no margin, no
+  research funding and no token demand; the owner is left with the subsidy.
+  The design's job is then not to prevent the owner from taking the surplus
+  - that is the plan's job - but to make the surplus's *size* visible and its
+  *destination* a decision rather than a default.
+- **The VDR is the check that the substance is real.** It measures the
+  chain's own work against its cost, and it is computed from the rounds and
+  the market, not from what the chain says about itself. Whether it is
+  published is a separate question (`doc/cuts.md`: the number is kept, the
+  disclosure is not owed); that it is *computed* is not optional.
+
 ### The research fund
 
 The research pool that pays for the chain's own training rounds is funded

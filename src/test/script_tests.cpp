@@ -1300,6 +1300,24 @@ BOOST_AUTO_TEST_CASE(script_standard_push)
     }
 }
 
+BOOST_AUTO_TEST_CASE(script_OP_SIZE_keeps_its_operand)
+{
+    // OP_SIZE does not pop its operand in this tree; Bitcoin Core's does. The
+    // difference is load-bearing and not cosmetic: the batch auction's and
+    // the compute market's marker checks read the clearing price out of the
+    // stack after an OP_SIZE, and they only work because the operand stays.
+    //
+    // The script below adds the operand and the size: it succeeds here, and
+    // under Bitcoin Core's semantics it would fail with an invalid stack
+    // operation. If this test ever fails, the marker checks have to be
+    // rewritten (or the semantics changed back), not the other way round.
+    ScriptError err;
+    CScript script = CScript() << OP_2 << OP_SIZE << OP_ADD;
+    BOOST_CHECK_MESSAGE(VerifyScript(script, CScript() << OP_1, nullptr, SCRIPT_VERIFY_NONE, BaseSignatureChecker(), &err),
+                        "OP_SIZE must keep its operand");
+    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+}
+
 BOOST_AUTO_TEST_CASE(script_IsPushOnly_on_invalid_scripts)
 {
     // IsPushOnly returns false when given a script containing only pushes that

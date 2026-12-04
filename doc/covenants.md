@@ -71,3 +71,23 @@ Tests
 |---|---|
 | `src/test/script_tapscript_ext_tests.cpp` | Every opcode's result and each error path. It also checks `IsOpSuccess` and runs the CTV template hash against a known transaction. |
 | `test/functional/feature_covenants.py` | P2TR script-path spends through mempool and block validation. |
+
+A deviation from Bitcoin Core
+----------------------------
+
+`OP_SIZE` does **not** pop its operand in this tree; Bitcoin Core's does. The
+difference is load-bearing rather than cosmetic: the batch auction's marker
+check (`doc/batch-auctions.md`) and the compute market's
+(`doc/compute-market.md`) read the clearing price out of the stack after an
+`OP_SIZE`, and they only work because the operand stays there.
+
+`script_OP_SIZE_keeps_its_operand` in `src/test/script_tests.cpp` pins the
+behaviour, so a Bitcoin rebase that restores the popping semantics fails the
+build instead of silently breaking the auction. Restoring Bitcoin's semantics
+here is possible - the marker checks need one extra `OP_DUP` each - but it
+also means checking the agent mandates in
+`contrib/aperture-sdk/aperture_sdk/mandate.py`, which are only exercised
+through the Stratum V2 stack, and that stack cannot be built here (no
+`libcapnp-dev`). So it is a change to make with the Stratum V2 build
+available, not one to make blind.
+
