@@ -118,9 +118,10 @@ sealed orders.
 
 - **Renters pay in a stable, USD-pegged credit.** A credit is minted against
   a category whose value is pegged to the dollar.
-- **The credit is minted by burning SCIENCE.** Every credit in circulation is
-  backed by burned SCIENCE, so the burn is not a slogan but the mechanism that
-  ties the two sides together.
+- **The credit is minted by locking SCIENCE.** Every credit in circulation is
+  backed by SCIENCE locked in the reserve, at the protocol's pegged rate, so
+  the lock is not a slogan but the mechanism that ties the two sides
+  together.
 - **Providers are paid in SCIENCE**, from the burned pool.
 - **The buyer never holds SCIENCE to buy compute.** The token is the reward
   asset and the settlement unit between the protocol and the providers; it is
@@ -142,8 +143,9 @@ The renter's dollars have to become credits somehow, and the answer is that
 SCIENCE, and the burned SCIENCE is the reserve. So:
 
 - **The on-chain floor.** A credit redeems for SCIENCE out of the reserve, at
-  the protocol's ratio. The redeemer's floor is the reserve, not the issuer's
-  promise, and the reserve grows with every mint.
+  the protocol's rate - a constant, not a market price, which is what makes it
+  a peg. The redeemer's floor is the reserve, not the issuer's promise, and
+  the reserve grows with every mint.
 - **The dollar peg is the issuer's promise.** The issuer holds the fiat and
   stands behind the credit's dollar value; that is a real credit risk, taken
   deliberately, by the party that is already trusted with the model.
@@ -352,11 +354,12 @@ Open items
 - **Does anyone buy?** The evidence says the buyers who pay are enterprises
   with a problem to solve, not the sector's own participants. Finding them is
   a business task, not a protocol task, and no protocol fixes it.
-- **The credit category's peg** now has a mechanism: the issuer (the chain's
-  treasury) stands behind the dollar value, and the burned reserve is the
-  on-chain floor (see "Who is on the hook for the credit"). What is left is
-  the issuer's own credit risk and the ratio at which the reserve redeems,
-  which is a governance parameter rather than a design question.
+- **The credit category's peg** has a mechanism: the issuer (the chain's
+  treasury) stands behind the dollar value, and the reserve of locked SCIENCE
+  is the on-chain floor at the protocol's rate (see "Who is on the hook for
+  the credit"). What is left is the issuer's own credit risk and the dollar
+  price it charges for a credit, which are commercial questions rather than
+  design ones.
 - **Verification cost for a training job** is a committee re-execution, which
   is GPU-hours. If a job costs less to run than to check, the market does not
   clear. Jobs need to be big enough that checking is worth it, or the

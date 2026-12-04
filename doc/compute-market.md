@@ -58,13 +58,19 @@ The buyer pays in a credit: a fungible token category whose value is pegged to
 the dollar. A credit is minted **only against a burn of SCIENCE**:
 
 - the category holds a *minting* capability, in a covenant-locked output;
-- the covenant requires the minting transaction to contain a burn: an output
-  of at least `burn_min_sats` SCIENCE to a provably unspendable Taproot output
-  (the nothing-up-my-sleeve key with no script path);
-- so every credit in circulation is backed by burned SCIENCE, and the burn is
-  the mechanism rather than a slogan;
+- the covenant requires the minting transaction to contain the **reserve's
+  order** holding at least the pegged value of the credits it issues. The
+  reserve's order is a *fixed* order - a fixed quantity and a fixed limit -
+  so its script is a constant and the covenant can pin it;
+- so every credit in circulation is backed by SCIENCE that is locked, not
+  destroyed, and the lock is the mechanism rather than a slogan;
 - the minting transaction re-creates the minting capability, so the supply can
-  grow with demand and every new credit is a fresh burn.
+  grow with demand and every new credit is a fresh lock.
+
+The peg's rate - how much SCIENCE one credit redeems for - is a protocol
+constant, not a market price. That is what makes it a peg: the reserve's
+orders are all at that rate, so every credit has exactly that much SCIENCE
+behind it, and the reserve's orders are what the redemption fills.
 
 The *peg* - what keeps the credit worth a dollar - is a market question, not a
 consensus one, and the mechanism for it is an open item (see the end).
@@ -159,24 +165,22 @@ the collective's compute.
 
 Two things this raises, and they are the economics rather than the code:
 
-- **Is the burn a destruction or a lock?** The slice built it as a
-  destruction: the minting covenant requires the mint to burn SCIENCE to a
-  provably unspendable output, so the burned SCIENCE is gone. But then the
-  reserve has no SCIENCE to redeem against, and the reserve has to be funded
-  from somewhere else. If the burn instead *locks* the SCIENCE in the
-  reserve's order, the reserve is self-funding and every credit is backed on
-  chain; the cost is that the reserve's order has to be a fixed script for
-  the minting covenant to be able to pin it, which means a fixed exchange
-  rate rather than a discovered one. **The recommendation is the lock**: it
-  is the only version where "every credit in circulation is backed by burned
-  SCIENCE" is true rather than aspirational, and a fixed rate is what a
-  stablecoin is.
+- **The burn is a lock, not a destruction.** It was built as a destruction
+  first - the minting covenant required the mint to burn SCIENCE to a
+  provably unspendable output - and that turned out to contradict the rest of
+  the design: a destroyed reserve has no SCIENCE to redeem against, so
+  "providers are paid in SCIENCE, from the burned pool" could not be true.
+  The lock fixes it: the mint leaves the SCIENCE in the reserve's order, the
+  redemption fills that order, and the provider receives the SCIENCE. The
+  cost is that the reserve's order must be a *fixed* script for the minting
+  covenant to pin it, which means a fixed exchange rate rather than a
+  discovered one - which is what a peg is.
 - **Who stands behind the dollar?** The on-chain floor is the reserve, in
-  SCIENCE. The dollar value is the treasury's promise, which is a real credit
-  risk taken by the party that also runs the model. That is the price of a
-  semi-decentralised chain with a trusted core, and it should be stated
-  rather than smoothed over (`doc/revenue.md`, "Who is on the hook for the
-  credit").
+  SCIENCE, at the protocol's rate. The dollar value is the treasury's
+  promise, which is a real credit risk taken by the party that also runs the
+  model. That is the price of a semi-decentralised chain with a trusted core,
+  and it should be stated rather than smoothed over (`doc/revenue.md`, "Who
+  is on the hook for the credit").
 
 What this slice does not do
 ---------------------------
@@ -187,12 +191,12 @@ What this slice does not do
   does not extend to summing over several providers. The multi-provider case
   is the next piece of the market, and it wants the order's escrow split into
   one escrow per provider.
-- **The peg and the redemption.** The mechanism is decided
-  (`doc/revenue.md`, "Who is on the hook for the credit"): the treasury issues
-  the credit, the reserve of burned SCIENCE is the on-chain floor, and a
-  redemption converts credits into SCIENCE. What is not decided is whether
-  the burn destroys the SCIENCE or locks it in the reserve, and whether the
-  redemption's rate is fixed or discovered - see "The redemption" above.
+- **The peg and the redemption.** Decided (`doc/revenue.md`, "Who is on the
+  hook for the credit"): the treasury issues the credit, the reserve of
+  locked SCIENCE is the on-chain floor at a protocol rate, and a redemption
+  converts credits into SCIENCE. What is left is the treasury's own dollar
+  price for a credit, which is the issuer's commercial decision and its
+  commercial risk.
 - **Revenue routing.** Market revenue to buyback-and-burn and to the training
   fund is a chain-level policy decision. The revenue is the credits the
   reserve retires, and the spending side is the chain's own rounds, which

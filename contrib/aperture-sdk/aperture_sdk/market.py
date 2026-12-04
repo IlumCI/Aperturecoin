@@ -52,17 +52,27 @@ from test_framework.script import (
     OP_SWAP, OP_TXOUTPUTCOUNT, OP_UTXOVALUE, OP_VERIFY, TaprootSignatureHash, taproot_construct,
 )
 
+from . import auction
 from . import scriptnum
 from .payments import NUMS_XONLY
 
 #: The market's marker tag. The batch auction's is "APXP".
 TAG = b"APXM"
 
-#: The burn: a Taproot output to the nothing-up-my-sleeve key with no script
-#: path, so nobody can spend it and the SCIENCE in it is destroyed. (An
-#: OP_RETURN output cannot hold a value under the standardness rules, so the
-#: provably unspendable Taproot output is the burn.)
-BURN_SCRIPT = taproot_construct(NUMS_XONLY, []).scriptPubKey
+#: The rate: how much SCIENCE one credit redeems for. It is a protocol
+#: constant, not a market price, which is what makes the peg a peg rather
+#: than a floating rate: the reserve's orders are fixed at this rate, so
+#: every credit in circulation has exactly this much SCIENCE behind it.
+PEG_RATE = 1
+
+#: The reserve's order: the buy order that redeems the credits for SCIENCE.
+#: It is an ordinary order of the batch auction (doc/batch-auctions.md) with
+#: the credit category as the commodity - the treasury escrows SCIENCE and
+#: buys the credits back - and it is fixed, so that the minting covenant can
+#: pin its script.
+def ReserveOrder(category_hex, quantity, owner_xonly, owner_spk, rate=PEG_RATE):
+    """The reserve's order: it holds SCIENCE and buys the credits back."""
+    return auction.Order("buy", category_hex, quantity, rate, owner_xonly, owner_spk)
 
 
 def marker_prefix(job_category_hex):
@@ -87,18 +97,29 @@ def _marker_check(job_category_hex):
 
 
 class CreditMint:
-    """The credit minting output: the minting capability, locked to a burn.
+    """The credit minting output: the minting capability, locked to the reserve.
 
     The covenant is checked when the output is spent, that is, in the minting
-    transaction: the output right after the minting input must be a burn of at
-    least `burn_min_sats` SCIENCE and must carry the burn script.
+    transaction: the output right after the minting input must be the reserve's
+    order and must hold at least `reserve_min_sats` of SCIENCE.
+
+    The reserve's order is a *fixed* order (a fixed quantity and a fixed
+    limit), so its script is a constant and the covenant can pin it. That is
+    what makes the lock auditable: anyone can check that a mint left SCIENCE
+    behind against the credits it issued.
+
+    The lock is not a guarantee that the issuer is honest - the issuer holds
+    the minting capability and could mint without backing. It is the issuer's
+    own accounting, on chain, where the trust in the issuer's credit is
+    exactly the trust this chain has chosen to take (doc/revenue.md, "Who is
+    on the hook for the credit").
     """
 
-    def __init__(self, owner_xonly, burn_min_sats):
-        self.burn_min_sats = burn_min_sats
+    def __init__(self, owner_xonly, reserve_script, reserve_min_sats):
+        self.reserve_min_sats = reserve_min_sats
         self.covenant = CScript([
-            OP_INPUTINDEX, OP_1ADD, OP_OUTPUTBYTECODE, BURN_SCRIPT, OP_EQUALVERIFY,
-            OP_INPUTINDEX, OP_1ADD, OP_OUTPUTVALUE, burn_min_sats, OP_GREATERTHANOREQUAL,
+            OP_INPUTINDEX, OP_1ADD, OP_OUTPUTBYTECODE, bytes(reserve_script), OP_EQUALVERIFY,
+            OP_INPUTINDEX, OP_1ADD, OP_OUTPUTVALUE, reserve_min_sats, OP_GREATERTHANOREQUAL,
         ])
         cancel = CScript([owner_xonly, OP_CHECKSIG])
         self.info = taproot_construct(NUMS_XONLY, [("mint", self.covenant), ("cancel", cancel)])

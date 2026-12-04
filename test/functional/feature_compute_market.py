@@ -23,7 +23,9 @@ from decimal import Decimal
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
 from aperture_sdk.auction import Order, marker_script as auction_marker  # noqa: E402
-from aperture_sdk.market import BURN_SCRIPT, BuyOrder, CreditMint, SellOrder, marker_script  # noqa: E402
+from aperture_sdk.market import (  # noqa: E402
+    BuyOrder, CreditMint, PEG_RATE, ReserveOrder, SellOrder, marker_script,
+)
 from aperture_sdk.mandate import xonly  # noqa: E402
 
 from test_framework.key import generate_privkey  # noqa: E402
@@ -92,7 +94,14 @@ class ComputeMarketTest(BitcoinTestFramework):
         minting_utxo = next(o for o in self.node.listtokens()["outputs"] if o.get("tokenData", {}).get("category") == self.credit_category)
 
         mint_key = generate_privkey()
-        mint = CreditMint(xonly(mint_key), BURN_MIN)
+        # One script for the treasury's side: self.spk() would mint a new
+        # address on every call, and the orders' leaves compare their own
+        # script with the settlement's output.
+        payee = self.spk()
+        # The reserve's order is fixed, so the minting covenant can pin it: the
+        # credits a mint issues are backed by exactly this much SCIENCE.
+        reserve = ReserveOrder(self.credit_category, ESCROW, xonly(mint_key), payee)
+        mint = CreditMint(xonly(mint_key), bytes(reserve.script_pubkey), ESCROW * PEG_RATE)
         minting_txid = self.fund([
             CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, nft="minting") + bytes(mint.script_pubkey))),
         ], token_inputs=[minting_utxo])
@@ -106,11 +115,11 @@ class ComputeMarketTest(BitcoinTestFramework):
         self.log.info("Credits are minted against a burn of SCIENCE")
         buyer = self.spk()
 
-        def mint_tx(burn, amount=ESCROW):
+        def mint_tx(lock, amount=ESCROW):
             """The minting transaction: the minting input, the SCIENCE, the credits.
 
             It re-creates the minting capability, so the credit supply can
-            grow with demand: every mint is a fresh burn.
+            grow with demand: every mint is a fresh lock.
             """
             science = next(u for u in self.node.listunspent() if u["amount"] > 1)
             science_value = int(science["amount"] * 10**8)
@@ -119,11 +128,14 @@ class ComputeMarketTest(BitcoinTestFramework):
             tx.vin = [CTxIn(COutPoint(int(minting_utxo["txid"], 16), minting_utxo["vout"])),
                       CTxIn(COutPoint(int(science["txid"], 16), science["vout"]))]
             tx.vout = [CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=amount) + buyer))]
-            if burn:
-                tx.vout.append(CTxOut(BURN_MIN, CScript(BURN_SCRIPT)))
+            if lock:
+                # The lock: the reserve's order, holding the SCIENCE that
+                # backs the credits this mint issues.
+                tx.vout.append(CTxOut(ESCROW * PEG_RATE + DUST, CScript(bytes(reserve.script_pubkey))))
             tx.vout.append(CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, nft="minting") +
                                                  bytes(mint.script_pubkey))))
-            tx.vout.append(CTxOut(science_value - (BURN_MIN if burn else 0) - DUST - 20_000, CScript(buyer)))
+            tx.vout.append(CTxOut(science_value - (ESCROW * PEG_RATE + DUST if lock else 0) - DUST - 20_000,
+                                   CScript(buyer)))
             # The wallet signs the SCIENCE input; the minting input is signed
             # by its covenant, whose witness is set afterwards (a P2WPKH
             # signature does not commit to the other inputs' witnesses).
@@ -132,22 +144,25 @@ class ComputeMarketTest(BitcoinTestFramework):
             signed.rehash()
             return signed
 
-        self.log.info("A mint without the burn is rejected")
-        self.check(mint_tx(burn=False), False, "EQUALVERIFY")
+        self.log.info("A mint that does not lock the reserve's SCIENCE is rejected")
+        self.check(mint_tx(lock=False), False, "EQUALVERIFY")
 
-        self.log.info("The mint with the burn is accepted")
-        tx = mint_tx(burn=True)
+        self.log.info("The mint that locks the reserve's SCIENCE is accepted")
+        tx = mint_tx(lock=True)
         self.check(tx, True)
         self.node.sendrawtransaction(ToHex(tx))
         self.node.generatetoaddress(1, self.addr)
+        # The reserve's order is the mint's second output.
+        reserve_outpoint = (tx.rehash(), 1)
 
         self.log.info("The minting capability survives, so the supply can grow")
         # The mint re-created the minting capability in its third output.
         minting_utxo = {"txid": tx.rehash(), "vout": 2}
-        tx = mint_tx(burn=True)
+        tx = mint_tx(lock=True)
         self.check(tx, True)
         self.node.sendrawtransaction(ToHex(tx))
         self.node.generatetoaddress(1, self.addr)
+        reserve_outpoint = (tx.rehash(), 1)
 
         # ------------------------------------------------------------------
         # The job: a category whose minting capability the provider holds.
@@ -240,20 +255,15 @@ class ComputeMarketTest(BitcoinTestFramework):
         # provider sells them and receives SCIENCE.
         # ------------------------------------------------------------------
         self.log.info("The provider redeems the credits for SCIENCE")
-        reserve_key = generate_privkey()
-        # One script for both sides: self.spk() would mint a new address on
-        # every call, and the orders' leaves compare their own script.
-        payee = self.spk()
-        redeem_sell = Order("sell", self.credit_category, ESCROW, 1, xonly(reserve_key), payee)
-        redeem_buy = Order("buy", self.credit_category, ESCROW, 1, xonly(provider_key), payee)
+        redeem_sell = Order("sell", self.credit_category, ESCROW, PEG_RATE, xonly(mint_key), payee)
 
         credits = next(o for o in self.node.listtokens()["outputs"]
                        if o.get("tokenData", {}).get("category") == self.credit_category)
-        science = next(u for u in self.node.listunspent() if u["amount"] > 1)
+        # The provider's sell order holds the credits; the reserve's order is
+        # the one the mint locked, and it is the one that redeems them.
         redeem_txid = self.fund([
             CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
                                  bytes(redeem_sell.script_pubkey))),
-            CTxOut(100_000, CScript(bytes(redeem_buy.script_pubkey))),
         ], token_inputs=[credits])
 
         # The settlement: the reserve receives the credits and keeps the
@@ -261,19 +271,22 @@ class ComputeMarketTest(BitcoinTestFramework):
         solver = next(u for u in self.node.listunspent() if u["amount"] > 1)
         tx = CTransaction()
         tx.nVersion = 2
-        tx.vin = [CTxIn(COutPoint(int(redeem_txid, 16), 1)), CTxIn(COutPoint(int(redeem_txid, 16), 2))]
+        tx.vin = [CTxIn(COutPoint(int(redeem_txid, 16), 1)), CTxIn(COutPoint(int(reserve_outpoint[0], 16),
+                                                                             reserve_outpoint[1]))]
         tx.vin.append(CTxIn(COutPoint(int(solver["txid"], 16), solver["vout"])))
         # The outputs are in the order of the inputs: the seller's payout, the
         # buyer's payout, the change, the marker.
         tx.vout = [
-            CTxOut(ESCROW + DUST, CScript(payee)),
-            CTxOut(100_000 - ESCROW, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) + payee)),
+            # The seller gets quantity x price, plus the value its own order
+            # held.
+            CTxOut(ESCROW * PEG_RATE + DUST, CScript(payee)),
+            CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) + payee)),
             CTxOut(int(solver["amount"] * 10**8) - 20_000, CScript(self.spk())),
-            CTxOut(0, auction_marker(self.credit_category, 1)),
+            CTxOut(0, auction_marker(self.credit_category, PEG_RATE)),
         ]
         signed = FromHex(CTransaction(), self.node.signrawtransactionwithwallet(ToHex(tx))["hex"])
-        signed.wit.vtxinwit[0].scriptWitness.stack = redeem_sell.fill_witness(1)
-        signed.wit.vtxinwit[1].scriptWitness.stack = redeem_buy.fill_witness(1)
+        signed.wit.vtxinwit[0].scriptWitness.stack = redeem_sell.fill_witness(PEG_RATE)
+        signed.wit.vtxinwit[1].scriptWitness.stack = reserve.fill_witness(PEG_RATE)
         signed.rehash()
         self.check(signed, True)
         self.node.sendrawtransaction(ToHex(signed))
@@ -282,10 +295,9 @@ class ComputeMarketTest(BitcoinTestFramework):
         out = self.node.decoderawtransaction(ToHex(signed))["vout"]
         # The provider holds the SCIENCE and no credits.
         assert out[0].get("tokenData") is None
-        assert_equal(int(out[0]["value"] * 10**8), ESCROW + DUST)
-        # The reserve holds the credits and the change.
+        assert_equal(int(out[0]["value"] * 10**8), ESCROW * PEG_RATE + DUST)
+        # The reserve holds the credits it redeemed.
         assert_equal(out[1]["tokenData"]["amount"], str(ESCROW))
-        assert_equal(int(out[1]["value"] * 10**8), 100_000 - ESCROW)
 
         self.log.info("The buyer cancels an unfilled order and gets the escrow back")
         spent = CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
