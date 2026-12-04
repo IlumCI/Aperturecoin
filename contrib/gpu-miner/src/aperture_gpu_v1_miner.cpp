@@ -513,6 +513,12 @@ int main(int argc, char** argv)
         double last_report = 0;
         const auto started = std::chrono::steady_clock::now();
 
+        // The coinbase's extra nonce. Bumping it changes the merkle root and
+        // with it the whole nonce space, which is how a miner gets fresh work:
+        // the header's 32-bit nonce alone is a space of four billion hashes,
+        // which at the device's rate is weeks.
+        uint64_t extranonce = 1;
+
         for (;;) {
             // The node insists on the segwit rule set.
             UniValue rules(UniValue::VARR);
@@ -523,7 +529,7 @@ int main(int argc, char** argv)
             params.push_back(request);
             const Template t = ParseTemplate(rpc.Call("getblocktemplate", params));
 
-            const CMutableTransaction coinbase = BuildCoinbase(t, payout, hashes + 1);
+            const CMutableTransaction coinbase = BuildCoinbase(t, payout, extranonce);
 
             std::vector<uint256> leaves;
             leaves.push_back(CTransaction(coinbase).GetHash());
@@ -533,7 +539,15 @@ int main(int argc, char** argv)
             const uint32_t time = std::max(t.curtime, t.mintime);
             unsigned char header[80];
 
+            // A round is one extra nonce: the nonce space of one merkle
+            // root. It is bounded by time, not by the nonce field.
+            const auto round_start = std::chrono::steady_clock::now();
             for (uint32_t nonce = 0; nonce != 0xffffffffu; ++nonce) {
+                if ((nonce & 0xffff) == 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                                         round_start)
+                                                .count() > 60.0) {
+                    break;  // a new extra nonce, and with it a new nonce space
+                }
                 BuildHeader(header, t.version, t.prev, merkle_root, time, t.bits, nonce);
                 unsigned char pow[32];
                 miner->Hash(header, pow);
@@ -562,6 +576,8 @@ int main(int argc, char** argv)
             }
 
             if (opt.max_blocks > 0 && found_blocks >= opt.max_blocks) break;
+
+            ++extranonce;
 
             // The rate is reported every half minute, not every block: at the
             // real difficulty a block takes hours, and the RPC round trips
