@@ -336,6 +336,34 @@ Alongside it, and without ceremony:
 - the fraction of rounds whose candidate was promoted, and the score delta per
   promoted round.
 
+### How the number is computed
+
+The chain computes it from its own state, so nobody has to trust the
+treasury's books. `getrevenueshare` (doc/compute-market.md, "The accounting")
+walks a window of blocks and counts what the market did:
+
+- **the cost** is the chain's emissions over the window: the subsidy the chain
+  created, which is what the security budget was paid out of. The development
+  fund is a share of that subsidy rather than an addition to it, so it is
+  counted once and the fees are not counted at all - the fees are the users'
+  own coins coming back, not new supply.
+- **the revenue** is the credits the treasury took in: the credits the reserve
+  redeemed. Each is worth the peg's rate in satoshis of SCIENCE, so the two
+  sides are in the same unit before they are compared. The revenue is gross:
+  when the treasury spends the credits it collected on the chain's own rounds,
+  those credits return to it at the next redemption, so a treasury that
+  recycles everything has a net position of zero and a revenue of the whole
+  flow. Both are reported.
+- **VDR** is `(cost - revenue) / cost`, and the revenue share is its
+  complement.
+
+The peg, the credit category and the treasury's script are the market's
+configuration, and they are arguments to the call rather than chain
+parameters. That is deliberate: the peg is pinned by the reserve's order script
+and the category is a deployment choice, so neither is a consensus rule, and
+putting either in the chain's consensus parameters would make changing a
+market's configuration a hard fork.
+
 ### The honest version of the pitch
 
 The pitch is not "our GPU cycles do AI work for free". It is:

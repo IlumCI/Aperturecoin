@@ -377,6 +377,36 @@ class ComputeMarketTest(BitcoinTestFramework):
         out = self.node.decoderawtransaction(ToHex(signed))["vout"]
         assert_equal(out[1]["tokenData"]["amount"], str(price))
 
+        # ------------------------------------------------------------------
+        # The chain's view of the market: the revenue share.
+        # ------------------------------------------------------------------
+        self.log.info("The chain sees the market's volume and its revenue")
+        # The treasury is the payee: the credits the redemption brings back to
+        # it are the ones the market retired.
+        share = self.node.getrevenueshare(self.credit_category, payee.hex(), PEG_RATE)
+        # Two mints of ESCROW credits each; one redemption of ESCROW. The
+        # settlements and the escrows hand credits on rather than create them,
+        # so they do not count as issuance.
+        assert_equal(share["credits_issued"], 2 * ESCROW)
+        assert_equal(share["credits_retired"], ESCROW)
+        # The treasury recycled what it took in: it bought the next job with
+        # the credits the redemption returned, so its net position is zero
+        # while its gross revenue is the whole redemption.
+        assert_equal(share["credits_spent"], ESCROW)
+        assert_equal(share["treasury_net"], 0)
+        assert share["emissions"] > 0
+        assert share["blocks"] > 0
+        assert_equal(share["to_height"], self.node.getblockcount())
+        assert share["from_height"] <= share["to_height"]
+        cost = float(share["emissions"]) / PEG_RATE
+        assert abs(float(share["cost_credits"]) - cost) < 1e-6
+        vdr = (cost - ESCROW) / cost
+        assert abs(float(share["value_destruction_ratio"]) - vdr) < 1e-9
+        assert abs(float(share["revenue_share"]) - ESCROW / cost) < 1e-9
+        # The revenue is a fraction of the chain's cost, and the VDR is its
+        # complement: the share of the emissions the market did not replace.
+        assert abs(float(share["revenue_share"]) + float(share["value_destruction_ratio"]) - 1.0) < 1e-9
+
         self.log.info("The buyer cancels an unfilled order and gets the escrow back")
         spent = CTxOut(DUST, CScript(encode_token_prefix(self.credit_category, amount=ESCROW) +
                                      bytes(cancel_order.script_pubkey)))

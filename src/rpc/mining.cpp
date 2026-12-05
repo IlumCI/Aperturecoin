@@ -16,6 +16,7 @@
 #include <net.h>
 #include <node/context.h>
 #include <policy/fees.h>
+#include <primitives/token.h>
 #include <pow.h>
 #include <rpc/blockchain.h>
 #include <rpc/mining.h>
@@ -26,6 +27,7 @@
 #include <script/signingprovider.h>
 #include <shutdown.h>
 #include <txmempool.h>
+#include <undo.h>
 #include <univalue.h>
 #include <util/fees.h>
 #include <util/strencodings.h>
@@ -38,6 +40,7 @@
 #include <warnings.h>
 
 #include <memory>
+#include <string>
 #include <stdint.h>
 
 /**
@@ -412,6 +415,168 @@ static RPCHelpMan generateblock()
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("hash", block_hash.GetHex());
     return obj;
+},
+    };
+}
+
+/**
+ * What an output carries of the credit category: the fungible amount, and
+ * whether it pays the treasury.
+ */
+struct CreditInOutput {
+    int64_t amount{0};       //!< fungible credits of the category
+    bool to_treasury{false}; //!< paid to the treasury
+};
+
+static CreditInOutput CreditIn(const CScript& script_pub_key, const uint256& category,
+                                const CScript& treasury)
+{
+    CreditInOutput out;
+    token::TokenData token_data;
+    if (token::Parse(script_pub_key, token_data) != token::ParseResult::OK) return out;
+    if (token_data.category != category) return out;
+    out.amount = token_data.amount;
+    // The treasury's credits sit behind a token prefix like everyone else's,
+    // so the comparison is against the locking bytecode, not the whole script.
+    out.to_treasury = token::GetLockingBytecode(script_pub_key) == treasury;
+    return out;
+}
+
+/** An integer argument, whether the caller sent a number or a string. */
+static int64_t IntArg(const UniValue& value, const std::string& name)
+{
+    if (value.isNum()) return value.get_int64();
+    int64_t out{0};
+    if (!ParseInt64(value.getValStr(), &out)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, name + " must be an integer");
+    }
+    return out;
+}
+
+static RPCHelpMan getrevenueshare()
+{
+    return RPCHelpMan{"getrevenueshare",
+        "\nThe compute market's accounting over a window of blocks (doc/compute-market.md).\n"
+        "The market's configuration - the credit category, the treasury's script and the peg's rate - is\n"
+        "governance rather than consensus: the peg is pinned by the reserve's order script and the\n"
+        "category is the treasury's deployment choice. So they are passed in rather than baked into the\n"
+        "chain, and a node that has never heard of this market can still do the accounting.\n"
+        "The accounting is in credits. A credit is worth the peg's rate in satoshis of SCIENCE, so the\n"
+        "chain's emissions and the market's revenue are put in the same unit before they are compared.\n"
+        "The window walks back from the tip and stops at the first block whose undo data is gone, so a\n"
+        "pruned node reports the window it could cover instead of failing.\n",
+        {
+            {"category", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The credit category, as the tokengenesis RPC reports it"},
+            {"treasury", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The treasury's script: the credits it takes in are the retired ones"},
+            {"rate", RPCArg::Type::NUM, RPCArg::Optional::NO, "Satoshis of SCIENCE one credit redeems for (the peg)"},
+            {"nblocks", RPCArg::Type::NUM, /* default */ "144", "Number of blocks, counting back from blockhash"},
+            {"blockhash", RPCArg::Type::STR_HEX, /* default */ "chain tip", "Last block of the window"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "blocks", "Blocks the window covered"},
+                {RPCResult::Type::NUM, "from_height", "The oldest block the window covered"},
+                {RPCResult::Type::NUM, "to_height", "The newest block the window covered"},
+                {RPCResult::Type::NUM, "credits_issued", "Credits the window issued: the market's volume"},
+                {RPCResult::Type::NUM, "credits_retired", "Credits the treasury took in: the market's revenue"},
+                {RPCResult::Type::NUM, "credits_spent", "Credits the treasury paid out again: the revenue it routed"},
+                {RPCResult::Type::NUM, "treasury_net", "The treasury's net credit position over the window"},
+                {RPCResult::Type::NUM, "emissions", "Satoshis of SCIENCE the window emitted"},
+                {RPCResult::Type::NUM, "cost_credits", "The emissions valued in credits, at the peg"},
+                {RPCResult::Type::NUM, "revenue_credits", "The retired credits"},
+                {RPCResult::Type::NUM, "value_destruction_ratio", "(cost - revenue) / cost"},
+                {RPCResult::Type::NUM, "revenue_share", "revenue / cost"},
+            }},
+        RPCExamples{HelpExampleCli("getrevenueshare", R"("<category>" "<treasury>" 1000)")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    if (request.params[0].isNull() || request.params[1].isNull() || request.params[2].isNull()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "category, treasury and rate are required");
+    }
+    const uint256 category = ParseHashV(request.params[0], "category");
+    const std::vector<unsigned char> treasury_bytes = ParseHexV(request.params[1], "treasury");
+    const CScript treasury(treasury_bytes.begin(), treasury_bytes.end());
+    const int64_t rate = IntArg(request.params[2], "rate");
+    if (rate <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "rate must be positive");
+    int64_t nblocks = 144;
+    if (!request.params[3].isNull()) {
+        nblocks = IntArg(request.params[3], "nblocks");
+        if (nblocks < 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "nblocks must be positive");
+    }
+
+    uint64_t blocks = 0;
+    int64_t issued = 0, retired = 0, spent = 0, emissions = 0;
+    int from_height = 0, to_height = 0;
+
+    LOCK(cs_main);
+    const CBlockIndex* pindex = ::ChainActive().Tip();
+    if (!request.params[4].isNull()) {
+        pindex = LookupBlockIndex(ParseHashV(request.params[4], "blockhash"));
+        if (!pindex) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+    }
+    for (int64_t k = 0; pindex && k < nblocks; ++k, pindex = pindex->pprev) {
+        // The genesis block has no undo data, and a pruned node has lost it for
+        // the oldest blocks it still keeps. Either way the window ends there.
+        if (pindex->nHeight == 0) break;
+        CBlock block;
+        if (!ReadBlockFromDisk(block, pindex, Params().GetConsensus())) break;
+        CBlockUndo undo;
+        if (!UndoReadFromDisk(undo, pindex)) break;
+        if (undo.vtxundo.size() + 1 != block.vtx.size()) break;
+
+        // The chain's emissions: the subsidy is what the chain creates. The
+        // development fund is a share of that subsidy rather than an addition
+        // to it, so the whole subsidy counts and nothing is counted twice. The
+        // fees are not emissions: they are the users' own coins coming back.
+        emissions += GetBlockSubsidy(pindex->nHeight, Params().GetConsensus());
+
+        for (size_t i = 1; i < block.vtx.size(); ++i) {
+            const CTxUndo& tx_undo = undo.vtxundo[i - 1];
+            int64_t created = 0, consumed = 0;
+            int64_t to_treasury = 0, from_treasury = 0;
+            for (const CTxOut& out : block.vtx[i]->vout) {
+                const CreditInOutput credit = CreditIn(out.scriptPubKey, category, treasury);
+                created += credit.amount;
+                if (credit.to_treasury) to_treasury += credit.amount;
+            }
+            for (const Coin& coin : tx_undo.vprevout) {
+                const CreditInOutput credit = CreditIn(coin.out.scriptPubKey, category, treasury);
+                consumed += credit.amount;
+                if (credit.to_treasury) from_treasury += credit.amount;
+            }
+            // A transaction that hands credits on - a settlement, a redemption -
+            // creates and consumes the same amount, so only the net change is
+            // new supply. The mint is the one that creates without consuming.
+            if (created > consumed) issued += created - consumed;
+            // The revenue is what the treasury took in: the credits the
+            // reserve redeemed, which is the work the market delivered. The
+            // treasury's own spending of them is reported separately, because
+            // the revenue is gross and the routing is a decision on top of it.
+            retired += to_treasury;
+            spent += from_treasury;
+        }
+        ++blocks;
+        // The window walks backwards from the tip, so the first block is the
+        // newest and the last the oldest.
+        if (blocks == 1) to_height = pindex->nHeight;
+        from_height = pindex->nHeight;
+    }
+
+    const double cost = double(emissions) / double(rate);
+    UniValue out(UniValue::VOBJ);
+    out.pushKV("blocks", blocks);
+    out.pushKV("from_height", from_height);
+    out.pushKV("to_height", to_height);
+    out.pushKV("credits_issued", issued);
+    out.pushKV("credits_retired", retired);
+    out.pushKV("credits_spent", spent);
+    out.pushKV("treasury_net", retired - spent);
+    out.pushKV("emissions", emissions);
+    out.pushKV("cost_credits", cost);
+    out.pushKV("revenue_credits", retired);
+    out.pushKV("value_destruction_ratio", cost > 0 ? (cost - retired) / cost : 0.0);
+    out.pushKV("revenue_share", cost > 0 ? double(retired) / cost : 0.0);
+    return out;
 },
     };
 }
@@ -1282,6 +1447,7 @@ static const CRPCCommand commands[] =
     { "mining",             "getblocktemplate",       &getblocktemplate,       {"template_request"} },
     { "mining",             "submitblock",            &submitblock,            {"hexdata","dummy"} },
     { "mining",             "submitheader",           &submitheader,           {"hexdata"} },
+    { "mining",             "getrevenueshare",        &getrevenueshare,        {"category","treasury","rate","nblocks","blockhash"} },
 
 
     { "generating",         "generatetoaddress",      &generatetoaddress,      {"nblocks","address","maxtries"} },

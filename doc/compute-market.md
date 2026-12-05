@@ -188,6 +188,53 @@ Two things this raises, and they are the economics rather than the code:
   and it should be stated rather than smoothed over (`doc/revenue.md`, "Who
   is on the hook for the credit").
 
+The accounting
+--------------
+
+The chain can count the market's own activity. `getrevenueshare` walks a
+window of blocks and reports what the market did in it:
+
+```
+getrevenueshare <category> <treasury> <rate> [nblocks] [blockhash]
+```
+
+- `category` is the credit category, as `tokengenesis` reports it.
+- `treasury` is the treasury's script: the credits that arrive there are the
+  ones the market retired.
+- `rate` is the peg, in satoshis of SCIENCE per credit.
+
+The accounting is in credits. A credit is worth `rate` satoshis of SCIENCE, so
+the chain's emissions and the market's revenue are put in the same unit before
+they are compared, and the two numbers that matter fall out:
+
+| | |
+|---|---|
+| `credits_issued` | the window's net new supply of the category: what the mints issued, less what the settlements and the redemptions handed on |
+| `credits_retired` | the credits the treasury took in: the market's revenue |
+| `credits_spent` | the credits the treasury paid out again: the revenue it routed |
+| `treasury_net` | the treasury's net credit position over the window |
+| `emissions` | the satoshis of SCIENCE the window emitted |
+| `cost_credits` | the emissions valued in credits, at the peg |
+| `value_destruction_ratio` | `(cost - revenue) / cost` |
+| `revenue_share` | `revenue / cost` |
+
+The three inputs are the market's configuration, and they are passed in rather
+than baked into the chain: the peg is pinned by the reserve's order script, and
+the category is the treasury's deployment choice. A node that has never heard
+of this market can still do the accounting, and the chain does not have to be
+upgraded to change a market's parameters.
+
+The window walks back from the tip and stops at the first block whose undo
+data is gone, so a pruned node reports the window it could cover instead of
+failing. The reported `from_height` and `to_height` say which window that was.
+
+The revenue is gross and the routing is separate. When the treasury buys the
+chain's own rounds with the credits it collected, those credits come back to
+it at the next redemption, so a treasury that recycles everything has a net
+position of zero and a revenue of the whole flow. Both numbers are reported,
+because they answer different questions: `credits_retired` is the work the
+market delivered, and `treasury_net` is what the treasury actually kept.
+
 What this slice does not do
 ---------------------------
 
@@ -239,3 +286,4 @@ Code
 | `contrib/aperture-sdk/aperture_sdk/market.py` | the credit mint, the two orders, the marker |
 | `test/functional/feature_compute_market.py` | the end-to-end test |
 | `src/consensus/tx_verify.cpp` | the fungible minting rule |
+| `src/rpc/mining.cpp` | `getrevenueshare`, the market's accounting |

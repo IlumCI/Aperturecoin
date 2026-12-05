@@ -88,11 +88,13 @@ def clearing_price_whole(bids, asks):
     return best if best is not None else (None, None, None)
 
 
-#: The rate: how much SCIENCE one credit redeems for. It is a protocol
-#: constant, not a market price, which is what makes the peg a peg rather
-#: than a floating rate: the reserve's orders are fixed at this rate, so
-#: every credit in circulation has exactly this much SCIENCE behind it.
-PEG_RATE = 1
+#: The rate: how many satoshis of SCIENCE one credit redeems for. It is a
+#: protocol constant, not a market price, which is what makes the peg a peg
+#: rather than a floating rate: the reserve's orders are fixed at this rate,
+#: so every credit in circulation has exactly this much SCIENCE behind it.
+#: 1000 satoshis is a credit at the scale of a dollar, which is what the
+#: credit is meant to be.
+PEG_RATE = 1000
 
 #: The reserve's order: the buy order that redeems the credits for SCIENCE.
 #: It is an ordinary order of the batch auction (doc/batch-auctions.md) with
