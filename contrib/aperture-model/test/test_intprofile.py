@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from aperture_model import apm, intops as I  # noqa: E402
-from aperture_model.qwen3 import IntModel, tiny_model  # noqa: E402
+from aperture_model.qwen3 import IntModel, tiny_decoder_model, tiny_model  # noqa: E402
 
 GOLDEN = {
     "weights_root": "75ed16ed07b559919dd343b24d72c06a6ae582bb55278a81264012a151e46c17",
@@ -29,6 +29,23 @@ GOLDEN = {
     },
 }
 TEXTS = ["", "ApertureCoin", "The quick brown fox jumps over the lazy dog."]
+
+# The v1 decoder profile (doc/protocol-model-v3.md): the decoder head's logits
+# and the greedy decode, over the tiny decoder model.
+DECODER_GOLDEN = {
+    "weights_root": "d534c2256966b416e9864a0c7551976868aa88605132084312cea75232a617d8",
+    "model_id": "c6ea5a35384d1d5be0cf0dbaabd256120d68cc35574cd13659101b298d2f9d33",
+    "logits": {
+        "": "dffa3048818478c4f5272476aac6482fed59a722fe4f3ecb1aca60392c147907",
+        "ApertureCoin": "1e9fadb108746b8eee561a275e1ab9efd1e73a4c4927f670b5e82e99f55ff976",
+        "The quick brown fox jumps over the lazy dog.": "4ccca8e3890d317c69ac2b97a525ae9d8964a20ae0079e6ca3342cd2106bbdeb",
+    },
+    "decoded": {
+        "": 31,
+        "ApertureCoin": 45,
+        "The quick brown fox jumps over the lazy dog.": 213,
+    },
+}
 
 
 def ids_of(text):
@@ -61,6 +78,20 @@ class IntProfileTest(unittest.TestCase):
             e = self.model.embed_ids(ids_of(t))
             self.assertEqual(apm.blake3_hex(e.tobytes()), GOLDEN["embeddings"][t], t)
 
+    def test_decoder_golden(self):
+        """The v1 decoder profile: the head's logits and the greedy decode."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "tiny_decoder.apm")
+            root, mid = tiny_decoder_model(path)
+            self.assertEqual(root, DECODER_GOLDEN["weights_root"])
+            self.assertEqual(mid, DECODER_GOLDEN["model_id"])
+            model = IntModel(path)
+            for t in TEXTS:
+                ids = ids_of(t)
+                lg = model.logits(ids)
+                self.assertEqual(apm.blake3_hex(lg.astype(np.int64).tobytes()), DECODER_GOLDEN["logits"][t], t)
+                self.assertEqual(model.decode(ids), DECODER_GOLDEN["decoded"][t], t)
+
     def test_deterministic(self):
         a = self.model.embed_ids(ids_of("repeat"))
         b = IntModel(self.path).embed_ids(ids_of("repeat"))
@@ -74,5 +105,12 @@ if __name__ == "__main__":
             m = IntModel(os.path.join(d, "t.apm"))
             print(repr({"weights_root": root, "model_id": mid,
                         "embeddings": {t: apm.blake3_hex(m.embed_ids(ids_of(t)).tobytes()) for t in TEXTS}}))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "d.apm")
+            root, mid = tiny_decoder_model(path)
+            m = IntModel(path)
+            print(repr({"weights_root": root, "model_id": mid,
+                        "logits": {t: apm.blake3_hex(m.logits(ids_of(t)).astype(np.int64).tobytes()) for t in TEXTS},
+                        "decoded": {t: m.decode(ids_of(t)) for t in TEXTS}}))
         sys.exit(0)
     unittest.main()

@@ -30,6 +30,21 @@ static constexpr int QMAX = 95;
 static constexpr unsigned int GROUP = 256;
 static constexpr int WS_SHIFT = 30;
 
+/**
+ * The profiles. "aperture-int-v0" is the forward-only embedding profile
+ * (doc/protocol-model.md). "aperture-int-v1" is the decoder profile with
+ * per-tensor activation scales and power-of-two weight scales
+ * (doc/protocol-model-v3.md). They are separate profiles, not variants: a
+ * node that understands one refuses the other, and the switch is a chain
+ * parameter announced at a height.
+ */
+static constexpr const char* PROFILE_V0 = "aperture-int-v0";
+static constexpr const char* PROFILE_V1 = "aperture-int-v1";
+static constexpr const char* ARCH_EMBED = "qwen3-embedding";
+static constexpr const char* ARCH_DECODE = "qwen3-decoder";
+static constexpr const char* POOL_LAST = "last_token";
+static constexpr const char* POOL_DECODE = "decoder";
+
 int64_t FloorDiv(int64_t a, int64_t b);
 int64_t RDiv(int64_t a, int64_t b);        //!< round half up, b > 0
 int64_t ISqrt(int64_t n);                  //!< floor sqrt, 0 <= n < 2^62
@@ -47,7 +62,7 @@ struct OpTrace {
 
 class IntModel {
 public:
-    /** Takes ownership of a loaded .apm model (arch "qwen3-embedding"). */
+    /** Takes ownership of a loaded .apm model (arch "qwen3-embedding" or "qwen3-decoder"). */
     bool Init(std::unique_ptr<apm::Model> model, std::string& error);
 
     const apm::Config& Config() const { return m_model->GetConfig(); }
@@ -55,6 +70,9 @@ public:
 
     /** Weight matmuls in forward order: op = layer * 7 + {q,k,v,o,gate,up,down}. */
     const std::vector<matmulpow_v2::Op>& Ops() const { return m_ops; }
+
+    /** True under the v1 decoder profile (doc/protocol-model-v3.md). */
+    bool IsDecoder() const { return m_decoder; }
 
     using StateHash = std::array<unsigned char, 32>;
 
@@ -74,21 +92,48 @@ public:
     std::vector<int64_t> Tokens(const std::vector<uint32_t>& ids) const;
     void Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace = nullptr) const;
     std::vector<int8_t> Final(std::vector<int64_t> x, size_t T) const;
+
+    /**
+     * The decoder head's logits for the last token, one per vocabulary entry
+     * (Q16). The v1 decoder profile only (doc/protocol-model-v3.md).
+     */
+    std::vector<int64_t> Logits(std::vector<int64_t> x, size_t T) const;
+
+    /**
+     * Greedy decode: the token with the largest logit, ties broken by the
+     * smaller index. The v1 decoder profile only.
+     */
+    uint32_t Decode(const std::vector<uint32_t>& ids) const;
     /** BLAKE3("ApertureState/v0" || index u32 LE || x as int64 LE). */
     static StateHash HashState(uint32_t index, const std::vector<int64_t>& x);
 
     /** Byte tokenizer (tiny/regtest model): UTF-8 bytes then EOS. */
     std::vector<uint32_t> TokenizeBytes(const std::string& text) const;
 
+    /** The decoder head: one weight matmul over the last token's hidden state. */
+    struct Head {
+        matmulpow_v2::Op op;
+        const apm::Tensor* scale{nullptr};
+    };
+
 private:
     std::unique_ptr<apm::Model> m_model;
     std::vector<matmulpow_v2::Op> m_ops;
     std::vector<const apm::Tensor*> m_scales;
+    std::unique_ptr<Head> m_head;
+    bool m_decoder{false};
     int64_t m_isq{0};
 };
 
 /** Build the deterministic tiny model image (doc/protocol-model.md, regtest). */
 std::vector<unsigned char> BuildTinyModel(uint32_t seed);
+
+/**
+ * Build the deterministic tiny decoder model image, under the v1 profile
+ * (doc/protocol-model-v3.md, regtest). The same shape as the v0 tiny model,
+ * plus the decoder head, and the weight scales are powers of two.
+ */
+std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed);
 
 } // namespace intmodel
 

@@ -10,6 +10,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <memory>
 
 BOOST_FIXTURE_TEST_SUITE(protocolmodel_tests, BasicTestingSetup)
@@ -30,6 +31,31 @@ std::unique_ptr<intmodel::IntModel> TinyModel()
     auto apm_model = std::make_unique<apm::Model>();
     std::string error;
     BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyModel(1), error));
+    auto model = std::make_unique<intmodel::IntModel>();
+    BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
+    return model;
+}
+
+// The v1 decoder profile's golden values (doc/protocol-model-v3.md), from
+// contrib/aperture-model/test/test_intprofile.py.
+const char* const TINY_DECODER_WEIGHTS_ROOT = "d534c2256966b416e9864a0c7551976868aa88605132084312cea75232a617d8";
+const char* const TINY_DECODER_MODEL_ID = "c6ea5a35384d1d5be0cf0dbaabd256120d68cc35574cd13659101b298d2f9d33";
+const std::pair<const char*, const char*> TINY_DECODER_LOGITS[] = {
+    {"", "dffa3048818478c4f5272476aac6482fed59a722fe4f3ecb1aca60392c147907"},
+    {"ApertureCoin", "1e9fadb108746b8eee561a275e1ab9efd1e73a4c4927f670b5e82e99f55ff976"},
+    {"The quick brown fox jumps over the lazy dog.", "4ccca8e3890d317c69ac2b97a525ae9d8964a20ae0079e6ca3342cd2106bbdeb"},
+};
+const std::pair<const char*, uint32_t> TINY_DECODER_TOKENS[] = {
+    {"", 31U},
+    {"ApertureCoin", 45U},
+    {"The quick brown fox jumps over the lazy dog.", 213U},
+};
+
+std::unique_ptr<intmodel::IntModel> TinyDecoderModel()
+{
+    auto apm_model = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyDecoderModel(1), error));
     auto model = std::make_unique<intmodel::IntModel>();
     BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
     return model;
@@ -62,6 +88,71 @@ BOOST_AUTO_TEST_CASE(tiny_model_golden)
         const std::vector<int8_t> e = model->Embed(model->TokenizeBytes(text));
         BOOST_REQUIRE_EQUAL(e.size(), 256U);
         BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(e.data()), e.size()), golden);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(tiny_decoder_golden)
+{
+    // The v1 decoder profile: the decoder head's logits and the greedy decode,
+    // bit for bit against the Python reference.
+    const auto model = TinyDecoderModel();
+    BOOST_CHECK(model->IsDecoder());
+    BOOST_CHECK_EQUAL(model->Apm().WeightsRootHex(), TINY_DECODER_WEIGHTS_ROOT);
+    BOOST_CHECK_EQUAL(model->Apm().ModelIdHex(), TINY_DECODER_MODEL_ID);
+    for (const auto& [text, golden] : TINY_DECODER_LOGITS) {
+        const std::vector<uint32_t> ids = model->TokenizeBytes(text);
+        // The layers first, then the head, as the Python reference's logits().
+        std::vector<int64_t> x = model->Tokens(ids);
+        for (uint32_t l = 0; l < model->Config().num_hidden_layers; ++l) model->Layer(l, x, ids.size());
+        const std::vector<int64_t> logits = model->Logits(std::move(x), ids.size());
+        BOOST_REQUIRE_EQUAL(logits.size(), 257U);
+        BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(logits.data()),
+                                         logits.size() * sizeof(int64_t)), golden);
+    }
+    for (const auto& [text, golden] : TINY_DECODER_TOKENS) {
+        BOOST_CHECK_EQUAL(model->Decode(model->TokenizeBytes(text)), golden);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(profiles_are_separate)
+{
+    // The two profiles are separate, not variants: the decoder profile has
+    // per-tensor activation scales and power-of-two weight scales, so the two
+    // must not be computed with the same arithmetic. A node understands both
+    // and picks the arithmetic by the model's profile.
+    {
+        auto apm_model = std::make_unique<apm::Model>();
+        std::string error;
+        BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyModel(1), error));
+        auto model = std::make_unique<intmodel::IntModel>();
+        BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
+        BOOST_CHECK(!model->IsDecoder());
+        BOOST_CHECK_EQUAL(model->Config().profile, "aperture-int-v0");
+    }
+    {
+        auto apm_model = std::make_unique<apm::Model>();
+        std::string error;
+        BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyDecoderModel(1), error));
+        auto model = std::make_unique<intmodel::IntModel>();
+        BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
+        BOOST_CHECK(model->IsDecoder());
+        BOOST_CHECK_EQUAL(model->Config().profile, "aperture-int-v1");
+    }
+    {
+        // A model whose profile and arch disagree is refused, rather than
+        // computed with the wrong arithmetic.
+        auto apm_model = std::make_unique<apm::Model>();
+        std::string error;
+        std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+        // Rewrite the profile in the header: "aperture-int-v1" -> "aperture-int-v0".
+        const std::string from = "\"profile\":\"aperture-int-v1\"";
+        const std::string to = "\"profile\":\"aperture-int-v0\"";
+        const size_t at = std::search(image.begin(), image.end(), from.begin(), from.end()) - image.begin();
+        BOOST_REQUIRE(at + from.size() <= image.size());
+        std::copy(to.begin(), to.end(), image.begin() + at);
+        BOOST_REQUIRE(apm_model->Load(std::move(image), error));
+        auto model = std::make_unique<intmodel::IntModel>();
+        BOOST_CHECK(!model->Init(std::move(apm_model), error));
     }
 }
 

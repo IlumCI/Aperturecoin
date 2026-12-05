@@ -37,6 +37,24 @@ int BitLen(uint64_t x)
 
 using Mat = std::vector<int64_t>; // row-major
 
+/**
+ * The weight scale of one output channel.
+ *
+ * Under the v0 profile the scale is stored as a Q16 value. Under the v1
+ * profile it is stored as an exponent and the scale is 2^exponent
+ * (doc/protocol-model-v3.md): a power of two is a single bit pattern on every
+ * hardware, which is what makes the CPU and the GPU agree bitwise.
+ */
+int64_t WeightScale(const apm::Tensor& s, size_t o, bool exponent_form)
+{
+    const int64_t v = s.i64(o);
+    if (!exponent_form) return v;
+    // The stored value is the exponent of the Q30 multiplier, so the
+    // multiplier is 2^exp << 30.
+    if (v < -30 || v > 30) return 0;
+    return (int64_t{1} << v) << WS_SHIFT;
+}
+
 void RmsNormRow(int64_t* x, size_t d, const apm::Tensor& g)
 {
     int64_t mx = 0;
@@ -97,10 +115,17 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
 {
     m_model = std::move(model);
     const apm::Config& c = m_model->GetConfig();
-    if (c.profile != "aperture-int-v0" || c.arch != "qwen3-embedding" || c.qmax != QMAX) {
+    // The profiles are separate, not variants: the decoder profile has
+    // per-tensor activation scales and power-of-two weight scales
+    // (doc/protocol-model-v3.md), so a node that understands one must refuse
+    // the other rather than compute the wrong answer.
+    const bool v0 = c.profile == PROFILE_V0 && c.arch == ARCH_EMBED && c.pooling == POOL_LAST;
+    const bool v1 = c.profile == PROFILE_V1 && c.arch == ARCH_DECODE && c.pooling == POOL_DECODE;
+    if ((!v0 && !v1) || c.qmax != QMAX) {
         error = "unsupported model profile/arch";
         return false;
     }
+    m_decoder = v1;
     if (c.num_attention_heads == 0 || c.num_key_value_heads == 0 || c.num_attention_heads % c.num_key_value_heads != 0 ||
         c.head_dim % 2 != 0 || c.max_positions == 0) {
         error = "bad model config";
@@ -131,6 +156,21 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             error = std::string("missing tensor ") + name;
             return false;
         }
+    }
+    // The decoder head, under the v1 profile only: the v0 profile embeds and
+    // has no head.
+    m_head.reset();
+    if (m_decoder) {
+        const apm::Tensor* w = m_model->Get("lm_head.weight");
+        const apm::Tensor* sc = m_model->Get("lm_head.scale");
+        if (!w || !sc || w->dtype != "int8" || sc->dtype != "int64" || w->shape.size() != 2 ||
+            w->shape[0] != c.vocab_size || w->shape[1] != c.hidden_size || c.hidden_size % GROUP != 0) {
+            error = "bad tensor lm_head";
+            return false;
+        }
+        m_head = std::make_unique<Head>();
+        m_head->op = matmulpow_v2::Op{c.hidden_size, c.vocab_size, w->i8()};
+        m_head->scale = sc;
     }
     m_isq = std::llround(static_cast<double>(ONE) / std::sqrt(static_cast<double>(c.head_dim)));
     return true;
@@ -215,7 +255,7 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
         Mat out(T * dout, 0);
         for (size_t t = 0; t < T; ++t) {
             for (size_t o = 0; o < dout; ++o) {
-                const int64_t s = ws.i64(o);
+                const int64_t s = WeightScale(ws, o, m_decoder);
                 int64_t y = 0;
                 for (size_t g = 0; g < ng; ++g) {
                     const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
@@ -306,6 +346,64 @@ std::vector<int8_t> IntModel::Final(std::vector<int64_t> x, size_t T) const
 }
 
 
+std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
+{
+    if (!m_head) return {};
+    const apm::Config& c = Config();
+    const size_t H = c.hidden_size, V = c.vocab_size, ng = H / GROUP;
+    // The last token's hidden state, normalized. There is no pooling and no
+    // max-abs scaling under the decoder profile: the head consumes the
+    // normalized hidden state.
+    RmsNormRow(&x[(T - 1) * H], H, *m_model->Get("norm"));
+    // (The caller has already run the layers; x is the hidden state.)
+    // The same quantization rule as every other weight matmul: group the input
+    // row into groups of 256 channels, quantize each group to int8 against its
+    // max |x|, and dequantize per group. The head is not ticket-eligible in
+    // this cut (doc/protocol-model-v3.md), so it does not report a trace.
+    std::vector<int8_t> q(H);
+    std::vector<int64_t> m(ng);
+    for (size_t g = 0; g < ng; ++g) {
+        int64_t mx = 0;
+        for (size_t k = 0; k < GROUP; ++k) {
+            const int64_t v = x[(T - 1) * H + g * GROUP + k];
+            mx = std::max(mx, v < 0 ? -v : v);
+        }
+        m[g] = mx;
+        const int64_t safe = mx == 0 ? 1 : mx;
+        for (size_t k = 0; k < GROUP; ++k) {
+            q[g * GROUP + k] = static_cast<int8_t>(RDiv(x[(T - 1) * H + g * GROUP + k] * QMAX, safe));
+        }
+    }
+    std::vector<int32_t> accs(V * ng);
+    matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), m_head->op.w, 1, H, V, accs.data());
+    const apm::Tensor& ws = *m_head->scale;
+    std::vector<int64_t> out(V);
+    for (size_t o = 0; o < V; ++o) {
+        const int64_t sc = WeightScale(ws, o, true);
+        int64_t y = 0;
+        for (size_t g = 0; g < ng; ++g) {
+            const int64_t tt = RDiv(int64_t{accs[o * ng + g]} * sc, int64_t{1} << WS_SHIFT);
+            y += RDiv(tt * m[g], QMAX);
+        }
+        out[o] = y;
+    }
+    return out;
+}
+
+uint32_t IntModel::Decode(const std::vector<uint32_t>& ids) const
+{
+    const apm::Config& c = Config();
+    std::vector<int64_t> x = Tokens(ids);
+    const size_t T = x.size() / c.hidden_size;
+    for (uint32_t l = 0; l < c.num_hidden_layers; ++l) Layer(l, x, T);
+    const std::vector<int64_t> logits = Logits(std::move(x), T);
+    uint32_t best = 0;
+    for (size_t v = 1; v < logits.size(); ++v) {
+        if (logits[v] > logits[best]) best = static_cast<uint32_t>(v);
+    }
+    return best;
+}
+
 IntModel::StateHash IntModel::HashState(uint32_t index, const std::vector<int64_t>& x)
 {
     static const char TAG[] = "ApertureState/v0";
@@ -376,22 +474,45 @@ void PushI64(RawTensor& t, int64_t v)
 
 } // namespace
 
-std::vector<unsigned char> BuildTinyModel(uint32_t seed)
-{
-    const uint32_t H = 256, L = 2, NH = 2, KV = 1, D = 128, FF = 768, V = 257, MAXPOS = 64;
-    std::vector<unsigned char> xs{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'T', 'i', 'n', 'y', 'M', 'o', 'd', 'e', 'l', '/', 'v', '0'};
-    unsigned char sb[4];
-    WriteLE32(sb, seed);
-    xs.insert(xs.end(), sb, sb + 4);
-    Xof xof(xs);
-    std::vector<RawTensor> tensors;
+namespace {
 
-    auto weight = [&](const std::string& name, uint32_t dout, uint32_t din, int qmax) {
+/**
+ * The tiny model's tensors, shared by the two profiles.
+ *
+ * The profiles differ in three places and nowhere else: the head, the weight
+ * scales (powers of two, stored as their exponents, under the v1 profile) and
+ * the embedding table's scale, which is an activation scale and stays Q16 in
+ * both.
+ */
+struct TinyTensors {
+    std::vector<RawTensor> tensors;
+    uint32_t H, L, NH, KV, D, FF, V, MAXPOS;
+};
+
+/** The tensors, in the order the .apm header lists them. */
+TinyTensors BuildTinyTensors(Xof& xof, bool decoder)
+{
+    TinyTensors t;
+    t.H = 256;
+    t.L = 2;
+    t.NH = 2;
+    t.KV = 1;
+    t.D = 128;
+    t.FF = 768;
+    t.V = 257;
+    t.MAXPOS = 64;
+    auto& tensors = t.tensors;
+
+    auto weight = [&](const std::string& name, uint32_t dout, uint32_t din, int qmax, bool exponent_scale) {
         RawTensor q{name + ".q", "int8", {dout, din}, xof.Read(static_cast<size_t>(dout) * din)};
         for (auto& b : q.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * qmax + 1)) - qmax));
         const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(dout));
         RawTensor s{name + ".s", "int64", {dout}, {}};
-        for (uint32_t k = 0; k < dout; ++k) PushI64(s, (int64_t{1} << 20) + ReadLE32(u.data() + 4 * k) % (uint32_t{3} << 20));
+        for (uint32_t k = 0; k < dout; ++k) {
+            const uint32_t r = ReadLE32(u.data() + 4 * k);
+            PushI64(s, exponent_scale ? static_cast<int64_t>(r % 41) - 20
+                                      : static_cast<int64_t>((int64_t{1} << 20) + r % (uint32_t{3} << 20)));
+        }
         tensors.push_back(std::move(q));
         tensors.push_back(std::move(s));
     };
@@ -402,21 +523,34 @@ std::vector<unsigned char> BuildTinyModel(uint32_t seed)
         tensors.push_back(std::move(t));
     };
 
-    weight("embed", V, H, 127);
-    const uint32_t shapes[7][2] = {{NH * D, H}, {KV * D, H}, {KV * D, H}, {H, NH * D}, {FF, H}, {FF, H}, {H, FF}};
-    for (uint32_t i = 0; i < L; ++i) {
+    // The embedding table's scale is an activation scale and stays Q16 in both
+    // profiles; only the weight matmuls' scales become exponents.
+    weight("embed", t.V, t.H, 127, false);
+    const uint32_t shapes[7][2] = {{t.NH * t.D, t.H}, {t.KV * t.D, t.H}, {t.KV * t.D, t.H},
+                                   {t.H, t.NH * t.D}, {t.FF, t.H}, {t.FF, t.H}, {t.H, t.FF}};
+    for (uint32_t i = 0; i < t.L; ++i) {
         const std::string p = strprintf("layers.%u.", i);
-        norm(p + "input_norm", H);
-        norm(p + "post_norm", H);
-        norm(p + "q_norm", D);
-        norm(p + "k_norm", D);
-        for (int pr = 0; pr < 7; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX);
+        norm(p + "input_norm", t.H);
+        norm(p + "post_norm", t.H);
+        norm(p + "q_norm", t.D);
+        norm(p + "k_norm", t.D);
+        for (int pr = 0; pr < 7; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX, decoder);
     }
-    norm("norm", H);
-    RawTensor cs{"rope.cos", "int64", {MAXPOS, D / 2}, {}}, sn{"rope.sin", "int64", {MAXPOS, D / 2}, {}};
-    for (uint32_t pos = 0; pos < MAXPOS; ++pos) {
-        for (uint32_t f = 0; f < D / 2; ++f) {
-            const double inv = 1.0 / std::pow(1e6, static_cast<double>(2 * f) / D);
+    norm("norm", t.H);
+    if (decoder) {
+        // The decoder head: [vocab_size, hidden_size].
+        RawTensor q{"lm_head.weight", "int8", {t.V, t.H}, xof.Read(static_cast<size_t>(t.V) * t.H)};
+        for (auto& b : q.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * QMAX + 1)) - QMAX));
+        const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(t.V));
+        RawTensor sc{"lm_head.scale", "int64", {t.V}, {}};
+        for (uint32_t k = 0; k < t.V; ++k) PushI64(sc, static_cast<int64_t>(ReadLE32(u.data() + 4 * k) % 41) - 20);
+        tensors.push_back(std::move(q));
+        tensors.push_back(std::move(sc));
+    }
+    RawTensor cs{"rope.cos", "int64", {t.MAXPOS, t.D / 2}, {}}, sn{"rope.sin", "int64", {t.MAXPOS, t.D / 2}, {}};
+    for (uint32_t pos = 0; pos < t.MAXPOS; ++pos) {
+        for (uint32_t f = 0; f < t.D / 2; ++f) {
+            const double inv = 1.0 / std::pow(1e6, static_cast<double>(2 * f) / t.D);
             const double ang = static_cast<double>(pos) * inv;
             PushI64(cs, static_cast<int64_t>(std::nearbyint(std::cos(ang) * ONE)));
             PushI64(sn, static_cast<int64_t>(std::nearbyint(std::sin(ang) * ONE)));
@@ -424,23 +558,38 @@ std::vector<unsigned char> BuildTinyModel(uint32_t seed)
     }
     tensors.push_back(std::move(cs));
     tensors.push_back(std::move(sn));
+    return t;
+}
 
-    // Canonical JSON header, identical to json.dumps(sort_keys=True, separators=(",", ":")).
+/** The .apm image: the header and the tensors. */
+std::vector<unsigned char> BuildTinyImage(Xof& xof, bool decoder, uint32_t seed)
+{
+    const TinyTensors t = BuildTinyTensors(xof, decoder);
     const unsigned char bytes_tok[] = {'b', 'y', 't', 'e', 's'};
+    // Canonical JSON header, identical to json.dumps(sort_keys=True, separators=(",", ":")).
     std::string header = "{\"config\":{";
-    header += "\"arch\":\"qwen3-embedding\",\"eos_token_id\":256,";
-    header += strprintf("\"head_dim\":%u,\"hidden_size\":%u,\"intermediate_size\":%u,\"max_positions\":%u,", D, H, FF, MAXPOS);
-    header += strprintf("\"num_attention_heads\":%u,\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", NH, L, KV);
-    header += "\"pooling\":\"last_token\",\"profile\":\"aperture-int-v0\",";
-    header += strprintf("\"qmax\":%d,\"source\":\"tiny_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
-    header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), V);
+    if (decoder) {
+        header += "\"arch\":\"qwen3-decoder\",\"eos_token_id\":256,";
+    } else {
+        header += "\"arch\":\"qwen3-embedding\",\"eos_token_id\":256,";
+    }
+    header += strprintf("\"head_dim\":%u,\"hidden_size\":%u,\"intermediate_size\":%u,\"max_positions\":%u,", t.D, t.H, t.FF, t.MAXPOS);
+    header += strprintf("\"num_attention_heads\":%u,\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", t.NH, t.L, t.KV);
+    if (decoder) {
+        header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
+        header += strprintf("\"qmax\":%d,\"source\":\"tiny_decoder_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
+    } else {
+        header += "\"pooling\":\"last_token\",\"profile\":\"aperture-int-v0\",";
+        header += strprintf("\"qmax\":%d,\"source\":\"tiny_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
+    }
+    header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), t.V);
     uint64_t off = 0;
-    for (size_t k = 0; k < tensors.size(); ++k) {
-        const RawTensor& t = tensors[k];
+    for (size_t k = 0; k < t.tensors.size(); ++k) {
+        const RawTensor& ten = t.tensors[k];
         std::string shape;
-        for (size_t d = 0; d < t.shape.size(); ++d) shape += (d ? "," : "") + strprintf("%u", t.shape[d]);
-        header += strprintf("%s[\"%s\",\"%s\",[%s],%u,%u]", k ? "," : "", t.name, t.dtype, shape, off, t.bytes.size());
-        off += t.bytes.size() + (64 - t.bytes.size() % 64) % 64;
+        for (size_t d = 0; d < ten.shape.size(); ++d) shape += (d ? "," : "") + strprintf("%u", ten.shape[d]);
+        header += strprintf("%s[\"%s\",\"%s\",[%s],%u,%u]", k ? "," : "", ten.name, ten.dtype, shape, off, ten.bytes.size());
+        off += ten.bytes.size() + (64 - ten.bytes.size() % 64) % 64;
     }
     header += "]}";
 
@@ -450,11 +599,37 @@ std::vector<unsigned char> BuildTinyModel(uint32_t seed)
     out.insert(out.end(), hl, hl + 4);
     out.insert(out.end(), header.begin(), header.end());
     out.resize(out.size() + (64 - out.size() % 64) % 64, 0);
-    for (const RawTensor& t : tensors) {
-        out.insert(out.end(), t.bytes.begin(), t.bytes.end());
-        out.resize(out.size() + (64 - t.bytes.size() % 64) % 64, 0);
+    for (const RawTensor& ten : t.tensors) {
+        out.insert(out.end(), ten.bytes.begin(), ten.bytes.end());
+        out.resize(out.size() + (64 - ten.bytes.size() % 64) % 64, 0);
     }
     return out;
+}
+
+} // namespace
+
+std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed)
+{
+    // The XOF seed matches the Python reference's
+    // BLAKE3-XOF("ApertureTinyDecoder/v1" || seed as u32 LE).
+    std::vector<unsigned char> xs{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'T', 'i', 'n', 'y', 'D', 'e', 'c', 'o', 'd', 'e', 'r', '/', 'v', '1'};
+    unsigned char sb[4];
+    WriteLE32(sb, seed);
+    xs.insert(xs.end(), sb, sb + 4);
+    Xof xof(xs);
+    return BuildTinyImage(xof, true, seed);
+}
+
+std::vector<unsigned char> BuildTinyModel(uint32_t seed)
+{
+    // The XOF seed matches the Python reference's
+    // BLAKE3-XOF("ApertureTinyModel/v0" || seed as u32 LE).
+    std::vector<unsigned char> xs{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'T', 'i', 'n', 'y', 'M', 'o', 'd', 'e', 'l', '/', 'v', '0'};
+    unsigned char sb[4];
+    WriteLE32(sb, seed);
+    xs.insert(xs.end(), sb, sb + 4);
+    Xof xof(xs);
+    return BuildTinyImage(xof, false, seed);
 }
 
 } // namespace intmodel

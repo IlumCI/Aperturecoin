@@ -195,6 +195,65 @@ def tiny_model(out_path, seed=1):
     return apm.write(out_path, config, tensors)
 
 
+def tiny_decoder_model(out_path, seed=1):
+    """Deterministic random-weight decoder model, for regtest and test vectors.
+
+    Same shape as tiny_model, under the v1 profile (doc/protocol-model-v3.md):
+    the decoder head is present, and the weight scales are powers of two stored
+    as their exponents. All values come from
+    BLAKE3-XOF("ApertureTinyDecoder/v1" || seed as u32 LE), read sequentially.
+    """
+    xof = _Xof(b"ApertureTinyDecoder/v1" + int(seed).to_bytes(4, "little"))
+    H, L, NH, KV, D, FF, V = 256, 2, 2, 1, 128, 768, 257
+    config = {
+        "profile": "aperture-int-v1", "arch": "qwen3-decoder",
+        "hidden_size": H, "intermediate_size": FF, "num_hidden_layers": L,
+        "num_attention_heads": NH, "num_key_value_heads": KV, "head_dim": D,
+        "vocab_size": V, "max_positions": 64, "eos_token_id": 256,
+        "pooling": "decoder", "qmax": I.QMAX, "tokenizer": "bytes",
+        "tokenizer_blake3": apm.blake3_hex(b"bytes"), "source": f"tiny_decoder_model(seed={seed})",
+    }
+    tensors = []
+
+    def weight(name, dout, din, qmax, exponent_scale=True):
+        b = np.frombuffer(xof.read(dout * din), dtype=np.uint8).astype(np.int64)
+        tensors.append((name + ".q", ((b % (2 * qmax + 1)) - qmax).astype(np.int8).reshape(dout, din)))
+        u = np.frombuffer(xof.read(4 * dout), dtype="<u4").astype(np.int64)
+        if exponent_scale:
+            # The scale is 2^exponent, and the exponent is what is stored.
+            tensors.append((name + ".s", u % 41 - 20))
+        else:
+            tensors.append((name + ".s", (1 << 20) + u % (3 << 20)))
+
+    def norm(name, d):
+        u = np.frombuffer(xof.read(4 * d), dtype="<u4").astype(np.int64)
+        tensors.append((name, I.ONE // 2 + u % (3 * I.ONE // 2)))
+
+    # The embedding table's scale is an activation scale and stays Q16; only
+    # the weight matmuls' scales become exponents.
+    weight("embed", V, H, 127, exponent_scale=False)
+    shapes = {"q_proj": (NH * D, H), "k_proj": (KV * D, H), "v_proj": (KV * D, H), "o_proj": (H, NH * D),
+              "gate_proj": (FF, H), "up_proj": (FF, H), "down_proj": (H, FF)}
+    for i in range(L):
+        p = f"layers.{i}."
+        norm(p + "input_norm", H)
+        norm(p + "post_norm", H)
+        norm(p + "q_norm", D)
+        norm(p + "k_norm", D)
+        for pr in PROJ:
+            weight(p + pr, *shapes[pr], I.QMAX)
+    norm("norm", H)
+    # The decoder head: [vocab_size, hidden_size].
+    b = np.frombuffer(xof.read(V * H), dtype=np.uint8).astype(np.int64)
+    tensors.append(("lm_head.weight", ((b % (2 * I.QMAX + 1)) - I.QMAX).astype(np.int8).reshape(V, H)))
+    u = np.frombuffer(xof.read(4 * V), dtype="<u4").astype(np.int64)
+    tensors.append(("lm_head.scale", u % 41 - 20))
+    cos, sin = rope_tables(D, 1e6, 64)
+    tensors.append(("rope.cos", np.rint(cos * I.ONE).astype(np.int64)))
+    tensors.append(("rope.sin", np.rint(sin * I.ONE).astype(np.int64)))
+    return apm.write(out_path, config, tensors)
+
+
 # ---------------------------------------------------------------- integer --
 
 class IntModel:
@@ -204,10 +263,18 @@ class IntModel:
         self.c, self.t = apm.read(apm_path)
         self.isq = int(round(I.ONE / np.sqrt(self.c["head_dim"])))
         self._wcache = {}
+        # Under the v1 profile the stored weight scale is an exponent and the
+        # scale is 2^exponent (doc/protocol-model-v3.md).
+        self.exponent_scales = self.c["profile"] == "aperture-int-v1"
 
     def W(self, name):
         if name not in self._wcache:
-            self._wcache[name] = (self.t[name + ".q"].astype(np.float64), np.asarray(self.t[name + ".s"], dtype=np.int64))
+            ws = np.asarray(self.t[name + ".s"], dtype=np.int64)
+            if self.exponent_scales:
+                # The stored value is the exponent of the Q30 multiplier, so
+                # the multiplier is 2^exp << 30.
+                ws = np.left_shift(np.int64(1), ws) << I.WS_SHIFT
+            self._wcache[name] = (self.t[name + ".q"].astype(np.float64), ws)
         return self._wcache[name]
 
     def linear(self, x, name, trace=None):
@@ -256,3 +323,48 @@ class IntModel:
             x = x + self.linear(I.rdiv(I.silu(g) * u, I.ONE), p + "down_proj", trace)
         x = I.rmsnorm(x, self.t["norm"])
         return I.to_int8_direction(x[-1])
+
+    def logits(self, ids):
+        """The decoder head's logits for the last token, one per vocabulary entry."""
+        c = self.c
+        T = len(ids)
+        assert 0 < T <= c["max_positions"]
+        H, KV, D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+        ids = np.asarray(ids)
+        eq = self.t["embed.q"][ids].astype(np.int64)
+        es = np.asarray(self.t["embed.s"][ids], dtype=np.int64)
+        x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+        mask = np.tril(np.ones((T, T), dtype=bool))
+        for i in range(c["num_hidden_layers"]):
+            p = f"layers.{i}."
+            h = I.rmsnorm(x, self.t[p + "input_norm"])
+            q = self.linear(h, p + "q_proj").reshape(T, H, D)
+            k = self.linear(h, p + "k_proj").reshape(T, KV, D)
+            v = self.linear(h, p + "v_proj").reshape(T, KV, D)
+            q = self.rope(I.rmsnorm(q, self.t[p + "q_norm"]), T)
+            k = self.rope(I.rmsnorm(k, self.t[p + "k_norm"]), T)
+            out = np.empty((T, H, D), dtype=np.int64)
+            for hh in range(H):
+                kv = hh // (H // KV)
+                sc = I.rdiv(I.rdiv(q[:, hh] @ k[:, kv].T, I.ONE) * self.isq, I.ONE)
+                pr = I.softmax_rows(sc, mask)
+                out[:, hh] = I.rdiv(pr @ v[:, kv], I.ONE)
+            x = x + self.linear(out.reshape(T, H * D), p + "o_proj")
+            h = I.rmsnorm(x, self.t[p + "post_norm"])
+            g = self.linear(h, p + "gate_proj")
+            u = self.linear(h, p + "up_proj")
+            x = x + self.linear(I.rdiv(I.silu(g) * u, I.ONE), p + "down_proj")
+        # The last token's hidden state, normalized, then the decoder head. There
+        # is no pooling and no max-abs scaling under the decoder profile.
+        last = I.rmsnorm(x[-1:], self.t["norm"])
+        q, m = I.quantize_groups(last)
+        wq = self.t["lm_head.weight"].astype(np.float64)
+        ws = np.asarray(self.t["lm_head.scale"], dtype=np.int64)
+        if self.exponent_scales:
+            ws = np.left_shift(np.int64(1), ws) << I.WS_SHIFT
+        return I.weight_matmul(q, m, wq, ws)[0]
+
+    def decode(self, ids):
+        """Greedy decode: the largest logit, ties broken by the smaller index."""
+        lg = self.logits(ids)
+        return int(np.argmax(lg))
