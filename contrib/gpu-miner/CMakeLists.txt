@@ -15,6 +15,7 @@ if(APERTURE_GPU_HIP)
   enable_language(HIP)
   set_source_files_properties(src/aperture_gpu.cu PROPERTIES LANGUAGE HIP)
   set_source_files_properties(src/aperture_gpu_v1.cu PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(src/aperture_gpu_forward.cu PROPERTIES LANGUAGE HIP)
 else()
   enable_language(CUDA)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -94,4 +95,30 @@ if(NOT APERTURE_GPU_HIP)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(aperture_gpu PUBLIC CUDA::cudart)
   target_link_libraries(aperture_gpu_v1 PUBLIC CUDA::cudart)
+endif()
+
+# The cross-hardware equality test for the forward pass.
+#
+# The CPU side is the node's own model code - the same LinearOp that
+# consensus runs - and the device side is the kernel in
+# src/aperture_gpu_forward.cu. The check compares them byte for byte, over
+# the model's real shapes and several token sequence lengths.
+add_library(aperture_gpu_forward STATIC
+  src/aperture_gpu_forward.cu
+  ${APERTURE_SRC}/src/model/intmodel.cpp
+  ${APERTURE_SRC}/src/model/apm.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_v2.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_v2_kernel.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_get.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_read.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_write.cpp
+)
+target_include_directories(aperture_gpu_forward PUBLIC src ${APERTURE_SRC}/src ${APERTURE_SRC}/src/univalue/include)
+target_link_libraries(aperture_gpu_forward PUBLIC aperture_blake3)
+
+add_executable(aperture_gpu_forward_check src/aperture_gpu_forward_check.cpp)
+target_link_libraries(aperture_gpu_forward_check aperture_gpu_forward)
+if(NOT APERTURE_GPU_HIP)
+  target_link_libraries(aperture_gpu_forward_check CUDA::cudart)
 endif()

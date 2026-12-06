@@ -110,7 +110,8 @@ public:
     /** The forward pass as single steps (fraud-proof granularity). x is T x hidden_size, Q16. */
     bool ValidInput(const std::vector<uint32_t>& ids) const;
     std::vector<int64_t> Tokens(const std::vector<uint32_t>& ids) const;
-    void Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace = nullptr) const;
+    void Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace = nullptr,
+               std::vector<std::vector<int64_t>>* op_inputs = nullptr) const;
     std::vector<int8_t> Final(std::vector<int64_t> x, size_t T) const;
 
     /**
@@ -126,6 +127,31 @@ public:
     uint32_t Decode(const std::vector<uint32_t>& ids) const;
     /** BLAKE3("ApertureState/v0" || index u32 LE || x as int64 LE). */
     static StateHash HashState(uint32_t index, const std::vector<int64_t>& x);
+
+    /**
+     * One weight matmul of the forward pass: the activation's quantization,
+     * the exact int8 products and the dequantization.
+     *
+     * This is the arithmetic a GPU has to reproduce bit for bit, so it is one
+     * function and not inline code: the node's forward pass and the GPU's
+     * harness both call it, so neither can drift from the other.
+     *
+     * `in` is T x d_in, Q16. The result is T x d_out, Q16. If `q_out` is
+     * set, it receives the quantized input - the int8 panel the products are
+     * taken over - which is what a device kernel is given.
+     */
+    std::vector<int64_t> LinearOp(uint16_t op, const std::vector<int64_t>& in, size_t T,
+                                  std::vector<int8_t>* q_out = nullptr) const;
+
+    /**
+     * The weight multipliers of one op, as the forward pass uses them.
+     *
+     * Under the v1 profile the multiplier is a power of two - 2^(exp + 30) -
+     * so it is the same bit pattern on every hardware. A device kernel is
+     * given these, not the exponents, so that the two sides cannot disagree
+     * about the shift.
+     */
+    std::vector<int64_t> WeightMultipliers(uint16_t op) const;
 
     /**
      * One gradient tensor: the int8 values and the per-row scale.

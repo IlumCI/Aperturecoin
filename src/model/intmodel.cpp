@@ -286,63 +286,84 @@ static void ParallelFor(size_t n, const std::function<void(size_t)>& fn)
     for (std::thread& th : pool) th.join();
 }
 
-void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace) const
+std::vector<int64_t> IntModel::LinearOp(uint16_t op, const std::vector<int64_t>& in, size_t T,
+                                         std::vector<int8_t>* q_out) const
+{
+    const matmulpow_v2::Op& od = m_ops[op];
+    const apm::Tensor& ws = *m_scales[op];
+    const size_t din = od.d_in, dout = od.d_out, ng = din / GROUP;
+    std::vector<int8_t> q(T * din);
+    std::vector<int64_t> m(T * ng);
+    for (size_t t = 0; t < T; ++t) {
+        if (m_decoder) {
+            // The v1 profile's activation scale is per tensor: one scale
+            // for the whole input row (doc/protocol-model-v3.md). The
+            // accumulator is still per group - the ticket geometry
+            // requires it - but the scale that dequantizes the groups is
+            // the row's one scale, so the result does not depend on how
+            // the matmul was dispatched.
+            int64_t mx = 0;
+            for (size_t k = 0; k < din; ++k) {
+                const int64_t v = in[t * din + k];
+                mx = std::max(mx, v < 0 ? -v : v);
+            }
+            const int64_t safe = mx == 0 ? 1 : mx;
+            for (size_t k = 0; k < din; ++k)
+                q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
+            for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
+            continue;
+        }
+        for (size_t g = 0; g < ng; ++g) {
+            int64_t mx = 0;
+            for (size_t k = 0; k < GROUP; ++k) {
+                const int64_t v = in[t * din + g * GROUP + k];
+                mx = std::max(mx, v < 0 ? -v : v);
+            }
+            m[t * ng + g] = mx;
+            const int64_t safe = mx == 0 ? 1 : mx;
+            for (size_t k = 0; k < GROUP; ++k)
+                q[t * din + g * GROUP + k] = static_cast<int8_t>(RDiv(in[t * din + g * GROUP + k] * QMAX, safe));
+        }
+    }
+    // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
+    std::vector<int32_t> accs(T * dout * ng);
+    matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), od.w, T, din, dout, accs.data());
+    std::vector<int64_t> out(T * dout, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t o = 0; o < dout; ++o) {
+            const int64_t s = WeightScale(ws, o, m_decoder);
+            int64_t y = 0;
+            for (size_t g = 0; g < ng; ++g) {
+                const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
+                y += RDiv(tt * m[t * ng + g], QMAX);
+            }
+            out[t * dout + o] = y;
+        }
+    }
+    if (q_out) *q_out = std::move(q);
+    return out;
+}
+
+std::vector<int64_t> IntModel::WeightMultipliers(uint16_t op) const
+{
+    const apm::Tensor& ws = *m_scales[op];
+    std::vector<int64_t> out(ws.shape[0]);
+    for (size_t o = 0; o < out.size(); ++o) out[o] = WeightScale(ws, o, m_decoder);
+    return out;
+}
+
+void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace,
+                      std::vector<std::vector<int64_t>>* op_inputs) const
 {
     const apm::Config& c = Config();
     const size_t H = c.hidden_size, NH = c.num_attention_heads, KV = c.num_key_value_heads, D = c.head_dim;
     auto linear = [&](const Mat& in, size_t din, uint16_t op) {
-        const matmulpow_v2::Op& od = m_ops[op];
-        const apm::Tensor& ws = *m_scales[op];
-        const size_t dout = od.d_out, ng = din / GROUP;
-        std::vector<int8_t> q(T * din);
-        std::vector<int64_t> m(T * ng);
-        for (size_t t = 0; t < T; ++t) {
-            if (m_decoder) {
-                // The v1 profile's activation scale is per tensor: one scale
-                // for the whole input row (doc/protocol-model-v3.md). The
-                // accumulator is still per group - the ticket geometry
-                // requires it - but the scale that dequantizes the groups is
-                // the row's one scale, so the result does not depend on how
-                // the matmul was dispatched.
-                int64_t mx = 0;
-                for (size_t k = 0; k < din; ++k) {
-                    const int64_t v = in[t * din + k];
-                    mx = std::max(mx, v < 0 ? -v : v);
-                }
-                const int64_t safe = mx == 0 ? 1 : mx;
-                for (size_t k = 0; k < din; ++k)
-                    q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
-                for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
-                continue;
-            }
-            for (size_t g = 0; g < ng; ++g) {
-                int64_t mx = 0;
-                for (size_t k = 0; k < GROUP; ++k) {
-                    const int64_t v = in[t * din + g * GROUP + k];
-                    mx = std::max(mx, v < 0 ? -v : v);
-                }
-                m[t * ng + g] = mx;
-                const int64_t safe = mx == 0 ? 1 : mx;
-                for (size_t k = 0; k < GROUP; ++k)
-                    q[t * din + g * GROUP + k] = static_cast<int8_t>(RDiv(in[t * din + g * GROUP + k] * QMAX, safe));
-            }
-        }
-        // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
-        std::vector<int32_t> accs(T * dout * ng);
-        matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), od.w, T, din, dout, accs.data());
-        Mat out(T * dout, 0);
-        for (size_t t = 0; t < T; ++t) {
-            for (size_t o = 0; o < dout; ++o) {
-                const int64_t s = WeightScale(ws, o, m_decoder);
-                int64_t y = 0;
-                for (size_t g = 0; g < ng; ++g) {
-                    const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
-                    y += RDiv(tt * m[t * ng + g], QMAX);
-                }
-                out[t * dout + o] = y;
-            }
-        }
+        std::vector<int8_t> q;
+        Mat out = LinearOp(op, in, T, &q);
         if (trace) trace->push_back(OpTrace{op, static_cast<unsigned int>(T), static_cast<unsigned int>(din), std::move(q)});
+        // The activations the op consumed, for a harness that replays the
+        // matmul on another piece of hardware.
+        if (op_inputs) op_inputs->push_back(in);
         return out;
     };
 
