@@ -13,7 +13,7 @@ The update is Adafactor's, without momentum:
 
     m_t = b1 * m_{t-1} + (1 - b1) * mean(g_t^2)     second moment, per row
     v_t = b2 * v_{t-1} + (1 - b2) * (g_t^2 / m_t)     per row
-    w   = w_t - lr * v_t^(1/3) / (m_t^(1/6) + eps)
+    w   = w_t - lr * g_t * v_t^(1/3) / (m_t^(1/6) + eps)
 
 **The representation.** A moment is a pair (mantissa, exponent) and its value
 is `mantissa * 2^(exponent - 16)`: the mantissa is a plain int64 and the
@@ -157,8 +157,9 @@ class FixedPointOptimizer:
 
             # The gradient's contribution, shifted into the moment's
             # exponent. The value is (sq / 2^16) * 2^(2e) before the shift
-            # and s_mant * 2^(E - 16) after it.
-            shift = 2 * e - 16 - E
+            # and s_mant * 2^(E - 16) after it, so the shift is 2e - E: sq is
+            # already Q16 and the 2^16 is in its own scale.
+            shift = 2 * e - E
             if shift > MAX_SHIFT:
                 shift = MAX_SHIFT
             s_mant = _shift_right(sq, -shift)
@@ -213,16 +214,11 @@ class FixedPointOptimizer:
             # this scale times the element's own gradient, which is what makes
             # the preconditioner a preconditioner - the gradient itself has
             # to be in there, or the row's whole gradient is one number.
-            e_delta = av - am - k - 16
+            #
+            # The scale is kept as a numerator and a shift rather than as a
+            # number: it is usually smaller than one, and rounding it to an
+            # integer first would throw the whole update away.
             num = int(self.lr) * r_scaled
-            if e_delta > 0:
-                row_scale = num << e_delta
-            elif e_delta > -62:
-                row_scale = int(I.rdiv(np.int64(num), np.int64(1 << (-e_delta))))
-            else:
-                # The update is smaller than the weight's own granularity:
-                # it would be lost in the requantization anyway.
-                row_scale = 0
 
             # The weights' new values, and the row's requantization. The
             # scale is the smallest power of two with max |w_new| <= 95 *
@@ -234,13 +230,20 @@ class FixedPointOptimizer:
             # The element's update: the row's scale times the element's
             # gradient, in the weight's int8 units. The gradient's value is
             # q * 2^e, and the 95 has already been divided out.
-            gshift = e - we
+            # The element's update: the row's scale times the element's own
+            # gradient, in the weight's value units. The gradient's value is
+            # q * 2^e, and the 95 has already been divided out.
+            e_delta = av - am - k - 16 + e - we
             for kk in range(cols):
-                d = row_scale * int(q[kk])
-                if gshift > 0:
-                    d <<= gshift
-                elif gshift < 0:
-                    d = int(I.rdiv(np.int64(d), np.int64(1 << (-gshift))))
+                d = num * int(q[kk])
+                if e_delta > 0:
+                    d <<= e_delta
+                elif e_delta > -62:
+                    d = int(I.rdiv(np.int64(d), np.int64(1 << (-e_delta))))
+                else:
+                    # The update is smaller than the weight's own granularity:
+                    # it would be lost in the requantization anyway.
+                    d = 0
                 row[kk] = int(w_q[r][kk]) * (1 << we) - d
             mx = int(np.max(np.abs(row)))
             ne = we

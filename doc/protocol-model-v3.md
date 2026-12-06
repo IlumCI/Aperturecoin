@@ -359,6 +359,15 @@ unless it is driven by a counter-based generator inside the optimizer. The
 simpler route is used: **do not round stochastically**, and recompute the
 quantizer's step size deterministically each step.
 
+**The constants are the round's, not the profile's.** The learning rate, the
+two betas and the epsilon are hyperparameters of the round, not of the
+profile: the profile fixes the *rule*, and each round commits the constants
+it runs with, alongside its corpus and its seed. So a round can choose a
+learning rate and a diverging round is visible as a diverging round, rather
+than being silently prevented. What the profile does fix is that every
+round runs the same arithmetic, so a round's result is a function of its
+committed inputs and nothing else.
+
 What this document does not settle
 ---------------------------------
 
