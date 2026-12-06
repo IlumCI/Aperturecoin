@@ -1,0 +1,97 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <model/round.h>
+
+#include <crypto/blake3/blake3.h>
+#include <crypto/common.h>
+
+#include <string>
+
+namespace intmodel {
+namespace {
+
+const char* const ROUND_TAG = "ApertureRound/v1";
+const char* const WEIGHTS_TAG = "ApertureWeights/v1";
+
+void PushU32(std::vector<unsigned char>& out, uint32_t v)
+{
+    unsigned char b[4];
+    WriteLE32(b, v);
+    out.insert(out.end(), b, b + 4);
+}
+
+void PushU64(std::vector<unsigned char>& out, uint64_t v)
+{
+    unsigned char b[8];
+    WriteLE64(b, v);
+    out.insert(out.end(), b, b + 8);
+}
+
+} // namespace
+
+std::vector<unsigned char> RoundInputs::Encode() const
+{
+    std::vector<unsigned char> out;
+    out.insert(out.end(), ROUND_TAG, ROUND_TAG + std::char_traits<char>::length(ROUND_TAG));
+    out.insert(out.end(), corpus_root.begin(), corpus_root.end());
+    out.insert(out.end(), seed.begin(), seed.end());
+    out.insert(out.end(), incumbent_root.begin(), incumbent_root.end());
+    PushU64(out, static_cast<uint64_t>(knobs.lr_q16));
+    PushU64(out, static_cast<uint64_t>(knobs.beta1_q16));
+    PushU64(out, static_cast<uint64_t>(knobs.beta2_q16));
+    PushU64(out, static_cast<uint64_t>(knobs.eps_q16));
+    PushU32(out, repetitions);
+    PushU64(out, static_cast<uint64_t>(margin_q16));
+    return out;
+}
+
+std::vector<unsigned char> RoundInputs::Commitment() const
+{
+    const std::vector<unsigned char> bytes = Encode();
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, bytes.data(), bytes.size());
+    unsigned char out[32];
+    blake3_hasher_finalize(&h, out, 32);
+    return std::vector<unsigned char>(out, out + 32);
+}
+
+bool RoundInputs::Valid() const
+{
+    return corpus_root.size() == 32 && seed.size() == 32 && incumbent_root.size() == 32 &&
+           repetitions > 0 && knobs.lr_q16 > 0 && knobs.beta1_q16 > 0 && knobs.beta2_q16 > 0 &&
+           knobs.eps_q16 >= 0 && margin_q16 > 0;
+}
+
+std::vector<unsigned char> HashWeights(const std::string& profile,
+                                       const std::vector<int8_t>& q,
+                                       const std::vector<int64_t>& exps,
+                                       uint32_t rows, uint32_t cols)
+{
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, WEIGHTS_TAG, std::char_traits<char>::length(WEIGHTS_TAG));
+    unsigned char b[8];
+    WriteLE32(b, profile.size());
+    blake3_hasher_update(&h, b, 4);
+    blake3_hasher_update(&h, profile.data(), profile.size());
+    WriteLE32(b, rows);
+    blake3_hasher_update(&h, b, 4);
+    WriteLE32(b, cols);
+    blake3_hasher_update(&h, b, 4);
+    for (uint32_t r = 0; r < rows; ++r) {
+        WriteLE64(b, static_cast<uint64_t>(exps[r]));
+        blake3_hasher_update(&h, b, 8);
+    }
+    for (int8_t v : q) {
+        b[0] = static_cast<unsigned char>(v);
+        blake3_hasher_update(&h, b, 1);
+    }
+    unsigned char out[32];
+    blake3_hasher_finalize(&h, out, 32);
+    return std::vector<unsigned char>(out, out + 32);
+}
+
+} // namespace intmodel

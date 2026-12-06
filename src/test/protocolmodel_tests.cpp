@@ -2,11 +2,13 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <crypto/blake3/blake3.h>
 #include <crypto/matmulpow_v2.h>
 #include <model/apm.h>
 #include <model/embed.h>
 #include <model/intmodel.h>
 #include <model/optim.h>
+#include <model/round.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
@@ -266,6 +268,69 @@ BOOST_AUTO_TEST_CASE(optimizer_golden)
     }
     const std::vector<int64_t> exp_golden{1, 1, 1, 1};
     BOOST_CHECK(w_exp == exp_golden);
+}
+
+BOOST_AUTO_TEST_CASE(round_inputs_golden)
+{
+    // A research round's inputs: the commitment is what goes on chain, so the
+    // node and the SDK have to agree on it byte for byte. The inputs are
+    // written out rather than generated, so that the two implementations
+    // cannot disagree about them.
+    intmodel::RoundInputs in;
+    in.corpus_root.resize(32);
+    in.seed.resize(32);
+    in.incumbent_root.resize(32);
+    for (size_t i = 0; i < 32; ++i) {
+        in.corpus_root[i] = static_cast<unsigned char>(i);
+        in.seed[i] = static_cast<unsigned char>(32 + i);
+        in.incumbent_root[i] = static_cast<unsigned char>(64 + i);
+    }
+    in.knobs.lr_q16 = 4096;
+    in.knobs.beta1_q16 = 58982;
+    in.knobs.beta2_q16 = 58982;
+    in.knobs.eps_q16 = 1;
+    in.repetitions = 200;
+    in.margin_q16 = 65536;
+    BOOST_CHECK(in.Valid());
+    BOOST_CHECK_EQUAL(in.Encode().size(), 16U + 32U * 3U + 8U * 4U + 4U + 8U);
+    // The commitment is the *hex of the digest* - not the hex of a re-hash
+    // of the digest, which is a different value and looks like a broken hash.
+    const std::vector<unsigned char> commitment = in.Commitment();
+    BOOST_CHECK_EQUAL(HexStr(commitment),
+                      "5a0881e069f18b91b7836ab4bffbc3723b060a070574bc81fec4d984b9626c30");
+    // And the commitment is the hash of the canonical encoding, nothing else.
+    BOOST_CHECK_EQUAL(apm::Blake3Hex(in.Encode().data(), in.Encode().size()),
+                      HexStr(commitment));
+
+    // A round's inputs that are not well formed are refused.
+    intmodel::RoundInputs bad = in;
+    bad.corpus_root.resize(31);
+    BOOST_CHECK(!bad.Valid());
+    bad = in;
+    bad.repetitions = 0;
+    BOOST_CHECK(!bad.Valid());
+}
+
+BOOST_AUTO_TEST_CASE(blake3_streaming_matches_oneshot)
+{
+    // The node's hashes are computed by feeding the bytes in pieces, and the
+    // reference implementation hashes them in one call. They have to agree,
+    // or a hash the chain commits is not a hash anything else can check.
+    std::vector<unsigned char> data(156);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<unsigned char>(i * 7 + 3);
+    for (size_t split : {1U, 8U, 32U, 64U, 100U, 155U}) {
+        blake3_hasher h;
+        blake3_hasher_init(&h);
+        blake3_hasher_update(&h, data.data(), split);
+        blake3_hasher_update(&h, data.data() + split, data.size() - split);
+        unsigned char out[32];
+        blake3_hasher_finalize(&h, out, 32);
+        // The digest's hex, against the hex of the one-shot hash of the same
+        // bytes. A re-hash of the digest would be a different value and would
+        // read as a broken hash.
+        BOOST_CHECK_EQUAL(HexStr(std::vector<unsigned char>(out, out + 32)),
+                          apm::Blake3Hex(data.data(), data.size()));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(profiles_are_separate)
