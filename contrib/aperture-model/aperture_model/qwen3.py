@@ -261,7 +261,7 @@ class IntModel:
 
     def __init__(self, apm_path):
         self.c, self.t = apm.read(apm_path)
-        self.isq = int(round(I.ONE / np.sqrt(self.c["head_dim"])))
+        self.isq = I.attention_scale(self.c["head_dim"])
         self._wcache = {}
         # Under the v1 profile the stored weight scale is an exponent and the
         # scale is 2^exponent (doc/protocol-model-v3.md).

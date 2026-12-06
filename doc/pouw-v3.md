@@ -516,7 +516,11 @@ while making the *scale* per-tensor.
 
 **No floating point in the round.** Every operation - forward, backward,
 weight update, optimizer update - is integer arithmetic, with fixed-point
-optimizer state. This is not exotic: integer-only training has prior art
+optimizer state. The v0 profile already holds to this: its square root and its
+attention scale are computed in integers, and `test/lint/lint-profile.sh` fails
+the build if a float appears in the profile's arithmetic. The reason is that a
+float's value depends on the machine's libm, so two nodes can disagree on it
+without either being wrong. This is not exotic: integer-only training has prior art
 (NITI, arXiv:2009.13108; arXiv:2610.16298, whose per-group velocity mechanism
 with independent exponent tracking is the closest thing found to a fixed-point
 Adafactor). Stochastic rounding, which NITI uses to remove the need for

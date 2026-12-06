@@ -6,6 +6,11 @@ and the node implementation in C++ (`src/model`). The two agree bit for bit
 on the golden vectors. Consensus integration is described in
 `doc/pouw-v2.md`.
 
+This document defines the **v0** profile. The **v1** decoder profile - the one
+the rounds will train - is `doc/protocol-model-v3.md`, and it is implemented
+alongside this one: the two are separate profiles and a node refuses a model
+whose profile, arch and pooling do not agree.
+
 Mining runs the network's **protocol model** (`doc/pouw-v2.md`). Every node,
 miner and GPU kernel must compute that model **bit for bit** identically,
 because proof-of-work tickets and fraud proofs compare exact integers. This
@@ -103,8 +108,21 @@ A node checks its model file against `weights_root` once at startup.
 Profile `aperture-int-v0`
 -------------------------
 
-The normative definition is `aperture_model/intops.py` together with
-`IntModel` in `aperture_model/qwen3.py`. In summary:
+The normative definition is the C++ implementation in `src/model/intmodel.cpp`
+(`intmodel::` and the `WeightScale` helper). The Python in
+`aperture_model/` is an **independent second implementation**, not the
+definition: it exists so that the two disagree if either is wrong. The golden
+vectors below are the contract between them, and a change to the profile has
+to change both and keep them agreeing.
+
+This ordering is deliberate. A Python reference that the C++ is measured
+against proves only that one author got it right twice; a second implementation
+that has to agree with the first, written to be read rather than to run,
+proves considerably more. The node never runs Python - the model, the token
+rules and the proof-of-work are all C++ (and CUDA for the device kernel), so
+the profile's normative form is the one that every node actually executes.
+
+In summary:
 
 - **Numbers.**
   - Activations are int64 fixed point, Q16.
@@ -113,6 +131,14 @@ The normative definition is `aperture_model/intops.py` together with
   - Norm weights and RoPE tables are Q16 int64, stored in the file.
 - **Rounding.** `rdiv(a, b) = floor((2a + b) / 2b)` everywhere. Shifts are
   arithmetic.
+- **No floating point.** The profile's arithmetic is integer-only, including
+  the square root and the attention scale. This is enforced by
+  `test/lint/lint-profile.sh`, because a float's value depends on the machine's
+  libm: the C++ and the Python reference agreed on their golden vectors while
+  both seeded a square root from a `double`, which was a coincidence with an
+  expiry date rather than a property of the profile. The square root is now
+  the digit-by-digit integer method, and the attention scale is
+  `round(ONE / sqrt(head_dim))` computed in integers.
 - **Weight matmul.**
   1. Split the input row into groups of 256 channels.
   2. Quantize each group to int8 with |q| ≤ 95 against its max |x|.

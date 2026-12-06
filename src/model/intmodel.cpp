@@ -82,13 +82,46 @@ int64_t FloorDiv(int64_t a, int64_t b)
 
 int64_t RDiv(int64_t a, int64_t b) { return FloorDiv(2 * a + b, 2 * b); }
 
+/**
+ * The floor square root, by the digit-by-digit method: the profile has no
+ * floating point, so the seed cannot come from std::sqrt. The previous
+ * version seeded a double and corrected it, which agreed with the Python
+ * reference only because both used the same libm - a coincidence with an
+ * expiry date.
+ */
 int64_t ISqrt(int64_t n)
 {
-    int64_t r = static_cast<int64_t>(std::sqrt(static_cast<double>(n)));
-    for (int k = 0; k < 3; ++k) {
-        if (r * r > n) --r;
-        if ((r + 1) * (r + 1) <= n) ++r;
+    if (n <= 0) return 0;
+    uint64_t x = static_cast<uint64_t>(n);
+    uint64_t r = 0;
+    uint64_t bit = uint64_t{1} << 62;
+    while (bit > x) bit >>= 2;
+    while (bit != 0) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
     }
+    return static_cast<int64_t>(r);
+}
+
+/**
+ * The attention scale: round(ONE / sqrt(head_dim)), in integers.
+ *
+ * ONE / sqrt(D) is round(sqrt(ONE^2 / D)), so the integer square root gives
+ * the floor and one comparison against D * (2r + 1)^2 <= 4 * ONE^2 says
+ * whether the remainder reaches a half.
+ */
+int64_t AttentionScale(uint32_t head_dim)
+{
+    const int64_t d = static_cast<int64_t>(head_dim);
+    if (d <= 0) return 0;
+    const int64_t r = ISqrt((ONE * ONE) / d);
+    const int64_t twice = 2 * r + 1;
+    if (d * twice * twice <= 4 * ONE * ONE) return r + 1;
     return r;
 }
 
@@ -172,7 +205,7 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
         m_head->op = matmulpow_v2::Op{c.hidden_size, c.vocab_size, w->i8()};
         m_head->scale = sc;
     }
-    m_isq = std::llround(static_cast<double>(ONE) / std::sqrt(static_cast<double>(c.head_dim)));
+    m_isq = AttentionScale(c.head_dim);
     return true;
 }
 

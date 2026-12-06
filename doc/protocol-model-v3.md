@@ -1,11 +1,19 @@
 The v3 protocol model: the decoder-only profile
 ================================================
 
-Status: **specification.** The forward pass of the v0 profile is implemented
+Status: **the forward pass is implemented; the backward pass and the optimizer
+are specified but not implemented.** The v0 profile's forward pass
 (`doc/protocol-model.md`) and the two implementations agree bit for bit on the
-golden vectors. The backward pass, the fixed-point optimizer and the decoder
-are specified here and are not implemented. Nothing in this document changes
-the chain's rules yet; `doc/pouw-v3.md` says when the switch happens.
+golden vectors. Nothing in this document changes the chain's rules yet;
+`doc/pouw-v3.md` says when the switch happens.
+
+The normative implementation is the C++ in `src/model/intmodel.cpp`, and the
+Python in `contrib/aperture-model/` is an independent second implementation
+that has to agree with it on the golden vectors. The node runs neither Python:
+the model, the token rules and the proof-of-work are all C++ (CUDA for the
+device kernel), so the profile's normative form is the one every node
+executes. See `doc/protocol-model.md` for why the reference implementation is
+not the definition.
 
 Why a new profile
 -----------------

@@ -47,12 +47,49 @@ def rdiv(a, b):
 
 
 def isqrt(n):
-    """Floor square root of non-negative int64 values below 2^62."""
+    """Floor square root of non-negative int64 values below 2^62.
+
+    The digit-by-digit method, in integers. The previous version seeded a
+    float and corrected it, which agreed with the C++ only because both used
+    the same libm - a coincidence with an expiry date.
+    """
     n = np.asarray(n, dtype=I64)
-    r = np.sqrt(n.astype(np.float64)).astype(I64)
-    for _ in range(3):
-        r = np.where(r * r > n, r - 1, r)
-        r = np.where((r + 1) * (r + 1) <= n, r + 1, r)
+
+    def one(v):
+        v = int(v)
+        if v <= 0:
+            return 0
+        r, bit = 0, 1 << 62
+        while bit > v:
+            bit >>= 2
+        while bit != 0:
+            if v >= r + bit:
+                v -= r + bit
+                r = (r >> 1) + bit
+            else:
+                r >>= 1
+            bit >>= 2
+        return r
+
+    flat = n.reshape(-1)
+    out = np.array([one(v) for v in flat], dtype=I64)
+    return out.reshape(n.shape)
+
+
+def attention_scale(head_dim):
+    """round(ONE / sqrt(head_dim)), in integers.
+
+    ONE / sqrt(D) is round(sqrt(ONE^2 / D)), so the integer square root
+    gives the floor and one comparison against D * (2r + 1)^2 <= 4 * ONE^2
+    says whether the remainder reaches a half.
+    """
+    d = int(head_dim)
+    if d <= 0:
+        return 0
+    r = int(isqrt(np.int64((ONE * ONE) // d)))
+    twice = 2 * r + 1
+    if d * twice * twice <= 4 * ONE * ONE:
+        return r + 1
     return r
 
 

@@ -36,3 +36,18 @@ Usage: `git-subtree-check.sh DIR (COMMIT)`
 lint-all.sh
 ===========
 Calls other scripts with the `lint-` prefix.
+
+lint-profile.sh
+==============
+Checks the consensus-critical integer profile for the mistakes the compiler
+cannot catch on its own: a floating-point value in the arithmetic, and a shift
+of 63 bits or more.
+
+The profile is the arithmetic every node, miner and GPU kernel has to agree on
+bit for bit, so a mistake in it is a consensus split rather than a wrong
+answer on one machine. A float is the dangerous case, because the C++ and the
+Python reference agree on their golden vectors today only because they happen
+to use the same libm - a coincidence with an expiry date, and
+`doc/pouw-v3.md` requires no floating point in the round. The diagnostic says
+so, because a check that only says "error" makes the reader work out the
+intent from scratch.
