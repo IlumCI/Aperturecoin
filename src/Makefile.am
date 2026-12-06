@@ -159,6 +159,7 @@ BITCOIN_CORE_H = \
   model/apm.h \
   model/embed.h \
   model/intmodel.h \
+  model/optim.h \
   net.h \
   net_permissions.h \
   net_processing.h \
@@ -500,6 +501,7 @@ libbitcoin_common_a_SOURCES = \
   model/apm.cpp \
   model/embed.cpp \
   model/intmodel.cpp \
+  model/optim.cpp \
   base58.cpp \
   bech32.cpp \
   bloom.cpp \

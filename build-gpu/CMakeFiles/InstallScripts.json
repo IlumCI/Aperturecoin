@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/lummy/Projects/Aperturecoin/build-gpu/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

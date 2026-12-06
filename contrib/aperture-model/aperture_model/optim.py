@@ -169,6 +169,11 @@ class FixedPointOptimizer:
                                np.int64(I.ONE)))
             if m_new <= 0:
                 m_new = 1
+            # The ratio below is between the gradient's contribution and the
+            # moment, so it has to use the moment *before* the renormalization
+            # moves it into the mantissa's range - the two are in the same
+            # domain only there.
+            m_pre = m_new
             # Renormalize: the shift is a multiple of 6 so that the exponent
             # stays 4 (mod 6).
             while m_new >= MANT_MAX:
@@ -181,7 +186,7 @@ class FixedPointOptimizer:
             # The first moment: (g / sqrt(m))^2 = g^2 / m, which is the
             # gradient's contribution over the moment, both in the moment's
             # exponent, so the ratio is dimensionless.
-            ratio = int(I.rdiv(np.int64(s_mant * I.ONE), np.int64(m_new)))
+            ratio = int(I.rdiv(np.int64(s_mant * I.ONE), np.int64(m_pre)))
             # The first moment lives in the domain 2^(V_EXP - 16), so the
             # ratio's contribution is scaled into it: the two terms are
             # (b2 / 2^16) * v_old and (1 - b2) * ratio, and the ratio is
@@ -194,8 +199,10 @@ class FixedPointOptimizer:
             # The update. The fractional powers are integer roots of scaled
             # integers, and the exponents are 4 (mod 6) and -14, so that the
             # powers of two are exact shifts.
-            V = icbrt(int(v_mant[r]) << (3 * CUBE_SHIFT))
-            M = icbrt(int(I.isqrt(np.int64(int(m_mant[r]) << (6 * SIXTH_SHIFT)))))
+            # The update uses this step's moments, not the previous step's:
+            # Adafactor's update is a function of m_t and v_t.
+            V = icbrt(int(v_new) << (3 * CUBE_SHIFT))
+            M = icbrt(int(I.isqrt(np.int64(int(m_new) << (6 * SIXTH_SHIFT)))))
             # v^(1/3) = V * 2^((v_exp - 16) / 3 - CUBE_SHIFT)
             # m^(1/6) = M * 2^((m_exp - 16) / 6 - SIXTH_SHIFT)
             av = (V_EXP - 16) // 3 - CUBE_SHIFT
@@ -252,7 +259,11 @@ class FixedPointOptimizer:
             while ne > 0 and _fits(mx, ne - 1):
                 ne -= 1
             new_w_exp[r] = ne
-            new_w_q[r] = np.clip(I.rdiv(row * 95, np.int64(1 << ne)), -95, 95)
+            # The weight's value is the int8 times the scale - there is no
+            # factor of 95 here. The 95 belongs to the *gradient's*
+            # convention, where the row is normalized to use the int8 range;
+            # the weights are absolute, and their scale is the weight's own.
+            new_w_q[r] = np.clip(I.rdiv(row, np.int64(1 << ne)), -95, 95)
 
             m_mant[r] = m_new
             m_exp[r] = E

@@ -1,0 +1,2 @@
+/usr/bin/ar qc libaperture_gpu.a CMakeFiles/aperture_gpu.dir/src/aperture_gpu.cu.o CMakeFiles/aperture_gpu.dir/home/lummy/Projects/Aperturecoin/src/crypto/matmulpow_v2.cpp.o CMakeFiles/aperture_gpu.dir/home/lummy/Projects/Aperturecoin/src/crypto/matmulpow_v2_kernel.cpp.o
+/usr/bin/ranlib libaperture_gpu.a
