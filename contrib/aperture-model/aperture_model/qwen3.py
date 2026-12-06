@@ -15,6 +15,36 @@ from . import intops as I
 from .hf import SafeTensors
 
 PROJ = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+# The weight scale's exponent range under the v1 profile. The multiplier is
+# 2^(exp + 30); the accumulator of a weight matmul is at most
+# GROUP * QMAX^2, and their product has to stay inside int64:
+#
+#     GROUP * QMAX^2 * 2^(exp + 30) < 2^62   =>   exp <= 9
+#
+# The lower bound is -30 because the multiplier has 30 fractional bits.
+EXP_MIN = -30
+EXP_MAX = 9
+
+
+def hash_gradient(name, rows, cols, q, exps):
+    """The hash of one gradient tensor.
+
+    The same construction as the node's (src/model/intmodel.cpp,
+    IntModel::HashGradient): BLAKE3("ApertureGrad/v1" || rows u32 LE ||
+    cols u32 LE || name || the exponents as int64 LE || the values as
+    int8). The two implementations have to agree on it, or the gradients
+    differ and the rounds are not reproducible.
+    """
+    h = apm._blake3()
+    h.update(b"ApertureGrad/v1")
+    h.update(int(rows).to_bytes(4, "little"))
+    h.update(int(cols).to_bytes(4, "little"))
+    h.update(name.encode())
+    for e in exps:
+        h.update(int(e).to_bytes(8, "little", signed=True))
+    h.update(np.asarray(q, dtype=np.int8).tobytes())
+    return h.hexdigest()
 MAX_POS = 512
 
 
@@ -221,7 +251,15 @@ def tiny_decoder_model(out_path, seed=1):
         u = np.frombuffer(xof.read(4 * dout), dtype="<u4").astype(np.int64)
         if exponent_scale:
             # The scale is 2^exponent, and the exponent is what is stored.
-            tensors.append((name + ".s", u % 41 - 20))
+            # The range is chosen so that the fixture's activations land in
+            # the same place a real model's do: the hidden states at about
+            # 2^17 and the logits at about 2^16, which is one Q16 unit. A
+            # wider range puts the activations far outside the fixed point's
+            # range, and a narrower one makes the attention's softmax so sharp
+            # that its probabilities round to one-hot - and a one-hot softmax
+            # has a zero Jacobian, so the attention would have no gradient at
+            # all and the backward pass would not be exercised.
+            tensors.append((name + ".s", u % 3 - 14))
         else:
             tensors.append((name + ".s", (1 << 20) + u % (3 << 20)))
 
@@ -247,7 +285,7 @@ def tiny_decoder_model(out_path, seed=1):
     b = np.frombuffer(xof.read(V * H), dtype=np.uint8).astype(np.int64)
     tensors.append(("lm_head.weight", ((b % (2 * I.QMAX + 1)) - I.QMAX).astype(np.int8).reshape(V, H)))
     u = np.frombuffer(xof.read(4 * V), dtype="<u4").astype(np.int64)
-    tensors.append(("lm_head.scale", u % 41 - 20))
+    tensors.append(("lm_head.scale", u % 3 - 14))
     cos, sin = rope_tables(D, 1e6, 64)
     tensors.append(("rope.cos", np.rint(cos * I.ONE).astype(np.int64)))
     tensors.append(("rope.sin", np.rint(sin * I.ONE).astype(np.int64)))
@@ -272,17 +310,33 @@ class IntModel:
             ws = np.asarray(self.t[name + ".s"], dtype=np.int64)
             if self.exponent_scales:
                 # The stored value is the exponent of the Q30 multiplier, so
-                # the multiplier is 2^exp << 30.
-                ws = np.left_shift(np.int64(1), ws) << I.WS_SHIFT
+                # the multiplier is 2^(exp + 30). The shift is by (exp + 30)
+                # and never by a negative number: numpy's shift by a negative
+                # count is undefined, and it used to turn a negative exponent
+                # into a zero multiplier, which silently zeroed out every
+                # channel that had one.
+                if np.any(ws < EXP_MIN) or np.any(ws > EXP_MAX):
+                    raise ValueError(f"weight scale exponent out of range in {name}")
+                ws = np.left_shift(np.int64(1), ws + I.WS_SHIFT)
             self._wcache[name] = (self.t[name + ".q"].astype(np.float64), ws)
         return self._wcache[name]
 
     def linear(self, x, name, trace=None):
-        q, m = I.quantize_groups(x)
+        q, m = I.quantize_groups(x, per_tensor=self.exponent_scales)
         wq, ws = self.W(name)
         if trace is not None:
             trace.append((name, q, m))
         return I.weight_matmul(q, m, wq, ws)
+
+    def head_weights(self):
+        """The decoder head's (int8 weights, weight scales)."""
+        wq = self.t["lm_head.weight"].astype(np.float64)
+        ws = np.asarray(self.t["lm_head.scale"], dtype=np.int64)
+        if self.exponent_scales:
+            if np.any(ws < EXP_MIN) or np.any(ws > EXP_MAX):
+                raise ValueError("weight scale exponent out of range in lm_head")
+            ws = np.left_shift(np.int64(1), ws + I.WS_SHIFT)
+        return wq, ws
 
     def rope(self, x, T):
         h = x.shape[-1] // 2
@@ -357,14 +411,214 @@ class IntModel:
         # The last token's hidden state, normalized, then the decoder head. There
         # is no pooling and no max-abs scaling under the decoder profile.
         last = I.rmsnorm(x[-1:], self.t["norm"])
-        q, m = I.quantize_groups(last)
-        wq = self.t["lm_head.weight"].astype(np.float64)
-        ws = np.asarray(self.t["lm_head.scale"], dtype=np.int64)
-        if self.exponent_scales:
-            ws = np.left_shift(np.int64(1), ws) << I.WS_SHIFT
+        q, m = I.quantize_groups(last, per_tensor=self.exponent_scales)
+        wq, ws = self.head_weights()
         return I.weight_matmul(q, m, wq, ws)[0]
 
     def decode(self, ids):
         """Greedy decode: the largest logit, ties broken by the smaller index."""
         lg = self.logits(ids)
         return int(np.argmax(lg))
+
+    # ------------------------------------------------------------ backward --
+
+    def _lin(self, x, name):
+        """(y, q, m) for one weight matmul, keeping what the backward needs."""
+        q, m = I.quantize_groups(x, per_tensor=self.exponent_scales)
+        wq, ws = self.W(name)
+        return I.weight_matmul(q, m, wq, ws), q, m
+
+    def _layer_fwd(self, x, i):
+        """One layer, forward, with everything the backward needs."""
+        c = self.c
+        T = x.shape[0]
+        H, KV, D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+        p = f"layers.{i}."
+        cache = {}
+
+        h, h_rms = I.rmsnorm_fwd(x, self.t[p + "input_norm"])
+        cache["input_norm"] = (x, h_rms)
+        q, q_q, q_m = self._lin(h, p + "q_proj")
+        k, k_q, k_m = self._lin(h, p + "k_proj")
+        v, v_q, v_m = self._lin(h, p + "v_proj")
+        v = v.reshape(T, KV, D)
+        cache["qkv"] = (h, q_q, q_m, k_q, k_m, v_q, v_m)
+
+        qn, qn_rms = I.rmsnorm_fwd(q.reshape(T, H, D), self.t[p + "q_norm"])
+        kn, kn_rms = I.rmsnorm_fwd(k.reshape(T, KV, D), self.t[p + "k_norm"])
+        qr = self.rope(qn, T)
+        kr = self.rope(kn, T)
+        cache["qrope"] = (qn, qn_rms, qr)
+        cache["krope"] = (kn, kn_rms, kr)
+
+        mask = np.tril(np.ones((T, T), dtype=bool))
+        att = np.empty((T, H, D), dtype=np.int64)
+        prs = []
+        for hh in range(H):
+            kv = hh // (H // KV)
+            sc = I.rdiv(I.rdiv(qr[:, hh] @ kr[:, kv].T, I.ONE) * self.isq, I.ONE)
+            pr = I.softmax_rows(sc, mask)
+            prs.append(pr)
+            att[:, hh] = I.rdiv(pr @ v[:, kv], I.ONE)
+        cache["att"] = (att.reshape(T, H * D), prs, qr, kr, v)
+
+        o, o_q, o_m = self._lin(att.reshape(T, H * D), p + "o_proj")
+        cache["o_proj"] = (att.reshape(T, H * D), o_q, o_m)
+        x1 = x + o
+
+        h2, h2_rms = I.rmsnorm_fwd(x1, self.t[p + "post_norm"])
+        cache["post_norm"] = (x1, h2_rms)
+        g, g_q, g_m = self._lin(h2, p + "gate_proj")
+        u, u_q, u_m = self._lin(h2, p + "up_proj")
+        cache["ffn"] = (h2, g, g_q, g_m, u, u_q, u_m)
+        gu = I.rdiv(I.silu(g) * u, I.ONE)
+        dn, dn_q, dn_m = self._lin(gu, p + "down_proj")
+        cache["down_proj"] = (gu, dn_q, dn_m)
+        x2 = x1 + dn
+        return x2, cache
+
+    def _layer_bwd(self, dx, i, cache):
+        """One layer, backward. Returns (dx, {name: dw_raw})."""
+        c = self.c
+        T = dx.shape[0]
+        H, KV, D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+        p = f"layers.{i}."
+        grads = {}
+
+        # --- the feed-forward part
+        x1, h2_rms = cache["post_norm"]
+        h2, g, g_q, g_m, u, u_q, u_m = cache["ffn"]
+        gu, dn_q, dn_m = cache["down_proj"]
+        dx1 = dx.copy()
+        dgu, ddown = I.weight_matmul_bwd(dx, dn_q, dn_m, gu, *self.W(p + "down_proj"))
+        grads[p + "down_proj"] = ddown
+        # gu = silu(g) * u
+        dsilu = I.rdiv(dgu * u, I.ONE)
+        dg = I.silu_bwd(dsilu, g)
+        du = I.rdiv(dgu * I.silu(g), I.ONE)
+        dh2 = np.zeros_like(h2)
+        dh2a, dgate = I.weight_matmul_bwd(dg, g_q, g_m, h2, *self.W(p + "gate_proj"))
+        dh2b, dup = I.weight_matmul_bwd(du, u_q, u_m, h2, *self.W(p + "up_proj"))
+        dh2 = dh2a + dh2b
+        grads[p + "gate_proj"] = dgate
+        grads[p + "up_proj"] = dup
+        # h2 = rmsnorm(x1)
+        dx1 = dx1 + I.rmsnorm_bwd(dh2, x1, self.t[p + "post_norm"], h2_rms)
+
+        # --- the attention part
+        att, o_q, o_m = cache["o_proj"]
+        datt, do = I.weight_matmul_bwd(dx1, o_q, o_m, att, *self.W(p + "o_proj"))
+        grads[p + "o_proj"] = do
+        dx = dx1 + datt
+
+        att_in, prs, qr, kr, v = cache["att"]
+        dqr = np.zeros_like(qr)
+        dkr = np.zeros_like(kr)
+        dvr = np.zeros(v.shape, dtype=np.int64)
+        for hh in range(H):
+            kv = hh // (H // KV)
+            pr = prs[hh]
+            datt_h = datt.reshape(T, H, D)[:, hh]
+            v_kv = v[:, kv]
+            # dpr[b] = sum_d datt[a][d] * v[b][d]
+            dpr = I.rdiv(datt_h.astype(np.float64) @ v_kv.astype(np.float64).T, I.ONE).astype(np.int64)
+            # dv[b][d] = sum_a pr[a][b] * datt[a][d]
+            dv_kv = I.rdiv(pr.astype(np.float64).T @ datt_h.astype(np.float64), I.ONE).astype(np.int64)
+            # the softmax's Jacobian
+            dsc = I.softmax_bwd(dpr, pr)
+            # sc = dot * isq
+            ddot = I.rdiv(dsc * self.isq, I.ONE)
+            dqr[:, hh] = I.rdiv(ddot.astype(np.float64) @ kr[:, kv].astype(np.float64), I.ONE).astype(np.int64)
+            dkr[:, kv] += I.rdiv(ddot.astype(np.float64).T @ qr[:, hh].astype(np.float64), I.ONE).astype(np.int64)
+            dvr[:, kv] += dv_kv
+
+        # the rotary embedding, then the norm in front of it
+        qn, qn_rms, _ = cache["qrope"]
+        kn, kn_rms, _ = cache["krope"]
+        c_rope = self.t["rope.cos"][:T, None, :].astype(np.int64)
+        s_rope = self.t["rope.sin"][:T, None, :].astype(np.int64)
+        dqr = I.rope_bwd(dqr, c_rope, s_rope)
+        dkr = I.rope_bwd(dkr, c_rope, s_rope)
+        dq = I.rmsnorm_bwd(dqr, qn, self.t[p + "q_norm"], qn_rms).reshape(T, H * D)
+        dk = I.rmsnorm_bwd(dkr, kn, self.t[p + "k_norm"], kn_rms).reshape(T, KV * D)
+
+        # the three projections
+        h, q_q, q_m, k_q, k_m, v_q, v_m = cache["qkv"]
+        dh = np.zeros_like(h)
+        dha, dq_w = I.weight_matmul_bwd(dq, q_q, q_m, h, *self.W(p + "q_proj"))
+        dhb, dk_w = I.weight_matmul_bwd(dk, k_q, k_m, h, *self.W(p + "k_proj"))
+        dhc, dv_w = I.weight_matmul_bwd(dvr.reshape(T, KV * D), v_q, v_m, h, *self.W(p + "v_proj"))
+        dh = dha + dhb + dhc
+        grads[p + "q_proj"] = dq_w
+        grads[p + "k_proj"] = dk_w
+        grads[p + "v_proj"] = dv_w
+
+        # h = rmsnorm(x)
+        x_in, h_rms = cache["input_norm"]
+        dx = dx + I.rmsnorm_bwd(dh, x_in, self.t[p + "input_norm"], h_rms)
+        return dx, grads
+
+    def backward(self, ids, targets):
+        """The gradients of the next-token cross-entropy.
+
+        ids is the token sequence; targets[t] is the token that follows
+        ids[t]. The last position has no target and is not used, so the loss
+        is the sum of the cross-entropies of the T - 1 positions that do.
+
+        Returns {name: (int8 values, per-row scale)} for every weight tensor
+        the loss depends on. Under the v1 profile the scale is a power of two
+        and its exponent is what is stored.
+        """
+        c = self.c
+        T = len(ids)
+        assert 1 < T <= c["max_positions"]
+        H = c["num_attention_heads"]
+        ids = np.asarray(ids)
+        targets = np.asarray(targets)
+        P = T - 1
+
+        # --- the embedding
+        # The last token is only a target: the forward runs on the first P
+        # positions, each of which predicts the token that follows it.
+        ids_f = ids[:P]
+        eq = self.t["embed.q"][ids_f].astype(np.int64)
+        es = np.asarray(self.t["embed.s"][ids_f], dtype=np.int64)
+        x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+
+        # --- the layers
+        caches = []
+        for i in range(c["num_hidden_layers"]):
+            x, cache = self._layer_fwd(x, i)
+            caches.append(cache)
+
+        # --- the head
+        hn, hn_rms = I.rmsnorm_fwd(x, self.t["norm"])
+        q, m = I.quantize_groups(hn, per_tensor=self.exponent_scales)
+        wq, ws = self.head_weights()
+        logits = I.weight_matmul(q, m, wq, ws)
+        pr = I.softmax_rows(logits)
+        # the gradient of the logits of the cross-entropy is p - onehot
+        dlogits = pr.copy()
+        dlogits[np.arange(P), targets[:P]] -= I.ONE
+
+        dhn, dhead = I.weight_matmul_bwd(dlogits, q, m, hn, wq, ws)
+        dx = I.rmsnorm_bwd(dhn, x, self.t["norm"], hn_rms)
+
+        # --- the layers, backward
+        raw = {"lm_head": dhead}
+        for i in reversed(range(c["num_hidden_layers"])):
+            dx, gr = self._layer_bwd(dx, i, caches[i])
+            raw.update(gr)
+
+        # --- the embedding's gradient
+        # x = rdiv(eq * es, 2^14), so the gradient of eq is dx * es / 2^30.
+        deq = I.rdiv(dx * es[:, None], np.int64(1) << I.WS_SHIFT)
+        demb = np.zeros((c["vocab_size"], c["hidden_size"]), dtype=np.int64)
+        np.add.at(demb, ids_f, deq)
+        raw["embed"] = demb
+
+        # --- the quantization
+        out = {}
+        for name, r in raw.items():
+            out[name] = I.quantize_grad_rows(r, exponent=self.exponent_scales)
+        return out

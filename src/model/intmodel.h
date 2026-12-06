@@ -45,6 +45,26 @@ static constexpr const char* ARCH_DECODE = "qwen3-decoder";
 static constexpr const char* POOL_LAST = "last_token";
 static constexpr const char* POOL_DECODE = "decoder";
 
+/**
+ * The weight scale's exponent range, under the v1 profile.
+ *
+ * The stored value is the exponent of the Q30 multiplier, so the multiplier is
+ * 2^(exp + 30). The accumulator of a weight matmul is at most
+ * GROUP * QMAX^2 (each product is at most 95*95 and there are GROUP of them),
+ * and the accumulator times the multiplier has to stay inside int64:
+ *
+ *     GROUP * QMAX^2 * 2^(exp + 30) < 2^62   =>   exp <= 9
+ *
+ * The lower bound is -30 because the multiplier is stored with 30 fractional
+ * bits: a scale below 2^-30 is not representable in that form.
+ *
+ * A model with an exponent outside the range is invalid, and a node refuses
+ * to load it rather than compute a different answer from the one the profile
+ * describes.
+ */
+static constexpr int64_t EXP_MIN = -30;
+static constexpr int64_t EXP_MAX = 9;
+
 int64_t FloorDiv(int64_t a, int64_t b);
 int64_t RDiv(int64_t a, int64_t b);        //!< round half up, b > 0
 int64_t ISqrt(int64_t n);                  //!< floor sqrt, 0 <= n < 2^62
@@ -106,6 +126,40 @@ public:
     uint32_t Decode(const std::vector<uint32_t>& ids) const;
     /** BLAKE3("ApertureState/v0" || index u32 LE || x as int64 LE). */
     static StateHash HashState(uint32_t index, const std::vector<int64_t>& x);
+
+    /**
+     * One gradient tensor: the int8 values and the per-row scale.
+     *
+     * Under the v1 profile the scale is a power of two and its exponent is
+     * what is stored, exactly as for the weights (doc/protocol-model-v3.md).
+     */
+    struct Gradient {
+        std::string name;
+        uint32_t rows{0};
+        uint32_t cols{0};
+        std::vector<int8_t> q;
+        std::vector<int64_t> exps;
+    };
+
+    /**
+     * The backward pass: the gradients of the next-token cross-entropy.
+     *
+     * ids is the token sequence and targets[t] is the token that follows
+     * ids[t]; the last position has no target and is not used, so the loss is
+     * the sum of the cross-entropies of the T - 1 positions that do.
+     *
+     * The v1 decoder profile only: the v0 profile is forward-only, and a
+     * backward pass through a pooling head would not be the same shape.
+     *
+     * The gradients are returned quantized: the int8 values and the per-row
+     * scale exponent. Two nodes that re-execute a round have to reach the
+     * same weights, and this is the part of the round that has to agree.
+     */
+    bool Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
+                  std::vector<Gradient>& grads, std::string& error) const;
+
+    /** BLAKE3("ApertureGrad/v1" || rows u32 LE || cols u32 LE || name || exps || q). */
+    static StateHash HashGradient(const Gradient& g);
 
     /** Byte tokenizer (tiny/regtest model): UTF-8 bytes then EOS. */
     std::vector<uint32_t> TokenizeBytes(const std::string& text) const;

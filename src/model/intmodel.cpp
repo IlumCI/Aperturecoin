@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <thread>
 
 namespace intmodel {
@@ -51,8 +52,14 @@ int64_t WeightScale(const apm::Tensor& s, size_t o, bool exponent_form)
     if (!exponent_form) return v;
     // The stored value is the exponent of the Q30 multiplier, so the
     // multiplier is 2^exp << 30.
-    if (v < -30 || v > 30) return 0;
-    return (int64_t{1} << v) << WS_SHIFT;
+    //
+    // The shift is by (exp + 30), never by a negative number: `1 << -20` is
+    // undefined behaviour in C++, and on the hardware it shifts the other way,
+    // which is how a negative exponent used to turn into a zero multiplier
+    // and silently zero out the channels that had one.
+    const int64_t e = v + WS_SHIFT;
+    if (e < 0 || e > 62) return 0;
+    return int64_t{1} << e;
 }
 
 void RmsNormRow(int64_t* x, size_t d, const apm::Tensor& g)
@@ -182,6 +189,19 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             }
             m_ops.push_back(matmulpow_v2::Op{shapes[p][1], shapes[p][0], q->i8()});
             m_scales.push_back(s);
+            // The weight scale's exponent, under the v1 profile, has to be
+            // inside the range the arithmetic can represent: the multiplier
+            // is 2^(exp + 30), the accumulator is at most GROUP * QMAX^2, and
+            // their product has to stay inside int64.
+            if (m_decoder) {
+                for (uint32_t o = 0; o < s->shape[0]; ++o) {
+                    const int64_t e = s->i64(o);
+                    if (e < EXP_MIN || e > EXP_MAX) {
+                        error = strprintf("weight scale exponent %d out of range in %s", e, base);
+                        return false;
+                    }
+                }
+            }
         }
     }
     for (const char* name : {"embed.q", "embed.s", "norm", "rope.cos", "rope.sin"}) {
@@ -204,6 +224,13 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
         m_head = std::make_unique<Head>();
         m_head->op = matmulpow_v2::Op{c.hidden_size, c.vocab_size, w->i8()};
         m_head->scale = sc;
+        for (uint32_t o = 0; o < sc->shape[0]; ++o) {
+            const int64_t e = sc->i64(o);
+            if (e < EXP_MIN || e > EXP_MAX) {
+                error = strprintf("weight scale exponent %d out of range in lm_head", e);
+                return false;
+            }
+        }
     }
     m_isq = AttentionScale(c.head_dim);
     return true;
@@ -270,6 +297,24 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
         std::vector<int8_t> q(T * din);
         std::vector<int64_t> m(T * ng);
         for (size_t t = 0; t < T; ++t) {
+            if (m_decoder) {
+                // The v1 profile's activation scale is per tensor: one scale
+                // for the whole input row (doc/protocol-model-v3.md). The
+                // accumulator is still per group - the ticket geometry
+                // requires it - but the scale that dequantizes the groups is
+                // the row's one scale, so the result does not depend on how
+                // the matmul was dispatched.
+                int64_t mx = 0;
+                for (size_t k = 0; k < din; ++k) {
+                    const int64_t v = in[t * din + k];
+                    mx = std::max(mx, v < 0 ? -v : v);
+                }
+                const int64_t safe = mx == 0 ? 1 : mx;
+                for (size_t k = 0; k < din; ++k)
+                    q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
+                for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
+                continue;
+            }
             for (size_t g = 0; g < ng; ++g) {
                 int64_t mx = 0;
                 for (size_t k = 0; k < GROUP; ++k) {
@@ -395,16 +440,34 @@ std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
     // this cut (doc/protocol-model-v3.md), so it does not report a trace.
     std::vector<int8_t> q(H);
     std::vector<int64_t> m(ng);
-    for (size_t g = 0; g < ng; ++g) {
+    if (m_decoder) {
+        // The v1 profile's activation scale is per tensor: one scale for the
+        // whole input row (doc/protocol-model-v3.md). The groups still exist
+        // in the accumulator - the ticket geometry requires it - but they
+        // share the row's scale, so the result does not depend on how the
+        // matmul was dispatched.
         int64_t mx = 0;
-        for (size_t k = 0; k < GROUP; ++k) {
-            const int64_t v = x[(T - 1) * H + g * GROUP + k];
+        for (size_t k = 0; k < H; ++k) {
+            const int64_t v = x[(T - 1) * H + k];
             mx = std::max(mx, v < 0 ? -v : v);
         }
-        m[g] = mx;
         const int64_t safe = mx == 0 ? 1 : mx;
-        for (size_t k = 0; k < GROUP; ++k) {
-            q[g * GROUP + k] = static_cast<int8_t>(RDiv(x[(T - 1) * H + g * GROUP + k] * QMAX, safe));
+        for (size_t k = 0; k < H; ++k) {
+            q[k] = static_cast<int8_t>(RDiv(x[(T - 1) * H + k] * QMAX, safe));
+        }
+        std::fill(m.begin(), m.end(), mx);
+    } else {
+        for (size_t g = 0; g < ng; ++g) {
+            int64_t mx = 0;
+            for (size_t k = 0; k < GROUP; ++k) {
+                const int64_t v = x[(T - 1) * H + g * GROUP + k];
+                mx = std::max(mx, v < 0 ? -v : v);
+            }
+            m[g] = mx;
+            const int64_t safe = mx == 0 ? 1 : mx;
+            for (size_t k = 0; k < GROUP; ++k) {
+                q[g * GROUP + k] = static_cast<int8_t>(RDiv(x[(T - 1) * H + g * GROUP + k] * QMAX, safe));
+            }
         }
     }
     std::vector<int32_t> accs(V * ng);
@@ -468,6 +531,686 @@ std::vector<int8_t> IntModel::Embed(const std::vector<uint32_t>& ids, std::vecto
     return Final(std::move(x), T);
 }
 
+// The backward pass (doc/protocol-model-v3.md).
+//
+// The forward pass is the arithmetic every node has to agree on bit for bit;
+// the backward pass is the same, run in reverse. It is specified here because
+// the chain's rounds train a model: two nodes that re-execute a round have to
+// reach the same weights, and the gradients are where they could differ.
+//
+// The conventions, so that the two implementations cannot drift apart on
+// them:
+//
+// - Every gradient is carried in Q16, in the units of the real value it
+//   differentiates. The gradient with respect to a Q16 activation is a Q16
+//   quantity; the gradient with respect to an int8 quantized value is a Q16
+//   quantity too, because the quantized value stands for the activation one
+//   for one.
+//
+// - The rounding of the quantizer is the only part that is approximated. The
+//   straight-through estimator replaces its derivative - zero almost
+//   everywhere - with one. The scale factors around it are differentiated
+//   exactly, which is what makes the backward's gain per layer equal to the
+//   forward's.
+//
+// - Every sum is an exact int64 accumulation in increasing index order, so
+//   the result does not depend on the order the sum was done in. The
+//   products in these sums stay below 2^53, so they are exact in float64
+//   too, which is what lets the Python reference use BLAS.
+
+namespace {
+
+/** RMSNorm over one row, returning the rms that was used. */
+void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
+{
+    int64_t mx = 0;
+    for (size_t c = 0; c < d; ++c) mx = std::max(mx, x[c] < 0 ? -x[c] : x[c]);
+    const int shift = std::max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (size_t c = 0; c < d; ++c) {
+        const int64_t xs = x[c] >> shift;
+        ss += xs * xs;
+    }
+    const int64_t mean = ss / static_cast<int64_t>(d);
+    int64_t rms = ISqrt(mean + (EPS_Q32 >> std::min(2 * shift, 62)));
+    rms = std::max<int64_t>(rms, 1) << shift;
+    for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
+    rms_out = rms;
+}
+
+/**
+ * The gradient of RMSNorm over one row.
+ *
+ * y_i = x_i g_i / rms, so
+ *
+ *     dL/dx_j = dy_j g_j / rms - (x_j g_j / (d rms^3)) sum_i (dy_i x_i g_i)
+ *
+ * The forward's shift is treated as a constant: it is a function of the row's
+ * maximum, and the true derivative of the shifted function is not defined at
+ * the points where the shift changes. Everything else is the exact
+ * derivative of the real-valued function the forward approximates.
+ */
+void RmsNormRowBwd(const int64_t* dy, const int64_t* x, const apm::Tensor& g, size_t d, int64_t rms, int64_t* dx)
+{
+    // S = sum_i dy_i x_i g_i, in Q32. The product is rounded to Q16 first so
+    // that the sum cannot overflow.
+    int64_t s = 0;
+    for (size_t i = 0; i < d; ++i) s += RDiv(dy[i] * x[i], ONE) * g.i64(i);
+    const int64_t b = RDiv(s, rms * static_cast<int64_t>(d));
+    for (size_t i = 0; i < d; ++i) {
+        const int64_t gi = g.i64(i);
+        const int64_t term1 = RDiv(dy[i] * gi, rms);
+        const int64_t a = RDiv(RDiv(x[i] * gi, rms) * ONE, rms);
+        dx[i] = term1 - RDiv(a * b, ONE);
+    }
+}
+
+/**
+ * The gradient of silu.
+ *
+ * silu(x) = x s with s = sigmoid(x), so silu'(x) = s + x s (1 - s). The
+ * derivative of the sigmoid is taken from the same s the forward computed,
+ * so the two agree on the value of the exponential by construction.
+ */
+int64_t SiluBwd(int64_t dy, int64_t x)
+{
+    const int64_t s = Sigmoid(x);
+    const int64_t xs = RDiv(x * s, ONE);
+    const int64_t term = s + RDiv(xs * (ONE - s), ONE);
+    return RDiv(dy * term, ONE);
+}
+
+/**
+ * The softmax's Jacobian applied to dpr: dsc_i = p_i (dp_i - sum_j p_j dp_j).
+ *
+ * This is the exact Jacobian of the softmax, so it does not depend on the
+ * max-subtraction the forward uses to keep the exponentials in range.
+ */
+void SoftmaxBwd(const int64_t* dpr, const int64_t* pr, size_t n, int64_t* dsc)
+{
+    // sum_j p_j dp_j is Q32; the mean is taken in Q16 so that it can be
+    // subtracted from a Q16 dp_i.
+    int64_t p = 0;
+    for (size_t j = 0; j < n; ++j) p += pr[j] * dpr[j];
+    p = RDiv(p, ONE);
+    for (size_t i = 0; i < n; ++i) dsc[i] = RDiv(pr[i] * (dpr[i] - p), ONE);
+}
+
+/**
+ * The rotary embedding's gradient.
+ *
+ * The forward is r1 = (x1 c - x2 s), r2 = (x2 c + x1 s), so dr1/dr1 = c,
+ * dr1/dr2 = -s, dr2/dr1 = s, dr2/dr2 = c.
+ */
+void RopeBwd(int64_t* dr, const apm::Tensor& rc, const apm::Tensor& rs, size_t t, size_t half)
+{
+    for (size_t f = 0; f < half; ++f) {
+        const int64_t cs = rc.i64(t * half + f), sn = rs.i64(t * half + f);
+        const int64_t d1 = dr[f], d2 = dr[f + half];
+        dr[f] = RDiv(d1 * cs + d2 * sn, ONE);
+        dr[f + half] = RDiv(-d1 * sn + d2 * cs, ONE);
+    }
+}
+
+/**
+ * One weight matmul, forward: the quantization of the input, the exact
+ * per-group int8 products and the dequantization.
+ *
+ * The activation scale is per tensor under the v1 profile and per group under
+ * the v0 profile. The accumulator is per group under both, because the
+ * ticket geometry requires it.
+ */
+void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
+               const matmulpow_v2::Op& op, const apm::Tensor& ws, bool decoder,
+               std::vector<int8_t>& q, std::vector<int64_t>& m, std::vector<int64_t>& out)
+{
+    const size_t ng = din / GROUP;
+    q.assign(T * din, 0);
+    m.assign(T * ng, 0);
+    for (size_t t = 0; t < T; ++t) {
+        if (decoder) {
+            int64_t mx = 0;
+            for (size_t k = 0; k < din; ++k) {
+                const int64_t v = in[t * din + k];
+                mx = std::max(mx, v < 0 ? -v : v);
+            }
+            const int64_t safe = mx == 0 ? 1 : mx;
+            for (size_t k = 0; k < din; ++k)
+                q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
+            for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
+            continue;
+        }
+        for (size_t g = 0; g < ng; ++g) {
+            int64_t mx = 0;
+            for (size_t k = 0; k < GROUP; ++k) {
+                const int64_t v = in[t * din + g * GROUP + k];
+                mx = std::max(mx, v < 0 ? -v : v);
+            }
+            m[t * ng + g] = mx;
+            const int64_t safe = mx == 0 ? 1 : mx;
+            for (size_t k = 0; k < GROUP; ++k)
+                q[t * din + g * GROUP + k] = static_cast<int8_t>(RDiv(in[t * din + g * GROUP + k] * QMAX, safe));
+        }
+    }
+    // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
+    std::vector<int32_t> accs(T * dout * ng);
+    matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), op.w, T, din, dout, accs.data());
+    out.assign(T * dout, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t o = 0; o < dout; ++o) {
+            const int64_t s = WeightScale(ws, o, decoder);
+            int64_t y = 0;
+            for (size_t g = 0; g < ng; ++g) {
+                const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
+                y += RDiv(tt * m[t * ng + g], QMAX);
+            }
+            out[t * dout + o] = y;
+        }
+    }
+}
+
+/**
+ * One weight matmul, backward: (dx, dw_raw).
+ *
+ * The forward is
+ *
+ *     acc_g = sum_{k in g} q_k w_ik          (exact int32)
+ *     y_i   = sum_g rdiv(rdiv(acc_g * ws_i, 2^30) * m_g, QMAX)
+ *
+ * so the gradient of y with respect to the accumulator is
+ *
+ *     dacc_g = rdiv(rdiv(dy_i * ws_i, 2^30) * m_g, QMAX)
+ *
+ * the gradient with respect to the quantized input is
+ * dq_k = sum_i dacc_i w_ik, and the gradient with respect to the activation
+ * is
+ *
+ *     dx_k = dq_k * QMAX / m_g
+ *
+ * The last step is the quantizer's own scale: q = round(x * QMAX / m), so
+ * dq/dx is QMAX/m. The rounding's derivative - zero almost everywhere - is
+ * the only part the straight-through estimator replaces, with one.
+ *
+ * Substituting the three steps, the m cancels:
+ *
+ *     dx_k = sum_i dy_i * s_i * w_ik
+ *
+ * so the backward's gain per layer is the forward's gain, s * sum_i w_ik.
+ * Leaving the m out of the last step, or multiplying by it instead, would
+ * make the backward's gain (m / QMAX) times the forward's, and the gradient
+ * would grow by a factor of about 690 per layer rather than tracking the
+ * forward.
+ */
+void LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
+               const std::vector<int64_t>& x,
+               const matmulpow_v2::Op& op, const apm::Tensor& ws, bool decoder,
+               size_t T, size_t din, size_t dout,
+               std::vector<int64_t>& dx, std::vector<int64_t>& dw_raw)
+{
+    const size_t ng = din / GROUP;
+    dx.assign(T * din, 0);
+    for (size_t g = 0; g < ng; ++g) {
+        // dacc for this group: [T, dout]
+        std::vector<int64_t> dacc(T * dout);
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t o = 0; o < dout; ++o) {
+                const int64_t s = WeightScale(ws, o, decoder);
+                dacc[t * dout + o] = RDiv(RDiv(dy[t * dout + o] * s, int64_t{1} << WS_SHIFT) * m[t * ng + g], QMAX);
+            }
+        }
+        // dq for this group: [T, GROUP]. The weights are used as they are
+        // stored, [d_out, d_in].
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t k = 0; k < GROUP; ++k) {
+                int64_t acc = 0;
+                for (size_t o = 0; o < dout; ++o) acc += dacc[t * dout + o] * op.w[o * din + g * GROUP + k];
+                dx[t * din + g * GROUP + k] = RDiv(acc * QMAX, m[t * ng + g]);
+            }
+        }
+    }
+    // dw_raw[o][k] = sum_t dy_ti x_tk
+    dw_raw.assign(dout * din, 0);
+    for (size_t o = 0; o < dout; ++o) {
+        for (size_t k = 0; k < din; ++k) {
+            int64_t acc = 0;
+            for (size_t t = 0; t < T; ++t) acc += dy[t * dout + o] * x[t * din + k];
+            dw_raw[o * din + k] = acc;
+        }
+    }
+}
+
+/**
+ * A gradient tensor -> the int8 values and the per-row scale.
+ *
+ * Under the v1 profile the scale is a power of two and its exponent is what
+ * is stored, exactly as for the weights: the gradient is multiplied by the
+ * activation on the hardware as well, and a power-of-two multiplier is what
+ * makes the two agree bit for bit (doc/protocol-model-v3.md).
+ *
+ * The scale is the smallest power of two that is at least the row's largest
+ * absolute value, so the quantized row never exceeds QMAX.
+ */
+void QuantizeGradRows(const std::vector<int64_t>& raw, size_t rows, size_t cols,
+                       std::vector<int8_t>& q, std::vector<int64_t>& exps)
+{
+    exps.assign(rows, 0);
+    q.assign(rows * cols, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        int64_t mx = 0;
+        for (size_t c = 0; c < cols; ++c) {
+            const int64_t v = raw[r * cols + c];
+            mx = std::max(mx, v < 0 ? -v : v);
+        }
+        int64_t e = 0;
+        if (mx > 0) {
+            e = BitLen(static_cast<uint64_t>(mx)) - 1;
+            if ((int64_t{1} << e) < mx) ++e;
+        }
+        exps[r] = e;
+        const int64_t scale = int64_t{1} << e;
+        for (size_t c = 0; c < cols; ++c)
+            q[r * cols + c] = static_cast<int8_t>(RDiv(raw[r * cols + c] * QMAX, scale));
+    }
+}
+
+/** What one layer's backward pass needs from its forward pass. */
+struct LayerCache {
+    std::vector<int64_t> x;      //!< the layer's input
+    std::vector<int64_t> h;      //!< the input norm's output
+    std::vector<int64_t> h_rms;  //!< the rms of the input norm
+    std::vector<int8_t> q_q, q_k, q_v;
+    std::vector<int64_t> m_q, m_k, m_v;
+    std::vector<int64_t> qn, kn;      //!< the normed q and k
+    std::vector<int64_t> qn_rms, kn_rms;
+    std::vector<int64_t> qr, kr;      //!< the rope'd q and k
+    std::vector<int64_t> pr;          //!< the softmax probabilities: NH * T * T
+    std::vector<int64_t> v;           //!< the value projection: T x KV*D
+    std::vector<int64_t> att;         //!< the attention output: T x NH*D
+    std::vector<int8_t> o_q;
+    std::vector<int64_t> o_m;
+    std::vector<int64_t> x1, h2, h2_rms;
+    std::vector<int64_t> g, u;
+    std::vector<int8_t> g_q, u_q;
+    std::vector<int64_t> g_m, u_m;
+    std::vector<int64_t> gu;
+    std::vector<int8_t> dn_q;
+    std::vector<int64_t> dn_m;
+};
+
+/** A gradient that has not been quantized yet. */
+struct RawGrad {
+    std::string name;
+    uint32_t rows{0};
+    uint32_t cols{0};
+    std::vector<int64_t> v;
+};
+
+/** Everything the backward pass's helpers need from the model. */
+struct BackwardCtx {
+    const apm::Model* model{nullptr};
+    const std::vector<matmulpow_v2::Op>* ops{nullptr};
+    const std::vector<const apm::Tensor*>* scales{nullptr};
+    const matmulpow_v2::Op* head_op{nullptr};
+    const apm::Tensor* head_scale{nullptr};
+    bool decoder{false};
+    int64_t isq{0};
+};
+
+/** One layer, forward, keeping what the backward pass needs. */
+void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& c)
+{
+    const apm::Config& cfg = ctx.model->GetConfig();
+    const size_t H = cfg.hidden_size, NH = cfg.num_attention_heads, KV = cfg.num_key_value_heads, D = cfg.head_dim;
+    const size_t FF = cfg.intermediate_size;
+    const std::string p = strprintf("layers.%u.", l);
+    const uint16_t op0 = static_cast<uint16_t>(l * 7);
+
+    c.x = x;
+    c.h = x;
+    c.h_rms.resize(T);
+    for (size_t t = 0; t < T; ++t)
+        RmsNormRowFwd(&c.h[t * H], H, *ctx.model->Get(p + "input_norm"), c.h_rms[t]);
+
+    Mat q, k, v;
+    LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], ctx.decoder, c.q_q, c.m_q, q);
+    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], ctx.decoder, c.q_k, c.m_k, k);
+    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], ctx.decoder, c.q_v, c.m_v, v);
+
+    // The normed q and k: the projections, normalized per head.
+    c.qn.assign(q.begin(), q.end());
+    c.kn.assign(k.begin(), k.end());
+    c.qn_rms.resize(T * NH);
+    c.kn_rms.resize(T * KV);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NH; ++hh)
+            RmsNormRowFwd(&c.qn[(t * NH + hh) * D], D, *ctx.model->Get(p + "q_norm"), c.qn_rms[t * NH + hh]);
+        for (size_t kk = 0; kk < KV; ++kk)
+            RmsNormRowFwd(&c.kn[(t * KV + kk) * D], D, *ctx.model->Get(p + "k_norm"), c.kn_rms[t * KV + kk]);
+    }
+
+    const apm::Tensor& rc = *ctx.model->Get("rope.cos");
+    const apm::Tensor& rs = *ctx.model->Get("rope.sin");
+    const size_t half = D / 2;
+    c.qr = c.qn;
+    c.kr = c.kn;
+    auto rope = [&](Mat& z, size_t heads) {
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t h = 0; h < heads; ++h) {
+                int64_t* row = &z[(t * heads + h) * D];
+                for (size_t f = 0; f < half; ++f) {
+                    const int64_t cs = rc.i64(t * half + f), sn = rs.i64(t * half + f);
+                    const int64_t x1 = row[f], x2 = row[f + half];
+                    row[f] = RDiv(x1 * cs - x2 * sn, ONE);
+                    row[f + half] = RDiv(x2 * cs + x1 * sn, ONE);
+                }
+            }
+        }
+    };
+    rope(c.qr, NH);
+    rope(c.kr, KV);
+
+    c.pr.assign(NH * T * T, 0);
+    c.v = v;
+    c.att.assign(T * NH * D, 0);
+    for (size_t hh = 0; hh < NH; ++hh) {
+        const size_t kv = hh / (NH / KV);
+        std::vector<int64_t> sc(T), pr(T);
+        for (size_t a = 0; a < T; ++a) {
+            int64_t mx = INT64_MIN;
+            for (size_t b = 0; b <= a; ++b) {
+                int64_t dot = 0;
+                for (size_t d = 0; d < D; ++d) dot += c.qr[(a * NH + hh) * D + d] * c.kr[(b * KV + kv) * D + d];
+                sc[b] = RDiv(RDiv(dot, ONE) * ctx.isq, ONE);
+                mx = std::max(mx, sc[b]);
+            }
+            int64_t tot = 0;
+            for (size_t b = 0; b <= a; ++b) {
+                pr[b] = IExpNeg(sc[b] - mx);
+                tot += pr[b];
+            }
+            for (size_t b = 0; b <= a; ++b) pr[b] = RDiv(pr[b] * ONE, tot);
+            for (size_t b = a + 1; b < T; ++b) pr[b] = 0;
+            for (size_t b = 0; b < T; ++b) c.pr[(hh * T + a) * T + b] = pr[b];
+            for (size_t d = 0; d < D; ++d) {
+                int64_t acc = 0;
+                for (size_t b = 0; b <= a; ++b) acc += pr[b] * v[(b * KV + kv) * D + d];
+                c.att[(a * NH + hh) * D + d] = RDiv(acc, ONE);
+            }
+        }
+    }
+
+    Mat o;
+    LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], ctx.decoder, c.o_q, c.o_m, o);
+    c.x1.assign(T * H, 0);
+    for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+
+    c.h2 = c.x1;
+    c.h2_rms.resize(T);
+    for (size_t t = 0; t < T; ++t)
+        RmsNormRowFwd(&c.h2[t * H], H, *ctx.model->Get(p + "post_norm"), c.h2_rms[t]);
+
+    Mat g, u;
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], ctx.decoder, c.g_q, c.g_m, g);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], ctx.decoder, c.u_q, c.u_m, u);
+    c.g = g;
+    c.u = u;
+    c.gu.assign(T * FF, 0);
+    for (size_t i = 0; i < T * FF; ++i) c.gu[i] = RDiv(Silu(g[i]) * u[i], ONE);
+
+    Mat dn;
+    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], ctx.decoder, c.dn_q, c.dn_m, dn);
+    x.assign(T * H, 0);
+    for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + dn[i];
+}
+
+/** One layer, backward. dx is updated in place; the raw gradients are added. */
+void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const LayerCache& c,
+              std::vector<RawGrad>& raw)
+{
+    const apm::Config& cfg = ctx.model->GetConfig();
+    const size_t H = cfg.hidden_size, NH = cfg.num_attention_heads, KV = cfg.num_key_value_heads, D = cfg.head_dim;
+    const size_t FF = cfg.intermediate_size;
+    const std::string p = strprintf("layers.%u.", l);
+    const uint16_t op0 = static_cast<uint16_t>(l * 7);
+
+    // --- the feed-forward part
+    Mat dgu, ddown;
+    LinearBwd(dx, c.dn_m, c.gu, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], ctx.decoder, T, FF, H, dgu, ddown);
+    raw.push_back(RawGrad{p + "down_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(FF), ddown});
+    // gu = silu(g) * u
+    Mat dg(T * FF), du(T * FF);
+    for (size_t i = 0; i < T * FF; ++i) {
+        dg[i] = SiluBwd(RDiv(dgu[i] * c.u[i], ONE), c.g[i]);
+        du[i] = RDiv(dgu[i] * Silu(c.g[i]), ONE);
+    }
+    Mat dh2a, dh2b, dgate, dup;
+    LinearBwd(dg, c.g_m, c.h2, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], ctx.decoder, T, H, FF, dh2a, dgate);
+    LinearBwd(du, c.u_m, c.h2, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], ctx.decoder, T, H, FF, dh2b, dup);
+    raw.push_back(RawGrad{p + "gate_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dgate});
+    raw.push_back(RawGrad{p + "up_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dup});
+    Mat dh2(T * H);
+    for (size_t i = 0; i < T * H; ++i) dh2[i] = dh2a[i] + dh2b[i];
+    // h2 = rmsnorm(x1)
+    Mat dx1 = dx;
+    for (size_t t = 0; t < T; ++t) {
+        std::vector<int64_t> d(H);
+        RmsNormRowBwd(&dh2[t * H], &c.x1[t * H], *ctx.model->Get(p + "post_norm"), H, c.h2_rms[t], d.data());
+        for (size_t k = 0; k < H; ++k) dx1[t * H + k] += d[k];
+    }
+
+    // --- the attention part
+    Mat datt, dproj;
+    LinearBwd(dx1, c.o_m, c.att, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], ctx.decoder, T, NH * D, H, datt, dproj);
+    raw.push_back(RawGrad{p + "o_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(NH * D), dproj});
+    for (size_t i = 0; i < T * H; ++i) dx[i] = dx1[i] + datt[i];
+
+    Mat dqr(T * NH * D, 0), dkr(T * KV * D, 0), dvr(T * KV * D, 0);
+    std::vector<int64_t> dpr(T), pr(T), dsc(T), ddot(T * T);
+    for (size_t hh = 0; hh < NH; ++hh) {
+        const size_t kv = hh / (NH / KV);
+        for (size_t a = 0; a < T; ++a) {
+            // dpr[b] = sum_d datt[a][d] * v[b][d]
+            for (size_t b = 0; b < T; ++b) {
+                int64_t acc = 0;
+                for (size_t d = 0; d < D; ++d) acc += datt[(a * NH + hh) * D + d] * c.v[(b * KV + kv) * D + d];
+                dpr[b] = RDiv(acc, ONE);
+            }
+            for (size_t b = 0; b < T; ++b) pr[b] = c.pr[(hh * T + a) * T + b];
+            SoftmaxBwd(dpr.data(), pr.data(), T, dsc.data());
+            // sc = dot * isq
+            for (size_t b = 0; b < T; ++b) ddot[a * T + b] = RDiv(dsc[b] * ctx.isq, ONE);
+            // dq[a][d] = sum_b ddot[a][b] * k[b][d]
+            for (size_t d = 0; d < D; ++d) {
+                int64_t acc = 0;
+                for (size_t b = 0; b < T; ++b) acc += ddot[a * T + b] * c.kr[(b * KV + kv) * D + d];
+                dqr[(a * NH + hh) * D + d] = RDiv(acc, ONE);
+            }
+        }
+        // dk[b][d] = sum_a ddot[a][b] * q[a][d]
+        for (size_t b = 0; b < T; ++b) {
+            for (size_t d = 0; d < D; ++d) {
+                int64_t acc = 0;
+                for (size_t a = 0; a < T; ++a) acc += ddot[a * T + b] * c.qr[(a * NH + hh) * D + d];
+                dkr[(b * KV + kv) * D + d] += RDiv(acc, ONE);
+            }
+        }
+        // dv[b][d] = sum_a pr[a][b] * datt[a][d]
+        for (size_t b = 0; b < T; ++b) {
+            for (size_t d = 0; d < D; ++d) {
+                int64_t acc = 0;
+                for (size_t a = 0; a < T; ++a) acc += c.pr[(hh * T + a) * T + b] * datt[(a * NH + hh) * D + d];
+                dvr[(b * KV + kv) * D + d] += RDiv(acc, ONE);
+            }
+        }
+    }
+
+    // the rotary embedding, then the norm in front of it
+    const apm::Tensor& rc = *ctx.model->Get("rope.cos");
+    const apm::Tensor& rs = *ctx.model->Get("rope.sin");
+    const size_t half = D / 2;
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NH; ++hh) RopeBwd(&dqr[(t * NH + hh) * D], rc, rs, t, half);
+        for (size_t kk = 0; kk < KV; ++kk) RopeBwd(&dkr[(t * KV + kk) * D], rc, rs, t, half);
+    }
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NH; ++hh)
+            RmsNormRowBwd(&dqr[(t * NH + hh) * D], &c.qn[(t * NH + hh) * D], *ctx.model->Get(p + "q_norm"), D,
+                          c.qn_rms[t * NH + hh], &dqr[(t * NH + hh) * D]);
+        for (size_t kk = 0; kk < KV; ++kk)
+            RmsNormRowBwd(&dkr[(t * KV + kk) * D], &c.kn[(t * KV + kk) * D], *ctx.model->Get(p + "k_norm"), D,
+                          c.kn_rms[t * KV + kk], &dkr[(t * KV + kk) * D]);
+    }
+
+    // the three projections
+    Mat dqa(T * NH * D), dka(T * KV * D), dva(T * KV * D);
+    Mat dha, dhb, dhc, dqw, dkw, dvw;
+    LinearBwd(dqr, c.m_q, c.h, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], ctx.decoder, T, H, NH * D, dha, dqw);
+    LinearBwd(dkr, c.m_k, c.h, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], ctx.decoder, T, H, KV * D, dhb, dkw);
+    LinearBwd(dvr, c.m_v, c.h, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], ctx.decoder, T, H, KV * D, dhc, dvw);
+    raw.push_back(RawGrad{p + "q_proj", static_cast<uint32_t>(NH * D), static_cast<uint32_t>(H), dqw});
+    raw.push_back(RawGrad{p + "k_proj", static_cast<uint32_t>(KV * D), static_cast<uint32_t>(H), dkw});
+    raw.push_back(RawGrad{p + "v_proj", static_cast<uint32_t>(KV * D), static_cast<uint32_t>(H), dvw});
+
+    Mat dh(T * H);
+    for (size_t i = 0; i < T * H; ++i) dh[i] = dha[i] + dhb[i] + dhc[i];
+    // h = rmsnorm(x)
+    for (size_t t = 0; t < T; ++t) {
+        std::vector<int64_t> d(H);
+        RmsNormRowBwd(&dh[t * H], &c.x[t * H], *ctx.model->Get(p + "input_norm"), H, c.h_rms[t], d.data());
+        for (size_t k = 0; k < H; ++k) dx[t * H + k] += d[k];
+    }
+}
+
+} // namespace
+
+bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
+                        std::vector<Gradient>& grads, std::string& error) const
+{
+    if (!m_decoder || !m_head) {
+        error = "the backward pass needs the v1 decoder profile";
+        return false;
+    }
+    const apm::Config& c = Config();
+    const size_t H = c.hidden_size, V = c.vocab_size;
+    const size_t T = ids.size();
+    if (T < 2 || targets.size() != T) {
+        error = "the backward pass needs a sequence and one target per token";
+        return false;
+    }
+    // The last token is only a target: the forward runs on the first T - 1
+    // positions, each of which predicts the token that follows it.
+    const size_t P = T - 1;
+    const std::vector<uint32_t> ids_f(ids.begin(), ids.begin() + P);
+
+    BackwardCtx ctx;
+    ctx.model = m_model.get();
+    ctx.ops = &m_ops;
+    ctx.scales = &m_scales;
+    ctx.head_op = &m_head->op;
+    ctx.head_scale = m_head->scale;
+    ctx.decoder = m_decoder;
+    ctx.isq = m_isq;
+
+    // --- the layers, forward
+    Mat x = Tokens(ids_f);
+    std::vector<LayerCache> caches(c.num_hidden_layers);
+    for (uint32_t l = 0; l < c.num_hidden_layers; ++l) LayerFwd(ctx, l, x, P, caches[l]);
+
+    // --- the head
+    Mat hn = x;
+    std::vector<int64_t> hn_rms(P);
+    for (size_t t = 0; t < P; ++t)
+        RmsNormRowFwd(&hn[t * H], H, *m_model->Get("norm"), hn_rms[t]);
+    std::vector<int8_t> hq;
+    std::vector<int64_t> hm, logits;
+    LinearFwd(hn.data(), P, H, V, m_head->op, *m_head->scale, m_decoder, hq, hm, logits);
+
+    // The loss is the sum of the cross-entropies of the positions that have a
+    // target, and the gradient of the logits is p - onehot.
+    Mat dlogits(P * V);
+    {
+        std::vector<int64_t> e(V);
+        for (size_t t = 0; t < P; ++t) {
+            int64_t mx = INT64_MIN;
+            for (size_t v = 0; v < V; ++v) mx = std::max(mx, logits[t * V + v]);
+            int64_t tot = 0;
+            for (size_t v = 0; v < V; ++v) {
+                e[v] = IExpNeg(logits[t * V + v] - mx);
+                tot += e[v];
+            }
+            for (size_t v = 0; v < V; ++v)
+                dlogits[t * V + v] = RDiv(e[v] * ONE, tot) - (v == targets[t] ? ONE : 0);
+        }
+    }
+
+    std::vector<RawGrad> raw;
+    Mat dhn, dhead;
+    LinearBwd(dlogits, hm, hn, m_head->op, *m_head->scale, m_decoder, P, H, V, dhn, dhead);
+    raw.push_back(RawGrad{"lm_head", static_cast<uint32_t>(V), static_cast<uint32_t>(H), dhead});
+
+    // The final norm's backward.
+    Mat dx(P * H);
+    for (size_t t = 0; t < P; ++t)
+        RmsNormRowBwd(&dhn[t * H], &x[t * H], *m_model->Get("norm"), H, hn_rms[t], &dx[t * H]);
+
+    // --- the layers, backward
+    for (uint32_t l = c.num_hidden_layers; l-- > 0;) LayerBwd(ctx, l, dx, P, caches[l], raw);
+
+    // --- the embedding's gradient
+    // x = rdiv(eq * es, 2^14), so the gradient of eq is dx * es / 2^30.
+    Mat demb(V * H, 0);
+    {
+        const apm::Tensor& es = *m_model->Get("embed.s");
+        for (size_t t = 0; t < P; ++t) {
+            const int64_t s = es.i64(ids_f[t]);
+            for (size_t k = 0; k < H; ++k) {
+                const int64_t deq = RDiv(dx[t * H + k] * s, int64_t{1} << WS_SHIFT);
+                demb[static_cast<size_t>(ids_f[t]) * H + k] += deq;
+            }
+        }
+    }
+    raw.push_back(RawGrad{"embed", static_cast<uint32_t>(V), static_cast<uint32_t>(H), demb});
+
+    // --- the quantization
+    grads.clear();
+    for (const RawGrad& r : raw) {
+        Gradient g;
+        g.name = r.name;
+        g.rows = r.rows;
+        g.cols = r.cols;
+        QuantizeGradRows(r.v, r.rows, r.cols, g.q, g.exps);
+        grads.push_back(std::move(g));
+    }
+    // The names, in order, so that the caller can compare them.
+    std::sort(grads.begin(), grads.end(), [](const Gradient& a, const Gradient& b) { return a.name < b.name; });
+    return true;
+}
+
+IntModel::StateHash IntModel::HashGradient(const Gradient& g)
+{
+    static const char TAG[] = "ApertureGrad/v1";
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, TAG, sizeof(TAG) - 1);
+    unsigned char b[8];
+    WriteLE32(b, g.rows);
+    blake3_hasher_update(&h, b, 4);
+    WriteLE32(b, g.cols);
+    blake3_hasher_update(&h, b, 4);
+    blake3_hasher_update(&h, g.name.data(), g.name.size());
+    for (int64_t e : g.exps) {
+        WriteLE64(b, static_cast<uint64_t>(e));
+        blake3_hasher_update(&h, b, 8);
+    }
+    for (int8_t v : g.q) {
+        b[0] = static_cast<unsigned char>(v);
+        blake3_hasher_update(&h, b, 1);
+    }
+    StateHash out;
+    blake3_hasher_finalize(&h, out.data(), out.size());
+    return out;
+}
+
 // ------------------------------------------------------------------ tiny --
 
 namespace {
@@ -497,6 +1240,7 @@ struct RawTensor {
     std::vector<uint64_t> shape;
     std::vector<unsigned char> bytes;
 };
+
 
 void PushI64(RawTensor& t, int64_t v)
 {
@@ -543,7 +1287,16 @@ TinyTensors BuildTinyTensors(Xof& xof, bool decoder)
         RawTensor s{name + ".s", "int64", {dout}, {}};
         for (uint32_t k = 0; k < dout; ++k) {
             const uint32_t r = ReadLE32(u.data() + 4 * k);
-            PushI64(s, exponent_scale ? static_cast<int64_t>(r % 41) - 20
+            // The exponent's range is chosen so that the fixture's
+            // activations land in the same place a real model's do: the
+            // hidden states at about 2^17 and the logits at about 2^16, which
+            // is one Q16 unit. A wider range puts the activations far
+            // outside the fixed point's range, and a narrower one makes the
+            // attention's softmax so sharp that its probabilities round to
+            // one-hot - and a one-hot softmax has a zero Jacobian, so the
+            // attention would have no gradient at all and the backward pass
+            // would not be exercised.
+            PushI64(s, exponent_scale ? static_cast<int64_t>(r % 3) - 14
                                       : static_cast<int64_t>((int64_t{1} << 20) + r % (uint32_t{3} << 20)));
         }
         tensors.push_back(std::move(q));
@@ -576,7 +1329,7 @@ TinyTensors BuildTinyTensors(Xof& xof, bool decoder)
         for (auto& b : q.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * QMAX + 1)) - QMAX));
         const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(t.V));
         RawTensor sc{"lm_head.scale", "int64", {t.V}, {}};
-        for (uint32_t k = 0; k < t.V; ++k) PushI64(sc, static_cast<int64_t>(ReadLE32(u.data() + 4 * k) % 41) - 20);
+        for (uint32_t k = 0; k < t.V; ++k) PushI64(sc, static_cast<int64_t>(ReadLE32(u.data() + 4 * k) % 3) - 14);
         tensors.push_back(std::move(q));
         tensors.push_back(std::move(sc));
     }

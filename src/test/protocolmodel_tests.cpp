@@ -7,6 +7,7 @@
 #include <model/embed.h>
 #include <model/intmodel.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -38,17 +39,41 @@ std::unique_ptr<intmodel::IntModel> TinyModel()
 
 // The v1 decoder profile's golden values (doc/protocol-model-v3.md), from
 // contrib/aperture-model/test/test_intprofile.py.
-const char* const TINY_DECODER_WEIGHTS_ROOT = "d534c2256966b416e9864a0c7551976868aa88605132084312cea75232a617d8";
-const char* const TINY_DECODER_MODEL_ID = "c6ea5a35384d1d5be0cf0dbaabd256120d68cc35574cd13659101b298d2f9d33";
+const char* const TINY_DECODER_WEIGHTS_ROOT = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6";
+const char* const TINY_DECODER_MODEL_ID = "162ccb3943b0234c1714f16879837c90bf291ef961c5470a5039f0567d6ce445";
 const std::pair<const char*, const char*> TINY_DECODER_LOGITS[] = {
-    {"", "dffa3048818478c4f5272476aac6482fed59a722fe4f3ecb1aca60392c147907"},
-    {"ApertureCoin", "1e9fadb108746b8eee561a275e1ab9efd1e73a4c4927f670b5e82e99f55ff976"},
-    {"The quick brown fox jumps over the lazy dog.", "4ccca8e3890d317c69ac2b97a525ae9d8964a20ae0079e6ca3342cd2106bbdeb"},
+    {"", "0c9e3322ae3e616b31cee8b6ee6ab6f89b342c899ef5f2a66da867dbf89aa98c"},
+    {"ApertureCoin", "d209a3420fb99f18a57bdb9bbd4f235c6d7f7057fcbea0f3cf77518a96f19613"},
+    {"The quick brown fox jumps over the lazy dog.", "91ca1b6711d21f760a175a93ee632d2de3a96ffe92851fac39be0678285667dc"},
 };
 const std::pair<const char*, uint32_t> TINY_DECODER_TOKENS[] = {
-    {"", 31U},
-    {"ApertureCoin", 45U},
-    {"The quick brown fox jumps over the lazy dog.", 213U},
+    {"", 177U},
+    {"ApertureCoin", 177U},
+    {"The quick brown fox jumps over the lazy dog.", 110U},
+};
+
+// The backward pass's golden values (doc/protocol-model-v3.md): the gradients
+// of the next-token cross-entropy over the tiny decoder model, for the token
+// sequence "ApertureCoin". These are what make a round reproducible: two
+// nodes that re-execute a round have to reach the same weights, and the
+// gradients are where they could differ.
+const std::pair<const char*, const char*> TINY_BACKWARD[] = {
+    {"embed", "aa481a9bd7c4d3136635fa161511268d543df635c4183240f6a9487c6f52299b"},
+    {"layers.0.down_proj", "90dc3a22b318b0e2548bceee68c70544e79ac26cc1ccc6cb4fc037e13f41224a"},
+    {"layers.0.gate_proj", "74972ab89b5646246610749cbcf2a8a9e08ec62832534c83410bdea4012ccaee"},
+    {"layers.0.k_proj", "7261328d561255f5799adc7da2e015be082fc3140ac4f4ab7d2ffd2f73443a49"},
+    {"layers.0.o_proj", "f6e565bf91545c5b37fe5595e6c5f9beefb16c622dff28e5bedb0056b781d9d9"},
+    {"layers.0.q_proj", "805c0e6309477e755d60011411de5626e2099615e2a19a24ab57d15ce27a0eba"},
+    {"layers.0.up_proj", "5551ff3c5b273cb2543fd9729b37c906a99d08ccb539f8f5d2e4ad9662f84bc8"},
+    {"layers.0.v_proj", "277f61bf526ed7418c9fcf762f91737bf9ca947c2f9f5289eea4f4874d515e5f"},
+    {"layers.1.down_proj", "fe8316b498575dd298ef0d541eb573bc329bac2b3c19585074928ccdfabb7c96"},
+    {"layers.1.gate_proj", "8729186391475bc4c297b9140279c52d3910650bbdf8706fb020eca190686c31"},
+    {"layers.1.k_proj", "6e217bcd4d7f133ab31c44883eecb07bffed3622c7d67c0cac317bb3d55eb171"},
+    {"layers.1.o_proj", "3dd7c504157e2069b425308f000e2fd3abd07081f6c90d36529783b39752844c"},
+    {"layers.1.q_proj", "91aca4a18f884e0a2c65afc1e0e81a2185d68cc64c8c83d70fdc840b20db6ba6"},
+    {"layers.1.up_proj", "90642fddffcd67c5ba6793f85743a9f66a88c231f663919734ad7cd20aacb407"},
+    {"layers.1.v_proj", "860f1725f5c7eb9631a7cce0807ad0995662cb0c7d3fd78b935acca24babf8bb"},
+    {"lm_head", "ce9f56839232dcf14962b0c9dfdb3c3b61c25aa367bb26c1d41c4266fbcfc9bf"},
 };
 
 std::unique_ptr<intmodel::IntModel> TinyDecoderModel()
@@ -112,6 +137,43 @@ BOOST_AUTO_TEST_CASE(tiny_decoder_golden)
     for (const auto& [text, golden] : TINY_DECODER_TOKENS) {
         BOOST_CHECK_EQUAL(model->Decode(model->TokenizeBytes(text)), golden);
     }
+}
+
+
+
+BOOST_AUTO_TEST_CASE(tiny_decoder_backward_golden)
+{
+    // The v1 decoder profile's backward pass: the gradients of the
+    // next-token cross-entropy, bit for bit against the Python reference.
+    const auto model = TinyDecoderModel();
+    const std::vector<uint32_t> ids = model->TokenizeBytes("ApertureCoin");
+    // The target of each position is the token that follows it; the last
+    // position has no target.
+    std::vector<uint32_t> targets(ids.begin() + 1, ids.end());
+    targets.push_back(0);
+    std::vector<intmodel::IntModel::Gradient> grads;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(model->Backprop(ids, targets, grads, error), error);
+    BOOST_REQUIRE_EQUAL(grads.size(), sizeof(TINY_BACKWARD) / sizeof(TINY_BACKWARD[0]));
+    for (size_t i = 0; i < grads.size(); ++i) {
+        const auto& g = grads[i];
+        BOOST_REQUIRE_EQUAL(g.name, std::string(TINY_BACKWARD[i].first));
+        const intmodel::IntModel::StateHash h = intmodel::IntModel::HashGradient(g);
+        // The hex of the digest, which is what the reference implementation
+        // computes - not a hash of the digest.
+        BOOST_CHECK_EQUAL(HexStr(h), std::string(TINY_BACKWARD[i].second));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(backward_needs_the_decoder_profile)
+{
+    // The v0 profile is forward-only, and a node must not compute a backward
+    // pass with the wrong arithmetic.
+    const auto model = TinyModel();
+    std::vector<intmodel::IntModel::Gradient> grads;
+    std::string error;
+    BOOST_CHECK(!model->Backprop(model->TokenizeBytes("x"), model->TokenizeBytes("x"), grads, error));
+    BOOST_CHECK(!error.empty());
 }
 
 BOOST_AUTO_TEST_CASE(profiles_are_separate)

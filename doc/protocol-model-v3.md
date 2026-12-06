@@ -1,11 +1,12 @@
 The v3 protocol model: the decoder-only profile
 ================================================
 
-Status: **the forward pass is implemented; the backward pass and the optimizer
-are specified but not implemented.** The v0 profile's forward pass
-(`doc/protocol-model.md`) and the two implementations agree bit for bit on the
-golden vectors. Nothing in this document changes the chain's rules yet;
-`doc/pouw-v3.md` says when the switch happens.
+Status: **the forward pass and the backward pass are implemented; the
+optimizer is specified but not implemented.** The two implementations - the
+C++ in `src/model/intmodel.cpp` and the Python in `contrib/aperture-model/` -
+agree bit for bit on the golden vectors, forwards and backwards. Nothing in
+this document changes the chain's rules yet; `doc/pouw-v3.md` says when the
+switch happens.
 
 The normative implementation is the C++ in `src/model/intmodel.cpp`, and the
 Python in `contrib/aperture-model/` is an independent second implementation
@@ -57,6 +58,12 @@ something outside the profile's own convenience:
    constraint on the ticket geometry, and the v3 profile keeps that property
    while making the *scale* per tensor.
 
+   Concretely: **the accumulator is still per group** - the ticket geometry
+   requires it - but **the scale that quantizes the input and the scale that
+   dequantizes the accumulator are the row's one scale**, the maximum `|x|`
+   over the whole input row. So the result does not depend on how the matmul
+   was dispatched, which is the property the change is for.
+
 Everything else is carried over unchanged from
 `doc/protocol-model.md`: the Q16 fixed-point activations, the `rdiv` rounding
 rule, the int8 weights with `|w| <= 95`, the integer `exp`, and the exactness
@@ -86,6 +93,25 @@ conventions apply to the tensors it names:
   `2^exponent << 30` exactly. The multiplication stays exact and the value is
   a single bit pattern on every hardware.
 
+  **The exponent's range is `-30` to `9`, and a model outside it is
+  invalid.** The multiplier is `2^(exponent + 30)`, the accumulator of a
+  weight matmul is at most `GROUP * QMAX^2` (each product is at most `95*95`
+  and there are `GROUP` of them), and their product has to stay inside int64:
+
+  ```
+  GROUP * QMAX^2 * 2^(exponent + 30) < 2^62   =>   exponent <= 9
+  ```
+
+  The lower bound is -30 because the multiplier is stored with 30 fractional
+  bits: a scale below `2^-30` is not representable in that form. A node
+  refuses to load a model whose exponent is outside the range rather than
+  compute a different answer from the one the profile describes.
+
+  The shift is by `exponent + 30` and never by a negative number. `1 << -20`
+  is undefined behaviour in C++ and shifts the other way on the hardware, and
+  that is how a negative exponent turns into a zero multiplier and silently
+  zeroes out every channel that has one.
+
   The embedding table's `embed.s` is an **activation** scale, not a weight
   scale, and it stays Q16 in both profiles.
 - **Activation scales are per tensor.** The v0 profile derives an activation
@@ -110,11 +136,12 @@ max-abs scaled to int8. Under v3 there is no pooling: the last token's hidden
 state is the input to the decoder head.
 
 **The decoder head.** One weight matmul, `[vocab_size, hidden_size]`, with
-the same quantization rule as every other weight matmul: group the input row
-into groups of 256 channels, quantize each group to int8 with `|q| <= 95`
-against its max `|x|`, take the exact integer product per group, then
-dequantize per group, `rdiv(rdiv(acc*ws, 2^30)*m, 95)`, and sum in group
-order. The result is a logit per vocabulary entry, in Q16.
+the same quantization rule as every other weight matmul: the input row's
+maximum `|x|` is the row's one scale `m`, the row is quantized to int8 with
+`|q| <= 95` against it, the exact integer product is taken per group of 256
+channels, and the groups are dequantized with that same `m`,
+`rdiv(rdiv(acc*ws, 2^30)*m, 95)`, and summed in group order. The result is a
+logit per vocabulary entry, in Q16.
 
 **Sampling.** Greedy: the next token is the vocabulary entry with the largest
 logit, ties broken by the smaller index. Seeded sampling is a later step
@@ -134,18 +161,75 @@ specified here because it is part of the profile: two implementations must
 agree bit for bit on the *gradients*, or the rounds would not produce the same
 weights.
 
+**The conventions.** These are what the two implementations agree on, and
+they are what the golden vectors pin.
+
+- Every gradient is carried in Q16, in the units of the real value it
+  differentiates. The gradient with respect to a Q16 activation is a Q16
+  quantity; the gradient with respect to an int8 quantized value is a Q16
+  quantity too, because the quantized value stands for the activation one for
+  one.
+
+- The **rounding** of the quantizer is the only part that is approximated.
+  The straight-through estimator replaces its derivative - zero almost
+  everywhere - with one. The scale factors around it are differentiated
+  exactly.
+
+- Every sum is an exact int64 accumulation in increasing index order, so the
+  result does not depend on the order the sum was done in. The products in
+  these sums stay below 2^53, so they are exact in float64 too, which is
+  what lets the Python reference use BLAS.
+
 **The chain rule.** For a matmul `y = W x` with `W` the int8 weights and `x`
 the Q16 activations:
 
 ```
-dx = rdiv(rdiv(dy * ws, 2^30) * m, 95)      summed over the output channels
-dW = quantize(dy * x)                        per weight, to int8 with |dW| <= 95
+dacc_g = rdiv(rdiv(dy * ws, 2^30) * m, 95)     the gradient of the accumulator
+dq_k   = sum_o dacc_o * w_ok                  the gradient of the quantized input
+dx_k   = rdiv(dq_k * 95, m)                   the gradient of the activation
+dW     = quantize(sum_t dy_t * x_t)           the gradient of the weights
 ```
 
-where `ws` is the weight scale and `m` the per-tensor activation scale, both
-as in the forward pass. The sums are exact int64 accumulations over the
-output channels, in increasing channel order, so the result does not depend on
-the dispatch order.
+`ws` is the weight scale and `m` the row's activation scale, both as in the
+forward pass.
+
+The last step is the quantizer's own scale: `q = round(x * 95 / m)`, so
+`dq/dx` is `95/m`. Substituting the three steps, the `m` cancels:
+
+```
+dx_k = sum_o dy_o * s_o * w_ok
+```
+
+so **the backward's gain per layer is the forward's gain**, `s * sum_o w_ok`.
+Leaving the `m` out of the last step, or multiplying by it instead, would
+make the backward's gain `(m / 95)` times the forward's, and the gradient
+would grow by a factor of about 690 per layer rather than tracking the
+forward. That is not a rounding difference; it overflows int64 within two
+layers.
+
+**The gradient's own quantization.** A gradient is a weight-shaped tensor, and
+it is quantized the same way a weight is: int8 with `|dW| <= 95`, one scale
+per output channel, and under the v1 profile the scale is a power of two and
+its exponent is what is stored. The scale is the smallest power of two that
+is at least the row's largest absolute value, so the quantized row never
+exceeds 95. The exponent is the row's own, which is the per-row exponent
+tracking the optimizer needs (below).
+
+**RMSNorm.** `y_i = x_i g_i / rms`, so
+
+```
+dL/dx_j = dy_j g_j / rms - (x_j g_j / (d rms^3)) sum_i (dy_i x_i g_i)
+```
+
+The forward's shift (the one that keeps the sum of squares inside 2^48) is
+treated as a constant: it is a function of the row's maximum, and the true
+derivative of the shifted function is not defined at the points where the
+shift changes. Everything else is the exact derivative of the real-valued
+function the forward approximates.
+
+**The rotary embedding.** The forward is `r1 = (x1 c - x2 s)`,
+`r2 = (x2 c + x1 s)`, so `dr1/dx1 = c`, `dr1/dx2 = -s`, `dr2/dx1 = s`,
+`dr2/dx2 = c`.
 
 **Attention.** The backward pass of attention is exact, like the forward pass:
 `dQ`, `dK`, `dV` are the same integer products, transposed. Attention
@@ -154,11 +238,17 @@ pass either.
 
 **The softmax.** The backward pass of softmax needs the softmax's own
 derivative, which is `p_i (dy_i - sum_j p_j dy_j)`. The sum is an exact int64
-accumulation over the vocabulary, in index order.
+accumulation over the vocabulary, in index order. This is the exact Jacobian
+of the softmax, so it does not depend on the max-subtraction the forward uses
+to keep the exponentials in range - and the backward never needs the
+exponential's derivative at all, which is why the int8 `exp` does not need a
+backward of its own.
 
 **The nonlinearity.** The backward pass of `exp` is `exp(z) * dz`, and the
 backward pass of the int8 `exp` uses the *same* `IExpNeg` polynomial as the
-forward pass, so the two agree bit for bit.
+forward pass, so the two agree bit for bit. The sigmoid's derivative is taken
+from the same `s` the forward computed, so the two agree on the value of the
+exponential by construction.
 
 **Accumulation width.** Every gradient accumulator is int64 and every partial
 sum stays below 2^53, so the sums are exact in float64 too and do not depend
@@ -247,10 +337,17 @@ Implementation status
 |---|---|
 | v0 profile, forward only | implemented, Python and C++, bit-exact |
 | v0 GPU kernel (v1) | implemented, bit-exact against the node's CPU reference |
-| v3 `.apm` arch and header fields | specified here |
-| v3 decoder forward pass | specified here |
-| v3 backward pass | specified here |
-| v3 fixed-point optimizer | specified here |
-| v3 golden vectors | not written |
+| v3 `.apm` arch and header fields | implemented |
+| v3 decoder forward pass | implemented, Python and C++, bit-exact |
+| v3 backward pass | implemented, Python and C++, bit-exact |
+| v3 fixed-point optimizer | specified here, not implemented |
+| v3 golden vectors | written: the forward's, and the backward's |
 | Cross-hardware equality test | not written |
 | Consensus wiring | `doc/pouw-v3.md` |
+
+The backward pass's golden vectors are the gradients of the next-token
+cross-entropy over the tiny decoder model, as a hash per tensor
+(`BLAKE3("ApertureGrad/v1" || rows || cols || name || the exponents || the
+values)`). They are what makes a round reproducible: two nodes that
+re-execute a round have to reach the same weights, and the gradients are
+where they could differ.
