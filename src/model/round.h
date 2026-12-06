@@ -66,6 +66,82 @@ std::vector<unsigned char> HashWeights(const std::string& profile,
                                        const std::vector<int64_t>& exps,
                                        uint32_t rows, uint32_t cols);
 
+/**
+ * One of a round's trained matrices: its name, its shape, its per-row scale
+ * exponents and its int8 values.
+ */
+struct RoundMatrix {
+    std::string name;
+    uint32_t rows{0};
+    uint32_t cols{0};
+    std::vector<int64_t> exps;
+    std::vector<int8_t> q;
+};
+
+/**
+ * The hash of a round's whole result: every matrix the round trained.
+ *
+ * A round's result is a model, not one matrix, so the hash covers the whole
+ * set: the profile, then each matrix's name, shape, scale exponents and
+ * values, in the order the matrices are given. The order is the caller's,
+ * and it has to be the same on both sides - the names are in the hash, so a
+ * reordering changes the hash rather than going unnoticed.
+ *
+ * BLAKE3("ApertureRoundWeights/v1" || the profile || the matrices).
+ */
+std::vector<unsigned char> HashRoundWeights(const std::string& profile,
+                                            const std::vector<RoundMatrix>& matrices);
+
+/**
+ * A round's commit: what the submitter puts on chain.
+ *
+ * The commit transaction carries `OP_RETURN "APSC" <round_id> <commitment>`,
+ * where the commitment is the round's inputs' commitment. A submitter that
+ * changes any of the inputs after the commit has a commitment that no longer
+ * matches, and the round is dropped at the reveal.
+ *
+ * The round id is the round's number in its family, not a hash: the family
+ * is a chain parameter and the round is the family's n-th round, so a
+ * reader can tell which round a commit is for without looking anything up.
+ */
+struct RoundCommit {
+    uint64_t round_id{0};
+    std::vector<unsigned char> inputs_commitment; //!< 32 bytes
+
+    /**
+     * The marker, as the script of the commit's output.
+     *
+     * OP_RETURN || a direct push of the four-byte tag || a push of the round
+     * id || a push of the commitment. Everything after the OP_RETURN is a
+     * push, so the output is provably unspendable - an output that is not
+     * provably unspendable can be spent to get the commitment back into the
+     * chain's data, which would make the commit meaningless.
+     */
+    std::vector<unsigned char> MarkerScript() const;
+
+    /**
+     * Read a marker script. Returns false if it is not one of ours.
+     */
+    static bool DecodeScript(const std::vector<unsigned char>& script, RoundCommit& out);
+
+    /** Whether the commit is well formed. */
+    bool Valid() const;
+};
+
+/**
+ * A round's result: the weights, bound to the inputs they came from.
+ *
+ * The result root is the weights' hash; the commitment the market settles
+ * on is a hash of that root together with the round's inputs' commitment,
+ * so a result cannot be carried over from another round - the weights
+ * would have to be reproduced from those other inputs, and the binding
+ * says which ones.
+ *
+ * BLAKE3("ApertureResult/v1" || the inputs' commitment || the result root).
+ */
+std::vector<unsigned char> ResultCommitment(const std::vector<unsigned char>& inputs_commitment,
+                                            const std::vector<unsigned char>& result_root);
+
 } // namespace intmodel
 
 #endif // BITCOIN_MODEL_ROUND_H

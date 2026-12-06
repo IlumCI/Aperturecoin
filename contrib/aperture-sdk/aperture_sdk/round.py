@@ -29,8 +29,17 @@ import struct
 #: The tag the canonical encoding starts with.
 TAG = b"ApertureRound/v1"
 
+#: The tag of the commit's marker.
+COMMIT_TAG = b"APSC"
+
+#: The tag of the result's commitment.
+RESULT_TAG = b"ApertureResult/v1"
+
 #: The length of a hash in the encoding.
 HASH_LEN = 32
+
+#: The opcode of OP_RETURN.
+OP_RETURN = 0x6A
 
 
 class RoundInputs:
@@ -97,3 +106,108 @@ class RoundInputs:
                     self.corpus_root[:8].hex(), self.seed[:8].hex(), self.incumbent_root[:8].hex(),
                     self.lr_q16, self.beta1_q16, self.beta2_q16, self.eps_q16,
                     self.repetitions, self.margin_q16))
+
+
+class RoundCommit:
+    """A round's commit: what the submitter puts on chain.
+
+    The commit transaction carries `OP_RETURN "APSC" <round_id> <commitment>`,
+    where the commitment is the round's inputs' commitment. A submitter that
+    changes any of the inputs after the commit has a commitment that no
+    longer matches, and the round is dropped at the reveal.
+
+    The round id is the round's number in its family, not a hash: the family
+    is a chain parameter and the round is the family's n-th round, so a
+    reader can tell which round a commit is for without looking anything up.
+    """
+
+    def __init__(self, round_id, inputs_commitment):
+        self.round_id = int(round_id)
+        self.inputs_commitment = bytes(inputs_commitment)
+        if len(self.inputs_commitment) != HASH_LEN:
+            raise ValueError("the inputs' commitment must be %d bytes" % HASH_LEN)
+        if self.round_id < 0 or self.round_id >= 1 << 64:
+            raise ValueError("the round id does not fit in 64 bits")
+
+    def marker_script(self):
+        """The marker, as the script of the commit's output.
+
+        Everything after the OP_RETURN is a push, so the output is provably
+        unspendable - an output that is not provably unspendable can be
+        spent to get the commitment back into the chain's data, which would
+        make the commit meaningless.
+        """
+        return (bytes([OP_RETURN, len(COMMIT_TAG)]) + COMMIT_TAG
+                + bytes([8]) + struct.pack("<Q", self.round_id)
+                + bytes([HASH_LEN]) + self.inputs_commitment)
+
+    def __repr__(self):
+        return "RoundCommit(round_id=%d, inputs_commitment=%s...)" % (
+            self.round_id, self.inputs_commitment[:8].hex())
+
+
+def result_commitment(inputs_commitment, result_root):
+    """A round's result commitment: the weights, bound to the inputs.
+
+    The result root is the weights' hash; the commitment the market settles
+    on is a hash of that root together with the round's inputs' commitment,
+    so a result cannot be carried over from another round - the weights
+    would have to be reproduced from those other inputs, and the binding
+    says which ones.
+
+    BLAKE3("ApertureResult/v1" || the inputs' commitment || the result root).
+    """
+    from blake3 import blake3
+    h = blake3()
+    h.update(RESULT_TAG)
+    h.update(bytes(inputs_commitment))
+    h.update(bytes(result_root))
+    return h.digest()
+
+
+def hash_weights(profile, q, exps, rows, cols):
+    """The hash of a round's result: the weights the round produced.
+
+    BLAKE3("ApertureWeights/v1" || the profile || the rows || the columns ||
+    the per-row scale exponents || the int8 weights).
+    """
+    from blake3 import blake3
+    h = blake3()
+    h.update(b"ApertureWeights/v1")
+    h.update(struct.pack("<I", len(profile)))
+    h.update(profile.encode())
+    h.update(struct.pack("<II", rows, cols))
+    for e in exps:
+        h.update(struct.pack("<q", int(e)))
+    for v in q:
+        h.update(struct.pack("<b", int(v)))
+    return h.digest()
+
+
+def hash_round_weights(profile, matrices):
+    """The hash of a round's whole result: every matrix the round trained.
+
+    A round's result is a model, not one matrix, so the hash covers the
+    whole set: the profile, then each matrix's name, shape, scale exponents
+    and values, in the order the matrices are given. The order is the
+    caller's, and it has to be the same on both sides - the names are in the
+    hash, so a reordering changes the hash rather than going unnoticed.
+
+    `matrices` is a list of (name, rows, cols, exps, q).
+    """
+    from blake3 import blake3
+    h = blake3()
+    h.update(b"ApertureRoundWeights/v1")
+    h.update(struct.pack("<I", len(profile)))
+    h.update(profile.encode())
+    h.update(struct.pack("<I", len(matrices)))
+    for name, rows, cols, exps, q in matrices:
+        name = name.encode()
+        h.update(struct.pack("<I", len(name)))
+        h.update(name)
+        h.update(struct.pack("<II", rows, cols))
+        for e in exps:
+            h.update(struct.pack("<q", int(e)))
+        for v in q:
+            h.update(struct.pack("<b", int(v)))
+    return h.digest()

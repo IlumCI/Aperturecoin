@@ -333,6 +333,100 @@ BOOST_AUTO_TEST_CASE(blake3_streaming_matches_oneshot)
     }
 }
 
+BOOST_AUTO_TEST_CASE(round_commit_marker)
+{
+    // A round's commit: the marker the submitter puts on chain, and the
+    // result's commitment, which binds the weights to the inputs they came
+    // from. The node and the SDK have to agree on both, byte for byte.
+    intmodel::RoundInputs in;
+    in.corpus_root.resize(32);
+    in.seed.resize(32);
+    in.incumbent_root.resize(32);
+    for (size_t i = 0; i < 32; ++i) {
+        in.corpus_root[i] = static_cast<unsigned char>(i);
+        in.seed[i] = static_cast<unsigned char>(32 + i);
+        in.incumbent_root[i] = static_cast<unsigned char>(64 + i);
+    }
+    in.knobs.lr_q16 = 4096;
+    in.knobs.beta1_q16 = 58982;
+    in.knobs.beta2_q16 = 58982;
+    in.knobs.eps_q16 = 1;
+    in.repetitions = 200;
+    in.margin_q16 = 65536;
+
+    intmodel::RoundCommit commit;
+    commit.round_id = 7;
+    commit.inputs_commitment = in.Commitment();
+    BOOST_CHECK(commit.Valid());
+    const std::vector<unsigned char> script = commit.MarkerScript();
+    // The marker is an OP_RETURN and everything after it is a push, so the
+    // output is provably unspendable.
+    BOOST_REQUIRE_EQUAL(script.size(), 1U + 1U + 4U + 1U + 8U + 1U + 32U);
+    BOOST_CHECK_EQUAL(script[0], 0x6aU);
+    BOOST_CHECK_EQUAL(script[1], 4U);
+    BOOST_CHECK_EQUAL(memcmp(script.data() + 2, "APSC", 4), 0);
+
+    // And it reads back as the commit it was.
+    intmodel::RoundCommit back;
+    BOOST_CHECK(intmodel::RoundCommit::DecodeScript(script, back));
+    BOOST_CHECK_EQUAL(back.round_id, 7U);
+    BOOST_CHECK(back.inputs_commitment == commit.inputs_commitment);
+
+    // A script that is not the marker is not read as one.
+    std::vector<unsigned char> other = script;
+    other[1] = 5;
+    BOOST_CHECK(!intmodel::RoundCommit::DecodeScript(other, back));
+    other = script;
+    other.pop_back();
+    BOOST_CHECK(!intmodel::RoundCommit::DecodeScript(other, back));
+
+    // The result's commitment: the weights' root, bound to the inputs.
+    std::vector<unsigned char> root(32);
+    for (size_t i = 0; i < 32; ++i) root[i] = static_cast<unsigned char>(200 + i);
+    const std::vector<unsigned char> res = intmodel::ResultCommitment(commit.inputs_commitment, root);
+    BOOST_CHECK_EQUAL(HexStr(res),
+                      "88fa7253f1ac8640284cfee61258b4c7906d5af83df7edaece41987c701ed8c2");
+    // A result bound to different inputs is a different commitment.
+    std::vector<unsigned char> other_root = root;
+    other_root[0] ^= 1;
+    BOOST_CHECK(intmodel::ResultCommitment(commit.inputs_commitment, other_root) != res);
+}
+
+BOOST_AUTO_TEST_CASE(round_result_hash)
+{
+    // A round's result is a model, not one matrix, so the hash covers the
+    // whole set of trained matrices - in the order they are given, because
+    // the names are in the hash and a reordering has to change it.
+    std::vector<intmodel::RoundMatrix> mats;
+    intmodel::RoundMatrix a;
+    a.name = "layers.0.q";
+    a.rows = 2;
+    a.cols = 3;
+    a.exps = {1, 2};
+    a.q = {1, -2, 3, -4, 5, -6};
+    mats.push_back(a);
+    intmodel::RoundMatrix b;
+    b.name = "lm_head";
+    b.rows = 1;
+    b.cols = 2;
+    b.exps = {-3};
+    b.q = {7, -8};
+    mats.push_back(b);
+    const std::vector<unsigned char> h = intmodel::HashRoundWeights("aperture-int-v1", mats);
+    BOOST_CHECK_EQUAL(HexStr(h),
+                      "9a21e481e050f3cabb8aee0de412ba2b5723a3b298501369f1bae0c37a216cd6");
+
+    // The order matters.
+    std::vector<intmodel::RoundMatrix> swapped = {mats[1], mats[0]};
+    BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v1", swapped) != h);
+    // And so does the profile.
+    BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v0", mats) != h);
+    // And one value.
+    std::vector<intmodel::RoundMatrix> changed = mats;
+    changed[0].q[0] = 2;
+    BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v1", changed) != h);
+}
+
 BOOST_AUTO_TEST_CASE(profiles_are_separate)
 {
     // The two profiles are separate, not variants: the decoder profile has

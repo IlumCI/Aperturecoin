@@ -7,6 +7,7 @@
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
 
+#include <cstring>
 #include <string>
 
 namespace intmodel {
@@ -14,6 +15,9 @@ namespace {
 
 const char* const ROUND_TAG = "ApertureRound/v1";
 const char* const WEIGHTS_TAG = "ApertureWeights/v1";
+const char* const WEIGHTS_ROUND_TAG = "ApertureRoundWeights/v1";
+const char* const COMMIT_TAG = "APSC";
+const char* const RESULT_TAG = "ApertureResult/v1";
 
 void PushU32(std::vector<unsigned char>& out, uint32_t v)
 {
@@ -63,6 +67,85 @@ bool RoundInputs::Valid() const
     return corpus_root.size() == 32 && seed.size() == 32 && incumbent_root.size() == 32 &&
            repetitions > 0 && knobs.lr_q16 > 0 && knobs.beta1_q16 > 0 && knobs.beta2_q16 > 0 &&
            knobs.eps_q16 >= 0 && margin_q16 > 0;
+}
+
+std::vector<unsigned char> RoundCommit::MarkerScript() const
+{
+    std::vector<unsigned char> out;
+    out.push_back(0x6a); // OP_RETURN
+    out.push_back(4);    // a direct push of four bytes
+    out.insert(out.end(), COMMIT_TAG, COMMIT_TAG + 4);
+    out.push_back(8); // a direct push of the round id
+    unsigned char id[8];
+    WriteLE64(id, round_id);
+    out.insert(out.end(), id, id + 8);
+    out.push_back(32); // a direct push of the commitment
+    out.insert(out.end(), inputs_commitment.begin(), inputs_commitment.end());
+    return out;
+}
+
+bool RoundCommit::DecodeScript(const std::vector<unsigned char>& script, RoundCommit& out)
+{
+    // OP_RETURN || push(4) "APSC" || push(8) id || push(32) commitment.
+    if (script.size() != 1 + 1 + 4 + 1 + 8 + 1 + 32) return false;
+    if (script[0] != 0x6a || script[1] != 4) return false;
+    if (memcmp(script.data() + 2, COMMIT_TAG, 4) != 0) return false;
+    if (script[6] != 8 || script[15] != 32) return false;
+    out.round_id = ReadLE64(script.data() + 7);
+    out.inputs_commitment.assign(script.begin() + 16, script.end());
+    return out.Valid();
+}
+
+bool RoundCommit::Valid() const
+{
+    return inputs_commitment.size() == 32;
+}
+
+std::vector<unsigned char> ResultCommitment(const std::vector<unsigned char>& inputs_commitment,
+                                            const std::vector<unsigned char>& result_root)
+{
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, RESULT_TAG, std::char_traits<char>::length(RESULT_TAG));
+    blake3_hasher_update(&h, inputs_commitment.data(), inputs_commitment.size());
+    blake3_hasher_update(&h, result_root.data(), result_root.size());
+    unsigned char out[32];
+    blake3_hasher_finalize(&h, out, 32);
+    return std::vector<unsigned char>(out, out + 32);
+}
+
+std::vector<unsigned char> HashRoundWeights(const std::string& profile,
+                                            const std::vector<RoundMatrix>& matrices)
+{
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, WEIGHTS_ROUND_TAG, std::char_traits<char>::length(WEIGHTS_ROUND_TAG));
+    unsigned char b[8];
+    WriteLE32(b, profile.size());
+    blake3_hasher_update(&h, b, 4);
+    blake3_hasher_update(&h, profile.data(), profile.size());
+    WriteLE32(b, matrices.size());
+    blake3_hasher_update(&h, b, 4);
+    for (const RoundMatrix& m : matrices) {
+        WriteLE32(b, m.name.size());
+        blake3_hasher_update(&h, b, 4);
+        blake3_hasher_update(&h, m.name.data(), m.name.size());
+        WriteLE32(b, m.rows);
+        blake3_hasher_update(&h, b, 4);
+        WriteLE32(b, m.cols);
+        blake3_hasher_update(&h, b, 4);
+        for (int64_t e : m.exps) {
+            WriteLE64(b, static_cast<uint64_t>(e));
+            blake3_hasher_update(&h, b, 8);
+        }
+        for (int8_t v : m.q) {
+            b[0] = static_cast<unsigned char>(v);
+            blake3_hasher_update(&h, b, 1);
+        }
+    }
+    unsigned char out[32];
+    blake3_hasher_finalize(&h, out, 32);
+    return std::vector<unsigned char>(out, out + 32);
 }
 
 std::vector<unsigned char> HashWeights(const std::string& profile,
