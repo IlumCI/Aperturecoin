@@ -508,6 +508,101 @@ Development guidelines
 A few non-style-related recommendations for developers, as well as points to
 pay attention to for reviewers of ApertureCoin Core code.
 
+What language goes where
+------------------------
+
+The chain's own code is C++. That is not a preference, it is a property of
+what the code has to do: the wallet, the script interpreter, the P2P layer, the
+serialization, the validation cache and the coins view are Bitcoin Core's, and
+they are consensus-critical and audited. Reimplementing them in Go or Rust
+would replace a decade of battle-tested code with a fresh one, on a chain whose
+entire claim is that anyone can verify its arithmetic. So:
+
+- **Everything is C++.** Not "the consensus-critical parts" - everything. The
+  model and the integer profile (`src/model/`), the token and credit rules
+  (`src/consensus/`), the proof-of-work kernel (`src/crypto/`, and CUDA under
+  `contrib/gpu-miner/`), the chain's accounting (`src/rpc/`), the market's
+  client tooling (`contrib/aperture-sdk/`) and the research-market
+  orchestration. A second language in a codebase this size costs more in
+  integration, in build system and in reviewer attention than it buys, and the
+  places where a second language would have helped - the treasury's own
+  automation - are not on the chain's critical path.
+
+- **Python is for the things that are not the product.** The test framework
+  (`test/functional/`), the model conversion and quality tooling
+  (`contrib/aperture-model/`), and the lint scripts (which are shell). None of
+  it runs in a node.
+
+  One exception is open: the market's client SDK (`contrib/aperture-sdk/`) is
+  Python today. It is not in the node's trust path, so nothing depends on it,
+  but it is to be ported to C++ and is not to grow in the meantime.
+
+- **The compiler does the type checking, so let it.** The C++ compiler already
+  catches the mistakes that cost the most - a wrong integer width at an
+  interface, a missing conversion - and it catches them at the point of the
+  mistake rather than in a test three days later. What it does not do is
+  *explain* itself well, so the warnings that matter here are turned on
+  deliberately (see "The compiler as a reviewer" below) rather than left at
+  the defaults.
+
+One consequence worth stating, because it is easy to get wrong: the Python
+implementation of the integer profile is **not** the normative one. The C++ in
+`src/model/intmodel.cpp` is; the Python is an independent second
+implementation that has to agree with it on the golden vectors, and a change to
+the profile has to change both and keep them agreeing. Two implementations that
+disagree when one of them is wrong is the point; a reference that the
+implementation is measured against proves only that one author got it right
+twice. See `doc/protocol-model.md`.
+
+The compiler as a reviewer
+-------------------------
+
+The ordinary compiler is a good type checker and a poor explainer. The two
+things it can be made to do that are worth the most here are (1) turn on the
+warnings that catch real mistakes and (2) add the checks it cannot do at all,
+with a diagnostic that says what the rule is and why it exists.
+
+**The warnings.** `-Wconversion` and `-Wsign-conversion` are the ones that
+matter in this codebase, because the profile's values are `int64_t` and its
+fixed point is Q16, so a value above 2^31 is ordinary and a narrowing is a
+silent wrap.
+
+They are not enabled globally, because Bitcoin Core's inherited code is not
+clean under them: `src/prevector.h`, `src/serialize.h`, `src/span.h` and
+`src/coins.h` are where most of the warnings come from, and cleaning up a
+decade of audited code to satisfy a flag is a poor trade. They are meant for
+the *new* code, checked one file at a time:
+
+    g++ -std=c++17 -fsyntax-only -Wconversion -Wsign-conversion \
+        -Isrc -Isrc/univalue/include -Isecp256k1/include -Ileveldb/include \
+        src/model/intmodel.cpp
+
+The count is the point. The profile's own files are close to clean - five
+warnings in `src/model/intmodel.cpp`, one in `src/model/apm.cpp`, one in each
+of the two proof-of-work files - and all of them are in inherited headers
+except one, which is the tokenizer's byte-to-`unsigned char` conversion and is
+benign. A file whose warning count jumps when you add a line is a file whose
+arithmetic has started to hide something. `src/consensus/tx_verify.cpp` shows
+the other case: seventy warnings, nearly all of them in the inherited
+containers, which is exactly why the flag is applied per file and not to the
+build.
+
+**The checks the compiler cannot do.** The integer profile
+(`doc/protocol-model.md`) is the arithmetic every node, miner and GPU kernel
+has to agree on bit for bit. A mistake in it is a consensus split rather than a
+wrong answer on one machine, and the compiler is silent about most of the ways
+it can happen. The check that matters most is that the profile contains no
+floating point: a float's value depends on the machine's libm, so two nodes
+can disagree on it without either being wrong, and the C++ and the Python
+reference used to agree on their golden vectors only because they happened to
+use the same libm. That is a coincidence with an expiry date, and a rule that
+lives in a document is a rule that gets broken.
+
+`test/lint/lint-profile.sh` enforces it, and it is picked up by
+`test/lint/lint-all.sh` like every other lint. Its messages say what the rule
+is and why it exists, because a diagnostic that only says "error" makes the
+reader work out the intent from scratch.
+
 General ApertureCoin Core
 ----------------------
 
