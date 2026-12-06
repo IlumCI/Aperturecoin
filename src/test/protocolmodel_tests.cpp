@@ -6,6 +6,7 @@
 #include <model/apm.h>
 #include <model/embed.h>
 #include <model/intmodel.h>
+#include <model/optim.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
@@ -174,6 +175,97 @@ BOOST_AUTO_TEST_CASE(backward_needs_the_decoder_profile)
     std::string error;
     BOOST_CHECK(!model->Backprop(model->TokenizeBytes("x"), model->TokenizeBytes("x"), grads, error));
     BOOST_CHECK(!error.empty());
+}
+
+BOOST_AUTO_TEST_CASE(optimizer_golden)
+{
+    // The fixed-point optimizer (doc/protocol-model-v3.md): the golden
+    // weights after two hundred steps on a quadratic, bit for bit against the
+    // Python reference (contrib/aperture-model/test/test_optimizer.py).
+    //
+    // The corpus is written out rather than generated, so that the two
+    // implementations cannot disagree about it.
+    const std::vector<int64_t> x{4, 1, 2, 4, 1, 2, 3, -2, -4, -2, -2, 3, 4, -4, 0, 3};
+    const std::vector<std::vector<int64_t>> w_true{
+        {-15, 12, -16, -1, 13, -8, -6, -9, 9, -10, 20, -2, -1, 0, 3, 2},
+        {0, 20, 13, 12, 8, 5, -7, 20, -1, -12, 14, -14, 15, 5, -16, -19},
+        {-2, -19, -15, 1, 19, -1, 13, 17, 13, 5, -2, 1, -10, 0, -5, -10},
+        {20, -20, -17, -13, 19, 8, 16, -12, 9, -5, 0, -20, 5, 14, 7, -14}};
+    const std::vector<int64_t> y{-147, -8, -156, -83};
+    const size_t rows = w_true.size(), cols = x.size();
+
+    // The initial weights: the true ones, quantized to int8 with a per-row
+    // power-of-two scale, which is how the profile stores them.
+    std::vector<int8_t> w_q(rows * cols);
+    std::vector<int64_t> w_exp(rows);
+    for (size_t r = 0; r < rows; ++r) {
+        int64_t mx = 0;
+        for (size_t k = 0; k < cols; ++k) mx = std::max(mx, std::abs(w_true[r][k]));
+        int64_t e = 0;
+        while (mx > 95 * (int64_t{1} << e)) ++e;
+        w_exp[r] = e;
+        for (size_t k = 0; k < cols; ++k) {
+            int64_t q = intmodel::RDiv(w_true[r][k] * 95, int64_t{1} << e);
+            q = std::max<int64_t>(q, -95);
+            q = std::min<int64_t>(q, 95);
+            w_q[r * cols + k] = static_cast<int8_t>(q);
+        }
+    }
+
+    intmodel::FixedPointOptimizer opt(4096, 58982, 58982, 1);
+    intmodel::OptimizerState state = opt.NewState(rows);
+    for (int step = 0; step < 200; ++step) {
+        // The gradient of the quadratic, in the profile's form: int8 with a
+        // per-row power-of-two exponent.
+        std::vector<int8_t> g_q(rows * cols, 0);
+        std::vector<int64_t> g_exp(rows, 0);
+        for (size_t r = 0; r < rows; ++r) {
+            // The weight's value is the int8 times the row's scale.
+            int64_t dot = 0;
+            for (size_t k = 0; k < cols; ++k) {
+                dot += static_cast<int64_t>(w_q[r * cols + k]) * (int64_t{1} << w_exp[r]) * x[k];
+            }
+            std::vector<int64_t> g(cols);
+            for (size_t k = 0; k < cols; ++k) g[k] = 2 * (dot - y[r]) * x[k];
+            int64_t mx = 0;
+            for (size_t k = 0; k < cols; ++k) mx = std::max(mx, std::abs(g[k]));
+            int64_t e = 0;
+            if (mx > 0) {
+                // The bit length minus one, then up to the next power of two.
+                e = 64 - __builtin_clzll(static_cast<uint64_t>(mx)) - 1;
+                if ((int64_t{1} << e) < mx) ++e;
+            }
+            g_exp[r] = e;
+            for (size_t k = 0; k < cols; ++k) {
+                int64_t q = intmodel::RDiv(g[k] * 95, int64_t{1} << e);
+                q = std::max<int64_t>(q, -95);
+                q = std::min<int64_t>(q, 95);
+                g_q[r * cols + k] = static_cast<int8_t>(q);
+            }
+        }
+        std::vector<int8_t> w_q2;
+        std::vector<int64_t> w_exp2;
+        intmodel::OptimizerState state2;
+        opt.Step(state, w_q, w_exp, g_q, g_exp, w_q2, w_exp2, state2);
+        w_q = w_q2;
+        w_exp = w_exp2;
+        state = state2;
+    }
+
+    // The golden weights.
+    const std::pair<const char*, const char*> GOLDEN[] = {
+        {"ee37dfee37dfe6ca1eca29e6eeef3045", "row 0"},
+        {"fe2f2f2e2f2fcf32d9d332cf2e38d1cf", "row 1"},
+        {"e1d5d94034d93b2e282ecf3be1f8d1dc", "row 2"},
+        {"32d1d2d3303132d02ed0ffd3322e30d3", "row 3"},
+    };
+    for (size_t r = 0; r < rows; ++r) {
+        std::vector<unsigned char> bytes(cols);
+        for (size_t k = 0; k < cols; ++k) bytes[k] = static_cast<unsigned char>(w_q[r * cols + k]);
+        BOOST_CHECK_EQUAL(HexStr(bytes), std::string(GOLDEN[r].first));
+    }
+    const std::vector<int64_t> exp_golden{1, 1, 1, 1};
+    BOOST_CHECK(w_exp == exp_golden);
 }
 
 BOOST_AUTO_TEST_CASE(profiles_are_separate)

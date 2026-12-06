@@ -175,7 +175,7 @@ void FixedPointOptimizer::Step(const OptimizerState& in,
         // is relative to m, so that it means the same thing however large
         // the row's gradient is.
         constexpr int k = 16;
-        int64_t r_scaled = RDiv(Shift(V, k), M);
+        int64_t r_scaled = RDiv(V << k, M);
         r_scaled = RDiv(r_scaled * ONE, ONE + m_eps);
         // The gradient arrives as the backward's quantization left it:
         // q * 2^e / 95. The factor of 95 is divided out here, so that the
