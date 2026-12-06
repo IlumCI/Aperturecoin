@@ -16,7 +16,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "aperture-sdk"))
-from aperture_sdk.round import (RoundInputs, RoundCommit, result_commitment,  # noqa: E402
+from aperture_sdk.round import (RoundInputs, RoundCommit, Corpus, result_commitment,  # noqa: E402
                                 hash_round_weights)
 
 # The golden values, from the node's implementation
@@ -98,6 +98,25 @@ class RoundResultTest(unittest.TestCase):
                             hash_round_weights("aperture-int-v1", ROUND_MATRICES))
 
 
+# The corpus: three sequences of token ids.
+CORPUS_SEQUENCES = [[1, 2, 3], [4, 5], [6, 7, 8, 9]]
+GOLDEN_CORPUS_COMMITMENT = "056bd9064954e68dd107afe418d9db2695032e9f5894ad9c3ede8d3833de0a3c"
+
+
+class CorpusTest(unittest.TestCase):
+    def test_commitment(self):
+        self.assertEqual(Corpus(CORPUS_SEQUENCES).commitment().hex(), GOLDEN_CORPUS_COMMITMENT)
+
+    def test_encoding_is_one_reading(self):
+        """Every field is fixed width, so the encoding's length is fixed."""
+        enc = Corpus(CORPUS_SEQUENCES).encode()
+        self.assertEqual(len(enc), 17 + 4 + sum(4 + 4 * len(s) for s in CORPUS_SEQUENCES))
+
+    def test_different_corpus_different_commitment(self):
+        other = Corpus([[1, 2, 3], [4, 6], [6, 7, 8, 9]])
+        self.assertNotEqual(Corpus(CORPUS_SEQUENCES).commitment(), other.commitment())
+
+
 class RoundCommitTest(unittest.TestCase):
     def test_marker(self):
         commit = RoundCommit(7, inputs().commitment())
@@ -130,6 +149,7 @@ if __name__ == "__main__":
         print(repr({"commitment": inputs().commitment().hex(),
                     "marker": RoundCommit(7, inputs().commitment()).marker_script().hex(),
                     "result": result_commitment(inputs().commitment(), GOLDEN_RESULT_ROOT).hex(),
-                    "round_weights": hash_round_weights("aperture-int-v1", ROUND_MATRICES).hex()}))
+                    "round_weights": hash_round_weights("aperture-int-v1", ROUND_MATRICES).hex(),
+                    "corpus": Corpus(CORPUS_SEQUENCES).commitment().hex()}))
     else:
         unittest.main()

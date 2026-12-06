@@ -32,6 +32,9 @@ TAG = b"ApertureRound/v1"
 #: The tag of the commit's marker.
 COMMIT_TAG = b"APSC"
 
+#: The tag of the corpus's canonical encoding.
+CORPUS_TAG = b"ApertureCorpus/v1"
+
 #: The tag of the result's commitment.
 RESULT_TAG = b"ApertureResult/v1"
 
@@ -106,6 +109,43 @@ class RoundInputs:
                     self.corpus_root[:8].hex(), self.seed[:8].hex(), self.incumbent_root[:8].hex(),
                     self.lr_q16, self.beta1_q16, self.beta2_q16, self.eps_q16,
                     self.repetitions, self.margin_q16))
+
+
+class Corpus:
+    """A round's corpus: the sequences the round trains on.
+
+    The corpus is off chain - it is content addressed by its commitment, and
+    a verifier fetches it by that root and checks the hash - so the corpus's
+    canonical encoding is what makes its commitment mean something. It is a
+    list of token sequences, and every field is fixed width, so the encoding
+    has exactly one reading.
+
+    The encoding is "ApertureCorpus/v1" || the count (u32 LE) || for each
+    sequence: the length (u32 LE) || the token ids (u32 LE each).
+    """
+
+    def __init__(self, sequences):
+        self.sequences = [[int(t) for t in s] for s in sequences]
+
+    def encode(self):
+        out = bytearray(CORPUS_TAG)
+        out += struct.pack("<I", len(self.sequences))
+        for s in self.sequences:
+            out += struct.pack("<I", len(s))
+            for t in s:
+                out += struct.pack("<I", t)
+        return bytes(out)
+
+    def commitment(self):
+        """The commitment: BLAKE3 of the canonical encoding."""
+        from blake3 import blake3
+        return blake3(self.encode()).digest()
+
+    def __eq__(self, other):
+        return isinstance(other, Corpus) and self.encode() == other.encode()
+
+    def __repr__(self):
+        return "Corpus(%d sequences)" % len(self.sequences)
 
 
 class RoundCommit:

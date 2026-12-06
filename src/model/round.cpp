@@ -17,6 +17,7 @@ const char* const ROUND_TAG = "ApertureRound/v1";
 const char* const WEIGHTS_TAG = "ApertureWeights/v1";
 const char* const WEIGHTS_ROUND_TAG = "ApertureRoundWeights/v1";
 const char* const COMMIT_TAG = "APSC";
+const char* const CORPUS_TAG = "ApertureCorpus/v1";
 const char* const RESULT_TAG = "ApertureResult/v1";
 
 void PushU32(std::vector<unsigned char>& out, uint32_t v)
@@ -67,6 +68,66 @@ bool RoundInputs::Valid() const
     return corpus_root.size() == 32 && seed.size() == 32 && incumbent_root.size() == 32 &&
            repetitions > 0 && knobs.lr_q16 > 0 && knobs.beta1_q16 > 0 && knobs.beta2_q16 > 0 &&
            knobs.eps_q16 >= 0 && margin_q16 > 0;
+}
+
+std::vector<unsigned char> Corpus::Encode() const
+{
+    std::vector<unsigned char> out;
+    out.insert(out.end(), CORPUS_TAG, CORPUS_TAG + std::char_traits<char>::length(CORPUS_TAG));
+    PushU32(out, static_cast<uint32_t>(sequences.size()));
+    for (const std::vector<uint32_t>& s : sequences) {
+        PushU32(out, static_cast<uint32_t>(s.size()));
+        for (uint32_t id : s) PushU32(out, id);
+    }
+    return out;
+}
+
+std::vector<unsigned char> Corpus::Commitment() const
+{
+    const std::vector<unsigned char> bytes = Encode();
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, bytes.data(), bytes.size());
+    unsigned char out[32];
+    blake3_hasher_finalize(&h, out, 32);
+    return std::vector<unsigned char>(out, out + 32);
+}
+
+bool Corpus::Decode(const std::vector<unsigned char>& encoding, Corpus& out)
+{
+    size_t i = 0;
+    if (encoding.size() < std::char_traits<char>::length(CORPUS_TAG)) return false;
+    if (memcmp(encoding.data(), CORPUS_TAG, std::char_traits<char>::length(CORPUS_TAG)) != 0) return false;
+    i += std::char_traits<char>::length(CORPUS_TAG);
+    if (encoding.size() < i + 4) return false;
+    const uint32_t count = ReadLE32(encoding.data() + i);
+    i += 4;
+    out.sequences.clear();
+    out.sequences.reserve(count);
+    for (uint32_t k = 0; k < count; ++k) {
+        if (encoding.size() < i + 4) return false;
+        const uint32_t len = ReadLE32(encoding.data() + i);
+        i += 4;
+        if (encoding.size() < i + 4ULL * len) return false;
+        std::vector<uint32_t> s(len);
+        for (uint32_t j = 0; j < len; ++j) s[j] = ReadLE32(encoding.data() + i + 4 * j);
+        i += 4ULL * len;
+        out.sequences.push_back(std::move(s));
+    }
+    // Nothing may follow: an encoding with trailing bytes has two readings.
+    return i == encoding.size();
+}
+
+bool Corpus::Valid(uint32_t vocab_size) const
+{
+    if (sequences.empty()) return false;
+    for (const std::vector<uint32_t>& s : sequences) {
+        if (s.empty()) return false;
+        for (uint32_t id : s) {
+            if (id >= vocab_size) return false;
+        }
+    }
+    return true;
 }
 
 std::vector<unsigned char> RoundCommit::MarkerScript() const

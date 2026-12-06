@@ -56,6 +56,34 @@ struct RoundInputs {
 };
 
 /**
+ * A round's corpus: the sequences the round trains on.
+ *
+ * The corpus is off chain - it is content addressed by its commitment, and a
+ * verifier fetches it by that root and checks the hash - so the corpus's
+ * canonical encoding is what makes its commitment mean something. It is a
+ * list of token sequences, and every field is fixed width, so the encoding
+ * has exactly one reading:
+ *
+ *   "ApertureCorpus/v1" || the count (u32 LE) || for each sequence:
+ *   the length (u32 LE) || the token ids (u32 LE each)
+ */
+struct Corpus {
+    std::vector<std::vector<uint32_t>> sequences;
+
+    /** The canonical encoding. */
+    std::vector<unsigned char> Encode() const;
+
+    /** The commitment: BLAKE3("ApertureCorpus/v1" || the canonical encoding). */
+    std::vector<unsigned char> Commitment() const;
+
+    /** Read a canonical encoding. Returns false if it is not one of ours. */
+    static bool Decode(const std::vector<unsigned char>& encoding, Corpus& out);
+
+    /** Whether the corpus is well formed: no empty sequences, no id too large. */
+    bool Valid(uint32_t vocab_size) const;
+};
+
+/**
  * The hash of a round's result: the weights the round produced.
  *
  * BLAKE3("ApertureWeights/v1" || the profile || the rows || the columns ||

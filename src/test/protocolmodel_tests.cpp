@@ -392,6 +392,43 @@ BOOST_AUTO_TEST_CASE(round_commit_marker)
     BOOST_CHECK(intmodel::ResultCommitment(commit.inputs_commitment, other_root) != res);
 }
 
+BOOST_AUTO_TEST_CASE(round_corpus_golden)
+{
+    // A round's corpus: the commitment is what the round's inputs commit to,
+    // so the node and the SDK have to agree on the corpus's encoding - and
+    // on its commitment - byte for byte.
+    intmodel::Corpus corpus;
+    corpus.sequences = {{1, 2, 3}, {4, 5}, {6, 7, 8, 9}};
+    BOOST_CHECK(corpus.Valid(257));
+    BOOST_CHECK_EQUAL(corpus.Encode().size(), 17U + 4U + (4U + 12U) + (4U + 8U) + (4U + 16U));
+    BOOST_CHECK_EQUAL(HexStr(corpus.Commitment()),
+                      "056bd9064954e68dd107afe418d9db2695032e9f5894ad9c3ede8d3833de0a3c");
+
+    // And it reads back as the corpus it was.
+    intmodel::Corpus back;
+    BOOST_CHECK(intmodel::Corpus::Decode(corpus.Encode(), back));
+    BOOST_REQUIRE_EQUAL(back.sequences.size(), 3U);
+    const std::vector<uint32_t> first{1, 2, 3};
+    const std::vector<uint32_t> third{6, 7, 8, 9};
+    BOOST_CHECK(back.sequences[0] == first);
+    BOOST_CHECK(back.sequences[2] == third);
+    BOOST_CHECK(back.Commitment() == corpus.Commitment());
+
+    // Trailing bytes would give the encoding two readings, so they are
+    // refused.
+    std::vector<unsigned char> extra = corpus.Encode();
+    extra.push_back(0);
+    BOOST_CHECK(!intmodel::Corpus::Decode(extra, back));
+
+    // An empty sequence and an id past the vocabulary are refused.
+    intmodel::Corpus bad;
+    bad.sequences = {{}};
+    BOOST_CHECK(!bad.Valid(257));
+    bad.sequences = {{1, 999}};
+    BOOST_CHECK(!bad.Valid(257));
+    BOOST_CHECK(bad.Valid(1000));
+}
+
 BOOST_AUTO_TEST_CASE(round_result_hash)
 {
     // A round's result is a model, not one matrix, so the hash covers the
