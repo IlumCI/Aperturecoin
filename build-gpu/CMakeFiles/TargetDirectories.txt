@@ -1,9 +1,0 @@
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/aperture_blake3.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/aperture_gpu.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/gpu_selftest.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/aperture_gpu_v1.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/aperture_gpu_v1_hostcheck.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/aperture_gpu_v1_selftest.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/aperture-gpu-v1-miner.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/edit_cache.dir
-/home/lummy/Projects/Aperturecoin/build-gpu/CMakeFiles/rebuild_cache.dir

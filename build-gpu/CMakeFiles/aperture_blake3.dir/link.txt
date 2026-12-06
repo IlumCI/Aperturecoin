@@ -1,2 +1,0 @@
-/usr/bin/ar qc libaperture_blake3.a CMakeFiles/aperture_blake3.dir/src/blake3_unit.c.o
-/usr/bin/ranlib libaperture_blake3.a

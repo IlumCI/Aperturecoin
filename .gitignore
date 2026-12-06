@@ -151,3 +151,6 @@ dist/
 *.background.tiff
 configure~
 src/univalue/configure~
+
+# The GPU build directory.
+build-gpu/
