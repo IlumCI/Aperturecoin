@@ -149,7 +149,7 @@ different part of the risk, and each with a reason:
 |---|---|---|
 | **Diligence** | a sampled member must attest by the deadline or lose a fraction of its stake | the verifier's dilemma: without it the 7-member committee is 1-2 members in practice |
 | **Self-bond** | a small, chain-tracked bond, seized for faults consensus proves (equivocation now, a dispute loss later) | the only seizure that is a check on everyone, and small keeps evaluating open to anyone |
-| **Underwriting** | delegated capital, *unique* stake per commitment, earning a share of the evaluator's fees | prices the risk instead of assuming it; gives SCI holders a yield; bounds correlation |
+| **Underwriting** | delegated capital, *unique* stake per commitment, tranched: the evaluator's self-bond is the junior (first loss), the holders' capital the senior; the junior earns the risk premium | prices the risk instead of assuming it; gives SCI holders a yield; the tranche order puts the first loss on whoever made the decisions |
 | **Holdback** | the evaluator's unvested payouts are forfeitable | security that grows with the market's success without more capital |
 
 **The sizing rule** follows from the literature rather than from taste: the
@@ -157,6 +157,14 @@ slash covers the committee's fee (`>= C_K`), the per-epoch settled value is
 at most a third of the vested bond, and the committee is the smallest
 feasible size. The bond's absolute number is therefore set *after* the
 payout rule and the pool limit.
+
+**The numbers (owner, 2026-12-07).** The significance margin is the 5%
+convention (Q16 3277). A round's reward is 90% to the submitter and 10% to
+the committee. A missed attestation costs 10% of the stake. The junior
+tranche earns a 20% risk premium over the senior on its fee share. Each is
+a named constant in `src/research/settlement.h`, so changing one is a
+visible change to a consensus constant rather than a number buried in a
+calculation.
 
 **The counterfactuals** (a design is only as good as what happens when it
 fails):

@@ -213,4 +213,41 @@ BOOST_AUTO_TEST_CASE(silence_is_priced)
     BOOST_CHECK_EQUAL(research::DiligenceSlash(1000, 10000), 1000);
 }
 
+BOOST_AUTO_TEST_CASE(the_junior_takes_the_first_loss)
+{
+    // 7 junior, 93 senior: a slash of 5 falls on the junior, 10 splits, 200 is
+    // capped by the pool.
+    research::TrancheSplit t = research::SplitSlash(7, 93, 5);
+    BOOST_CHECK_EQUAL(t.junior_lost, 5U);
+    BOOST_CHECK_EQUAL(t.senior_lost, 0U);
+    t = research::SplitSlash(7, 93, 10);
+    BOOST_CHECK_EQUAL(t.junior_lost, 7U);
+    BOOST_CHECK_EQUAL(t.senior_lost, 3U);
+    t = research::SplitSlash(7, 93, 200);
+    BOOST_CHECK_EQUAL(t.junior_lost, 7U);
+    BOOST_CHECK_EQUAL(t.senior_lost, 93U);
+    t = research::SplitSlash(7, 93, 0);
+    BOOST_CHECK_EQUAL(t.junior_lost + t.senior_lost, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(the_premium_moves_fees_to_the_junior)
+{
+    // With equal capital the junior takes half the fee plus the premium, and
+    // the split never creates a satoshi.
+    const uint64_t fees = 1000000;
+    research::TrancheFees f = research::SplitFees(fees, 50, 50, 0);
+    BOOST_CHECK_EQUAL(f.junior, fees / 2);
+    BOOST_CHECK_EQUAL(f.junior + f.senior, fees);
+    f = research::SplitFees(fees, 50, 50, 2000);
+    BOOST_CHECK_EQUAL(f.junior, 600000);
+    BOOST_CHECK_EQUAL(f.senior, 400000);
+    // The junior's premium cannot push its share past the whole fee.
+    f = research::SplitFees(fees, 99, 1, 10000);
+    BOOST_CHECK(f.junior <= fees);
+    BOOST_CHECK_EQUAL(f.junior + f.senior, fees);
+    // Less junior capital earns less, premium or not.
+    const research::TrancheFees small = research::SplitFees(fees, 10, 990, 2000);
+    BOOST_CHECK(small.junior < f.junior);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
