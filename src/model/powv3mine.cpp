@@ -57,7 +57,7 @@ bool Solve(CBlock& block, const intmodel::BatchTrace& trace, const Consensus::Pa
     if (r == 0 || ops.empty() || max_tries == 0) return false;
     unsigned char seed_input[112], sigma[32];
     block.SerializeSeedInputV3(seed_input);
-    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+    matmulpow_v2::SeedV3(seed_input, sizeof(seed_input), sigma);
     std::vector<matmulpow_v2::OpInput> inputs;
     for (const intmodel::OpTrace& tr : trace) {
         // The tiles that lie inside the activation's rows: the kernel pads

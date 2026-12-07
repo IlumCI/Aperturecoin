@@ -82,10 +82,15 @@ uint64_t BatchBase(int height, const Consensus::Params& params);
  *
  * `height` is the block's height, which gives the window the batch must be.
  *
+ * `fCheckPanel` is false while the block is still being assembled: the
+ * panel is the ticket's, and the ticket is only searched for once the
+ * block's body is final. The batch's checks do not depend on the ticket, so
+ * they are always made.
+ *
  * Returns an empty string on success, otherwise a reject reason.
  */
 std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Params& params,
-                            const intmodel::IntModel& model);
+                            const intmodel::IntModel& model, bool fCheckPanel);
 
 } // namespace powv3block
 

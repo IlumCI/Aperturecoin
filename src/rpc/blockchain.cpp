@@ -152,6 +152,17 @@ UniValue blockheaderToJSON(const CBlockIndex* tip, const CBlockIndex* blockindex
         v2.pushKV("pow_hash", blockindex->GetBlockHeader().GetPoWHash().GetHex());
         result.pushKV("powv2", v2);
     }
+    if (blockindex->nVersion & CBlockHeader::VERSION_POWV3) {
+        UniValue v3(UniValue::VOBJ);
+        v3.pushKV("spec_root", blockindex->powv3.spec_root.GetHex());
+        v3.pushKV("op", blockindex->powv3.op);
+        v3.pushKV("tile_i", blockindex->powv3.tile_i);
+        v3.pushKV("tile_j", blockindex->powv3.tile_j);
+        v3.pushKV("span_s", blockindex->powv3.span_s);
+        v3.pushKV("panel_bytes", (uint64_t)blockindex->GetPowV3().panel.size());
+        v3.pushKV("pow_hash", blockindex->GetBlockHeader().GetPoWHash().GetHex());
+        result.pushKV("powv3", v3);
+    }
     result.pushKV("bits", strprintf("%08x", blockindex->nBits));
     result.pushKV("difficulty", GetDifficulty(blockindex));
     result.pushKV("chainwork", blockindex->nChainWork.GetHex());

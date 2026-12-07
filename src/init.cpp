@@ -1268,8 +1268,10 @@ bool AppInitParameterInteraction(const ArgsManager& args)
             // The model the chain names: the node checks the loaded model's
             // own commitment against the chain's, and refuses to run if they
             // differ.
-            if (!roundmodel::LoadRoundModel(model_path, cp.powV3WeightsRoot, cp.nPowV3Rank,
-                                            is_regtest && !model_path.empty(), error)) {
+            // No override: the spec names the weights' root, so a node with a
+            // different model would compute a different panel and reject
+            // every block. The chain's root is the one that counts.
+            if (!roundmodel::LoadRoundModel(model_path, cp.powV3WeightsRoot, cp.nPowV3Rank, false, error)) {
                 return InitError(Untranslated("Cannot load the round model: " + error));
             }
             const intmodel::IntModel* model = roundmodel::GetRoundModel();

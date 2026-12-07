@@ -52,6 +52,15 @@ enum class Factor : uint8_t { EL = 0, ER = 1, FL = 2, FR = 3 };
 void Seed(const unsigned char* data, size_t len, unsigned char sigma[32]);
 
 /**
+ * sigma = BLAKE3("ApertureMatMul/v3/seed" || data).
+ *
+ * The v3 proof of work has its own seed tag (doc/pouw-v3.md): the seed
+ * commits to the epoch's spec rather than to the block's requests, and the
+ * two proofs must not share a seed stream.
+ */
+void SeedV3(const unsigned char* data, size_t len, unsigned char sigma[32]);
+
+/**
  * Ternary noise bytes: BLAKE3-XOF("ApertureMatMul/v2/noise" || sigma || op
  * (u16 LE) || factor)[offset .. offset+len), each byte b mapped to (b % 3) - 1.
  * Factor layouts (row-major): E_L rows x r, E_R r x d_in, F_L d_in x r,

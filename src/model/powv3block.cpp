@@ -134,13 +134,15 @@ uint64_t BatchBase(int height, const Consensus::Params& params)
     if (params.powV3CorpusLen == 0 || params.powV3BatchSize == 0) return 0;
     const int64_t offset = static_cast<int64_t>(height) - params.nPowV3Height;
     if (offset < 0) return 0;
-    // The epoch's blocks walk the corpus in order, so the window's base is
-    // the height's offset into the corpus, in batches of the spec's size.
-    const uint64_t batches = static_cast<uint64_t>(offset) / params.powV3BatchSize;
-    return (batches * params.powV3BatchSize) % params.powV3CorpusLen;
+    // The epoch's blocks walk the corpus in order: each block's batch is the
+    // next batch_size sequences, and the walk wraps at the corpus's end. So
+    // the base is the height's offset multiplied by the batch's size - one
+    // window per block, not one window per batch_size blocks.
+    const uint64_t base = (static_cast<uint64_t>(offset) * params.powV3BatchSize) % params.powV3CorpusLen;
+    return base;
 }
 
-std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Params& params, const intmodel::IntModel& model)
+std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Params& params, const intmodel::IntModel& model, bool fCheckPanel)
 {
     const intmodel::PoWSpec spec = SpecFromParams(params);
     if (!spec.Valid()) return "bad-powv3-spec";
@@ -163,6 +165,10 @@ std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Pa
     // And the panel: recomputed from the model's forward pass over the
     // batch, so a miner that never ran the forward pass cannot produce a
     // valid block.
+    // The panel is the ticket's, and the ticket is only searched for once
+    // the block's body is final, so the check is skipped while the block
+    // is still being assembled.
+    if (!fCheckPanel) return "";
     // The rank is the *round* model's rank, not the market's: the v3 proof
     // of work runs on the round's model, and the panel is an activation of
     // that model. Using the market's rank here would size the panel from

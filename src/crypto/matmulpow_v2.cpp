@@ -15,6 +15,7 @@ namespace matmulpow_v2 {
 namespace {
 
 const char SEED_TAG[] = "ApertureMatMul/v2/seed";
+const char SEED_TAG_V3[] = "ApertureMatMul/v3/seed";
 const char NOISE_TAG[] = "ApertureMatMul/v2/noise";
 
 std::mutex g_model_mutex;
@@ -32,6 +33,15 @@ void Seed(const unsigned char* data, size_t len, unsigned char sigma[32])
     blake3_hasher h;
     blake3_hasher_init(&h);
     blake3_hasher_update(&h, SEED_TAG, sizeof(SEED_TAG) - 1);
+    blake3_hasher_update(&h, data, len);
+    blake3_hasher_finalize(&h, sigma, 32);
+}
+
+void SeedV3(const unsigned char* data, size_t len, unsigned char sigma[32])
+{
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, SEED_TAG_V3, sizeof(SEED_TAG_V3) - 1);
     blake3_hasher_update(&h, data, len);
     blake3_hasher_finalize(&h, sigma, 32);
 }

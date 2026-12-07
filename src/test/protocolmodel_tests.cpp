@@ -10,6 +10,7 @@
 #include <model/intmodel.h>
 #include <model/optim.h>
 #include <model/powv3.h>
+#include <consensus/params.h>
 #include <model/powv3block.h>
 #include <model/round.h>
 #include <test/util/setup_common.h>
@@ -1159,6 +1160,28 @@ BOOST_AUTO_TEST_CASE(powv3_batch_is_the_corpus_and_the_window)
     BOOST_CHECK_EQUAL(intmodel::PoWBatchWindow(7, 2, corpus.sequences.size())[1], 0U);
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_window_walks_the_corpus)
+{
+    // The epoch's blocks walk the corpus in order: each block's batch is
+    // the next batch_size sequences, and the walk wraps at the corpus's
+    // end. So two consecutive blocks do not mine over the same data.
+    Consensus::Params params;
+    params.nPowV3Height = 100;
+    params.powV3CorpusLen = 8;
+    params.powV3BatchSize = 2;
+
+    // The block at the activation height takes the first window.
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(100, params), 0U);
+    // The next one takes the next window, not the same one.
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(101, params), 2U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(102, params), 4U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(103, params), 6U);
+    // And the walk wraps at the corpus's end.
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(104, params), 0U);
+    // A height before the activation has no window.
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(99, params), 0U);
+}
+
 BOOST_AUTO_TEST_CASE(powv3_panel_mismatch_is_refused)
 {
     // The anti-Pearl check: the panel the block carries has to be the one
@@ -1251,6 +1274,64 @@ BOOST_AUTO_TEST_CASE(powv3_exact_rows_leaves_the_padding_out)
                                    });
     BOOST_CHECK_EQUAL(exact, 1U);
     BOOST_CHECK_EQUAL(all, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(powv3_the_ticket_is_the_round_models)
+{
+    // The v3 ticket is over the *round's* model, not the market's: the
+    // panel is an activation of the round's model on the batch, so the
+    // ticket has to be over the round model's weights.
+    //
+    // The test checks the two registries are separate and that the round's
+    // ops are the round model's.
+    const auto round_model = TinyDecoderModel();
+    matmulpow_v2::SetRoundModel(round_model->Ops(), 8);
+    BOOST_REQUIRE(matmulpow_v2::HasRoundModel());
+    BOOST_CHECK_EQUAL(matmulpow_v2::GetRoundOps().size(), round_model->Ops().size());
+    BOOST_CHECK_EQUAL(matmulpow_v2::GetRoundRank(), 8U);
+    // And the round's ops are not the market's: the two models are
+    // different, so the ticket would be over different weights.
+    const auto market_model = TinyModel();
+    matmulpow_v2::SetModel(market_model->Ops(), 8);
+    BOOST_REQUIRE(matmulpow_v2::HasModel());
+    BOOST_CHECK(matmulpow_v2::GetOps().size() != matmulpow_v2::GetRoundOps().size() ||
+               matmulpow_v2::GetOps().data() != matmulpow_v2::GetRoundOps().data());
+}
+
+BOOST_AUTO_TEST_CASE(powv3_the_spec_of_the_chain)
+{
+    // The spec is a chain parameter, so every node computes the same
+    // commitment from the same parameters - the weights' root comes from
+    // the chain's, not from the node's own copy of the model.
+    Consensus::Params params;
+    params.powV3CorpusRoot = "a08e92ca61d8e87caa408572908a859e6afeed9593d6dd8ab3a3914a74b4336c";
+    params.powV3WeightsRoot = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6";
+    params.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
+    params.powV3CorpusLen = 8;
+    params.powV3BatchSize = 2;
+    params.powV3LrQ16 = 4096;
+    params.powV3Beta1Q16 = 58982;
+    params.powV3Beta2Q16 = 58982;
+    params.powV3EpsQ16 = 1;
+
+    const intmodel::PoWSpec spec = powv3block::SpecFromParams(params);
+    BOOST_REQUIRE(spec.Valid());
+    BOOST_CHECK_EQUAL(HexStr(spec.Commitment()),
+                      "73124750697eee8238070b9b4793606e93105d36edd2bf26344855104ac7e54c");
+    // The encoding, so the SDK's counterpart can be checked against it: the
+    // tag, the three roots, the corpus's length, the batch's size and the
+    // four optimizer's constants.
+    BOOST_CHECK_EQUAL(HexStr(spec.Encode()),
+                      "4170657274757265506f57537065632f7631"
+                      "a08e92ca61d8e87caa408572908a859e6afeed9593d6dd8ab3a3914a74b4336c"
+                      "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6"
+                      "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee"
+                      "0800000000000000"
+                      "02000000"
+                      "0010000000000000"
+                      "66e6000000000000"
+                      "66e6000000000000"
+                      "0100000000000000");
 }
 
 BOOST_AUTO_TEST_CASE(fraud_proofs)

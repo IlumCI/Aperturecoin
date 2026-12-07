@@ -130,7 +130,13 @@ bool FillPowV3Body(CBlock& block, int height, intmodel::BatchTrace& trace, std::
     // over and the panel cut from.
     if (!intmodel::PoWBatchTrace(*model, batch, trace, error)) return false;
     // The batch goes into the coinbase, and the header names the spec.
+    // The old batch is removed first: the body is filled again by the
+    // generateblock RPC, and two batches in one block would be refused.
     CMutableTransaction cb{*block.vtx.at(0)};
+    intmodel::PoWBatch old;
+    cb.vout.erase(std::remove_if(cb.vout.begin(), cb.vout.end(),
+                                 [&](const CTxOut& o) { return powv3block::ParseBatchScript(o.scriptPubKey, old); }),
+                  cb.vout.end());
     cb.vout.emplace_back(0, powv3block::MakeBatchScript(batch));
     block.vtx[0] = MakeTransactionRef(std::move(cb));
     block.powv3.spec_root = uint256(powv3block::SpecCommitment(params));

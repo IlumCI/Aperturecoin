@@ -9,10 +9,12 @@
 #include <stdexcept>
 
 PowV2Loader g_powv2_loader{nullptr};
+PowV3Loader g_powv3_loader{nullptr};
 
 // Panels are trimmed under cs_main, but headers are also read without it
 // (getblockheader, REST); this lock orders those accesses.
 static std::mutex g_powv2_panel_mutex;
+static std::mutex g_powv3_panel_mutex;
 
 bool CBlockIndex::IsPowV2PanelTrimmed() const
 {
@@ -37,6 +39,33 @@ PowV2Proof CBlockIndex::GetPowV2() const
     PowV2Proof stored;
     if (!g_powv2_loader || !g_powv2_loader(GetBlockHash(), stored) || stored.panel.empty()) {
         throw std::runtime_error("cannot read the ApertureMatMul v2 panel of block " + GetBlockHash().GetHex() + " from the block index database");
+    }
+    return stored;
+}
+
+bool CBlockIndex::IsPowV3PanelTrimmed() const
+{
+    if (!(nVersion & CBlockHeader::VERSION_POWV3)) return false;
+    std::lock_guard<std::mutex> lock(g_powv3_panel_mutex);
+    return powv3.panel.empty();
+}
+
+void CBlockIndex::TrimPowV3Panel()
+{
+    if (!(nVersion & CBlockHeader::VERSION_POWV3)) return;
+    std::lock_guard<std::mutex> lock(g_powv3_panel_mutex);
+    std::vector<int8_t>().swap(powv3.panel);
+}
+
+PowV3Proof CBlockIndex::GetPowV3() const
+{
+    {
+        std::lock_guard<std::mutex> lock(g_powv3_panel_mutex);
+        if (!(nVersion & CBlockHeader::VERSION_POWV3) || !powv3.panel.empty()) return powv3;
+    }
+    PowV3Proof stored;
+    if (!g_powv3_loader || !g_powv3_loader(GetBlockHash(), stored) || stored.panel.empty()) {
+        throw std::runtime_error("cannot read the ApertureMatMul v3 panel of block " + GetBlockHash().GetHex() + " from the block index database");
     }
     return stored;
 }

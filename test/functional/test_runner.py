@@ -231,6 +231,7 @@ BASE_SCRIPTS = [
     'feature_research_round.py',
     'feature_batch_auction.py',
     'feature_pouw_v2.py',
+    'feature_pouw_v3.py',
     'feature_matmulpow.py',
     'feature_embed_gateway.py',
     'feature_pouw_v2_tokens.py',

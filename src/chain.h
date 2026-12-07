@@ -184,6 +184,11 @@ public:
     //! the entry is in the block index database, and read back on demand by
     //! GetPowV2() / GetBlockHeader(). Use those instead of reading powv2.panel.
     PowV2Proof powv2;
+    //! ApertureMatMul v3 header extension (empty unless nVersion has
+    //! VERSION_POWV3). The r x r panel is dropped from memory once the entry
+    //! is in the block index database, and read back on demand by
+    //! GetPowV3() / GetBlockHeader().
+    PowV3Proof powv3;
 
     //! (memory only) Sequential id assigned to distinguish order in which blocks are received.
     int32_t nSequenceId{0};
@@ -201,7 +206,8 @@ public:
           nTime{block.nTime},
           nBits{block.nBits},
           nNonce{block.nNonce},
-          powv2{block.powv2}
+          powv2{block.powv2},
+          powv3{block.powv3}
     {
     }
 
@@ -232,6 +238,15 @@ public:
     //! The complete v2 header extension, read from the block index database if trimmed.
     PowV2Proof GetPowV2() const;
 
+    //! Whether the v3 panel has been dropped from memory (see powv3).
+    bool IsPowV3PanelTrimmed() const;
+
+    //! Drop the v3 panel from memory. Only valid once the entry is on disk.
+    void TrimPowV3Panel();
+
+    //! The complete v3 header extension, read from the block index database if trimmed.
+    PowV3Proof GetPowV3() const;
+
     CBlockHeader GetBlockHeader() const
     {
         CBlockHeader block;
@@ -243,6 +258,7 @@ public:
         block.nBits          = nBits;
         block.nNonce         = nNonce;
         block.powv2          = GetPowV2();
+        block.powv3          = GetPowV3();
         return block;
     }
 
@@ -339,6 +355,10 @@ int64_t GetBlockProofEquivalentTime(const CBlockIndex& to, const CBlockIndex& fr
  */
 using PowV2Loader = bool (*)(const uint256& hash, PowV2Proof& out);
 extern PowV2Loader g_powv2_loader;
+//! The v3 proof's panel is dropped from memory and read back on demand, so
+//! the block index database has to be able to serve it.
+using PowV3Loader = bool (*)(const uint256& hash, PowV3Proof& out);
+extern PowV3Loader g_powv3_loader;
 
 /** Find the forking point between two chain tips. */
 const CBlockIndex* LastCommonAncestor(const CBlockIndex* pa, const CBlockIndex* pb);
@@ -358,6 +378,7 @@ public:
         hashPrev = (pprev ? pprev->GetBlockHash() : uint256());
         // A trimmed entry must be written back with its panel.
         if (pindex->IsPowV2PanelTrimmed()) powv2 = pindex->GetPowV2();
+        if (pindex->IsPowV3PanelTrimmed()) powv3 = pindex->GetPowV3();
     }
 
     SERIALIZE_METHODS(CDiskBlockIndex, obj)
@@ -380,6 +401,7 @@ public:
         READWRITE(obj.nBits);
         READWRITE(obj.nNonce);
         if (obj.nVersion & CBlockHeader::VERSION_POWV2) READWRITE(obj.powv2);
+        if (obj.nVersion & CBlockHeader::VERSION_POWV3) READWRITE(obj.powv3);
     }
 
     uint256 GetBlockHash() const
@@ -392,6 +414,7 @@ public:
         block.nBits           = nBits;
         block.nNonce          = nNonce;
         block.powv2           = powv2;
+        block.powv3           = powv3;
         return block.GetHash();
     }
 

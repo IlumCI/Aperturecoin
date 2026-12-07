@@ -606,8 +606,9 @@ class CTransaction:
 
 class CBlockHeader:
     __slots__ = ("hash", "hashMerkleRoot", "hashPrevBlock", "nBits", "nNonce",
-                 "nTime", "nVersion", "sha256", "powhash256", "powv2")
+                 "nTime", "nVersion", "sha256", "powhash256", "powv2", "powv3")
     VERSION_POWV2 = 1 << 8
+    VERSION_POWV3 = 1 << 9
 
     def __init__(self, header=None):
         if header is None:
@@ -620,6 +621,7 @@ class CBlockHeader:
             self.nBits = header.nBits
             self.nNonce = header.nNonce
             self.powv2 = header.powv2
+            self.powv3 = header.powv3
             self.sha256 = header.sha256
             self.hash = header.hash
             self.powhash256 = header.powhash256
@@ -633,6 +635,7 @@ class CBlockHeader:
         self.nBits = 0
         self.nNonce = 0
         self.powv2 = b""
+        self.powv3 = b""
         self.sha256 = None
         self.hash = None
         self.powhash256 = None
@@ -645,11 +648,17 @@ class CBlockHeader:
         self.nBits = struct.unpack("<I", f.read(4))[0]
         self.nNonce = struct.unpack("<I", f.read(4))[0]
         self.powv2 = b""
+        self.powv3 = b""
         if self.nVersion & self.VERSION_POWV2:
             # ApertureMatMul v2 extension kept as raw bytes: batch_root, op, i, j, s, panel
             fixed = f.read(40)
             n = deser_compact_size(f)
             self.powv2 = fixed + ser_compact_size(n) + f.read(n)
+        if self.nVersion & self.VERSION_POWV3:
+            # ApertureMatMul v3 extension kept as raw bytes: spec_root, op, i, j, s, panel
+            fixed = f.read(40)
+            n = deser_compact_size(f)
+            self.powv3 = fixed + ser_compact_size(n) + f.read(n)
         self.sha256 = None
         self.hash = None
         self.powhash256 = None
@@ -664,6 +673,8 @@ class CBlockHeader:
         r += struct.pack("<I", self.nNonce)
         if self.nVersion & self.VERSION_POWV2:
             r += self.powv2
+        if self.nVersion & self.VERSION_POWV3:
+            r += self.powv3
         return r
 
     def calc_sha256(self):
@@ -678,6 +689,8 @@ class CBlockHeader:
             self.powhash256 = uint256_from_str(getPoWHash(r)) if not self.nVersion & self.VERSION_POWV2 else None
             if self.nVersion & self.VERSION_POWV2:
                 r += self.powv2
+            if self.nVersion & self.VERSION_POWV3:
+                r += self.powv3
             self.sha256 = uint256_from_str(hash256(r))
             self.hash = encode(hash256(r)[::-1], 'hex_codec').decode('ascii')
 

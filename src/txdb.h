@@ -107,6 +107,7 @@ public:
     bool ReadFlag(const std::string &name, bool &fValue);
     //! The stored v2 header extension of a block index entry.
     bool ReadPowV2(const uint256& hash, PowV2Proof& out);
+    bool ReadPowV3(const uint256& hash, PowV3Proof& out);
     bool LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex);
 };
 

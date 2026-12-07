@@ -209,6 +209,7 @@ struct PowV2LoaderRegistration {
     PowV2LoaderRegistration()
     {
         g_powv2_loader = [](const uint256& hash, PowV2Proof& out) { return pblocktree && pblocktree->ReadPowV2(hash, out); };
+    g_powv3_loader = [](const uint256& hash, PowV3Proof& out) { return pblocktree && pblocktree->ReadPowV3(hash, out); };
     }
 } g_powv2_loader_registration;
 } // namespace
@@ -2488,7 +2489,10 @@ bool CChainState::FlushStateToDisk(
                     return AbortNode(state, "Failed to write to block index database");
                 }
                 // The v2 panels are on disk now; keep only the small fields in memory.
-                for (CBlockIndex* pindex : written) pindex->TrimPowV2Panel();
+                for (CBlockIndex* pindex : written) {
+                    pindex->TrimPowV2Panel();
+                    pindex->TrimPowV3Panel();
+                }
             }
             // Finally remove any pruned files
             if (fFlushForPrune) {
@@ -3674,7 +3678,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
+static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool fCheckTicket)
 {
     const int nHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
 
@@ -3741,7 +3745,9 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         if (!model) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "powv3-no-model", "the round's model is not loaded");
         }
-        const std::string reject = powv3block::CheckBlockPowV3(block, nHeight, consensusParams, *model);
+        // The panel is the ticket's, so it is only checked once the ticket
+        // exists: a block that is still being assembled has no ticket yet.
+        const std::string reject = powv3block::CheckBlockPowV3(block, nHeight, consensusParams, *model, fCheckTicket);
         if (!reject.empty()) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reject, "invalid proof of work batch or panel");
         }
@@ -3982,7 +3988,7 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     }
 
     if (!CheckBlock(block, state, chainparams.GetConsensus()) ||
-        !ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindex->pprev)) {
+        !ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindex->pprev, true)) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
             setDirtyBlockIndex.insert(pindex);
@@ -4066,7 +4072,7 @@ bool TestBlockValidity(BlockValidationState& state, const CChainParams& chainpar
         return error("%s: Consensus::ContextualCheckBlockHeader: %s", __func__, state.ToString());
     if (!CheckBlock(block, state, chainparams.GetConsensus(), fCheckPOW, fCheckMerkleRoot))
         return error("%s: Consensus::CheckBlock: %s", __func__, state.ToString());
-    if (!ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindexPrev))
+    if (!ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindexPrev, fCheckPOW))
         return error("%s: Consensus::ContextualCheckBlock: %s", __func__, state.ToString());
     if (!::ChainstateActive().ConnectBlock(block, state, &indexDummy, viewNew, chainparams, true))
         return false;

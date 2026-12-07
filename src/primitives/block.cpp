@@ -95,7 +95,7 @@ uint256 CBlockHeader::GetUncachedPoWHash(unsigned int dim) const
         if (!matmulpow_v2::HasRoundModel() || powv3.op >= ops.size() || powv3.panel.size() != r * r) return pow_hash;
         unsigned char seed_input[112], sigma[32];
         SerializeSeedInputV3(seed_input);
-        matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+        matmulpow_v2::SeedV3(seed_input, sizeof(seed_input), sigma);
         matmulpow_v2::Ticket t;
         t.op = powv3.op;
         t.i = powv3.tile_i;
