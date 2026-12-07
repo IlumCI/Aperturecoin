@@ -179,6 +179,61 @@ BOOST_AUTO_TEST_CASE(backward_needs_the_decoder_profile)
     BOOST_CHECK(!error.empty());
 }
 
+BOOST_AUTO_TEST_CASE(round_panel)
+{
+    // The proof of work's panel has to be recomputed from the round's
+    // forward pass, or the panel is only the miner's word for what the
+    // activation was - and a miner that never ran the forward pass can
+    // claim any panel it likes.
+    //
+    // The test runs the proof of work's own search over the round's
+    // activations and checks that the panel it produces is the one the
+    // round's forward pass gives.
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+    auto model_ptr = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(model_ptr->Load(image, error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(model_ptr), error));
+
+    const std::vector<uint32_t> ids{5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    const unsigned int r = 8;
+
+    // The round's forward pass, with every weight matmul's input reported.
+    std::vector<intmodel::OpTrace> trace;
+    std::vector<int64_t> x = model.Tokens(ids);
+    for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) {
+        model.Layer(l, x, ids.size(), &trace);
+    }
+    BOOST_REQUIRE(!trace.empty());
+
+    // The proof of work's search, over the round's activations.
+    std::vector<matmulpow_v2::OpInput> inputs;
+    for (const intmodel::OpTrace& tr : trace) {
+        inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
+    }
+    unsigned char sigma[32];
+    const unsigned char seed_input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+    unsigned char target[32];
+    std::memset(target, 0xff, 32); // every ticket passes, so the search is quick
+    matmulpow_v2::SearchHit hit;
+    uint64_t tickets = 0;
+    BOOST_REQUIRE(matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, model.Ops(), inputs, target, hit, tickets));
+    BOOST_REQUIRE(!hit.panel.empty());
+
+    // And the panel, recomputed from the round's forward pass, is the same.
+    std::vector<int8_t> recomputed;
+    BOOST_REQUIRE(intmodel::RoundPanel(model, ids, hit.ticket.op, hit.ticket.i, hit.ticket.s, r, recomputed));
+    BOOST_REQUIRE_EQUAL(recomputed.size(), hit.panel.size());
+    BOOST_CHECK(recomputed == hit.panel);
+
+    // A panel that is not the activation's block is not the panel.
+    std::vector<int8_t> wrong = recomputed;
+    wrong[0] = static_cast<int8_t>(wrong[0] + 1);
+    BOOST_CHECK(!(wrong == hit.panel));
+}
+
 BOOST_AUTO_TEST_CASE(round_reexecution)
 {
     // A round's re-execution (doc/research-market.md, "The round's own

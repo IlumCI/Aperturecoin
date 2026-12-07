@@ -246,6 +246,27 @@ std::vector<unsigned char> ResultCommitment(const std::vector<unsigned char>& in
 bool RunRound(IntModel& model, const Corpus& corpus, const RoundKnobs& knobs, uint32_t repetitions,
               std::vector<RoundMatrix>& out, std::string& error);
 
+/**
+ * The proof of work's panel, recomputed from the round's forward pass.
+ *
+ * The panel is the r-by-r block of the activation that the ticket's
+ * weight matmul consumed. A node that checks a block's ticket against the
+ * *claimed* panel is checking nothing: the panel is the miner's word for
+ * what the activation was, and a miner that never ran the forward pass can
+ * claim any panel it likes. So the panel has to be recomputed from the
+ * spec - the model, the batch, the knobs and the seed - and compared.
+ *
+ * This is what makes the miner's work the training rather than a claim
+ * about it: a Pearl-style miner cannot produce a valid panel for a spec,
+ * because the panel it would need is an activation panel of that model on
+ * that corpus (doc/pouw-v3.md, "Mining").
+ *
+ * The panel is the block of the activation at the ticket's tile row and
+ * span, r by r, exactly as the miner fills it.
+ */
+bool RoundPanel(const IntModel& model, const std::vector<uint32_t>& ids, uint16_t op,
+                uint32_t tile_i, uint32_t span_s, unsigned int r, std::vector<int8_t>& panel);
+
 } // namespace intmodel
 
 #endif // BITCOIN_MODEL_ROUND_H

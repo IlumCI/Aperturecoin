@@ -441,4 +441,37 @@ bool RunRound(IntModel& model, const Corpus& corpus, const RoundKnobs& knobs, ui
     return true;
 }
 
+bool RoundPanel(const IntModel& model, const std::vector<uint32_t>& ids, uint16_t op,
+                uint32_t tile_i, uint32_t span_s, unsigned int r, std::vector<int8_t>& panel)
+{
+    panel.clear();
+    if (r == 0) return false;
+    // The forward pass, with every weight matmul's input reported. The
+    // trace's op is the op's index in the model's list, which is the index
+    // the proof of work's ticket names.
+    std::vector<OpTrace> trace;
+    std::vector<int64_t> x = model.Tokens(ids);
+    const size_t T = ids.size();
+    for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) {
+        model.Layer(l, x, T, &trace);
+    }
+    const OpTrace* found = nullptr;
+    for (const OpTrace& tr : trace) {
+        if (tr.op == op) {
+            found = &tr;
+            break;
+        }
+    }
+    if (!found) return false;
+    if (static_cast<uint64_t>(tile_i) * r + r > found->rows) return false;
+    if (static_cast<uint64_t>(span_s) * r + r > found->d_in) return false;
+    panel.assign(static_cast<size_t>(r) * r, 0);
+    for (unsigned int i = 0; i < r; ++i) {
+        const size_t row = static_cast<size_t>(tile_i) * r + i;
+        std::memcpy(panel.data() + i * r,
+                    found->q.data() + row * found->d_in + static_cast<size_t>(span_s) * r, r);
+    }
+    return true;
+}
+
 } // namespace intmodel
