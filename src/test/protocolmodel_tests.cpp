@@ -241,8 +241,10 @@ BOOST_AUTO_TEST_CASE(round_reexecution)
     }
     BOOST_CHECK(moved);
 
-    // The result's hash: the same on a second run from the same incumbent.
+    // The result's hash: the same on a second run from the same incumbent,
+    // and the same as the Python's (contrib/aperture-model/test/test_roundrun.py).
     const std::vector<unsigned char> root = intmodel::HashRoundWeights(model.Config().profile, after);
+    BOOST_CHECK_EQUAL(HexStr(root), std::string("750c6c8981e779a5b254cc92c9a9ed0ddbb1df362ee0565b61a0c30b914cf48c"));
 
     const std::vector<unsigned char> image2 = intmodel::BuildTinyDecoderModel(1);
     auto model2_ptr = std::make_unique<apm::Model>();

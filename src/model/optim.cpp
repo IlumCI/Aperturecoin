@@ -88,9 +88,13 @@ void FixedPointOptimizer::Step(const OptimizerState& in,
 {
     const size_t rows = in.m_mant.size();
     const size_t cols = rows ? w_q.size() / rows : 0;
-    out.m_mant.assign(rows, 0);
-    out.m_exp.assign(rows, 0);
-    out.v.assign(rows, 0);
+    // The state is read from `in` and written to `out`, and the two may be
+    // the same object: a caller that keeps one state and passes it for both
+    // is the natural thing to do, and the moments have to survive it. So
+    // the outputs are built aside and copied over at the end.
+    std::vector<int64_t> m_mant_out(rows, 0);
+    std::vector<int64_t> m_exp_out(rows, 0);
+    std::vector<int64_t> v_out(rows, 0);
     w_q_out.assign(rows * cols, 0);
     w_exp_out.assign(rows, 0);
 
@@ -178,9 +182,9 @@ void FixedPointOptimizer::Step(const OptimizerState& in,
 
         if (rms == 0 || s_mant_root == 0) {
             // Nothing to move, or nothing to move it with.
-            out.m_mant[r] = m_new;
-            out.m_exp[r] = e;
-            out.v[r] = v;
+            m_mant_out[r] = m_new;
+            m_exp_out[r] = e;
+            v_out[r] = v;
             for (size_t k = 0; k < cols; ++k) {
                 const int64_t c = w_q[r * cols + k];
                 w_q_out[r * cols + k] = static_cast<int8_t>(std::max<int64_t>(std::min<int64_t>(c, QMAX), -QMAX));
@@ -244,10 +248,14 @@ void FixedPointOptimizer::Step(const OptimizerState& in,
         }
         w_exp_out[r] = ne;
 
-        out.m_mant[r] = m_new;
-        out.m_exp[r] = e;
-        out.v[r] = v;
+        m_mant_out[r] = m_new;
+        m_exp_out[r] = e;
+        v_out[r] = v;
     }
+
+    out.m_mant = std::move(m_mant_out);
+    out.m_exp = std::move(m_exp_out);
+    out.v = std::move(v_out);
 }
 
 } // namespace intmodel

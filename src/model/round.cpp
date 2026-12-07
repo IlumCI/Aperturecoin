@@ -293,7 +293,7 @@ bool RunRound(IntModel& model, const Corpus& corpus, const RoundKnobs& knobs, ui
             }
             // The targets: the token that follows each one. The last token
             // is only a target, so its own target is never read.
-            std::vector<uint32_t> targets(seq.begin(), seq.end() - 1);
+            std::vector<uint32_t> targets(seq.begin() + 1, seq.end());
             targets.push_back(0);
 
             std::vector<IntModel::Gradient> grads;
