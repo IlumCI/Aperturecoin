@@ -4,7 +4,7 @@
 
 #include <model/roundmodel.h>
 
-#include <crypto/matmulpow_v2.h>
+#include <crypto/matmulpow_ticket.h>
 
 #include <util/strencodings.h>
 
@@ -36,12 +36,12 @@ bool LoadRoundModel(const std::string& path, const std::string& expected_weights
     }
     auto model = std::make_unique<intmodel::IntModel>();
     if (!model->Init(std::move(apm_model), error)) return false;
-    const std::vector<matmulpow_v2::Op> ops = model->Ops();
+    const std::vector<matmulpow_ticket::Op> ops = model->Ops();
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_model = std::move(model);
     }
-    matmulpow_v2::SetRoundModel(ops, rank);
+    matmulpow_ticket::SetModel(ops, rank);
     return true;
 }
 
@@ -51,7 +51,7 @@ void UnloadRoundModel()
         std::lock_guard<std::mutex> lock(g_mutex);
         g_model.reset();
     }
-    matmulpow_v2::SetRoundModel({}, 0);
+    matmulpow_ticket::SetModel({}, 0);
 }
 
 const intmodel::IntModel* GetRoundModel()

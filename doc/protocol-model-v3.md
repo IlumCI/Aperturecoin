@@ -13,29 +13,19 @@ Python in `contrib/aperture-model/` is an independent second implementation
 that has to agree with it on the golden vectors. The node runs neither Python:
 the model, the token rules and the proof-of-work are all C++ (CUDA for the
 device kernel), so the profile's normative form is the one every node
-executes. See `doc/protocol-model.md` for why the reference implementation is
-not the definition.
+executes. The reference implementation is not the definition: it exists so
+that the two disagree if either is wrong.
 
-Why a new profile
------------------
+Why this profile
+----------------
 
-The v0 profile is forward-only: it embeds a token sequence and returns a
-direction vector. That is enough to make the proof-of-work *useful* — the
-work is a real forward pass over real activations — but it is not enough to
-make the chain *improve*, because improving a model needs a backward pass and
-a weight update, and the chain's rounds are supposed to produce those.
+The profile has per-tensor activation scales and power-of-two weight scales.
+Each choice is forced by something outside the profile's own convenience:
 
-So v3 changes the profile in three ways, and each change is forced by
-something outside the profile's own convenience:
-
-1. **The model is a decoder, not an embedder.** The research market's
-   graders judge text (`doc/research-market.md`), and the rounds train a
-   language model. A direction vector cannot be graded and cannot be trained.
-   The v0 model is *already* a decoder-only transformer — Qwen3-Embedding is a
-   causal decoder with last-token pooling — so the architecture is not
-   changing; only the head is. The `.apm` gains a `pooling` field that
-   distinguishes `"last_token"` (v0) from `"decoder"` (v3), and the arch
-   string distinguishes the model families.
+1. **The model is a decoder.** The research market's graders judge text
+   (`doc/research-market.md`), and the rounds train a language model, so the
+   model has a decoder head and a backward pass. The `.apm`'s `pooling` field
+   says `"decoder"`.
 
 2. **Weight scales are powers of two.** Requantizing every weight scale to
    its nearest power of two makes CUTLASS and Triton agree **bitwise** at
@@ -47,9 +37,9 @@ something outside the profile's own convenience:
    blind to the entire fault class. The profile therefore constrains weight
    scales to powers of two.
 
-3. **Activation scales are per tensor, not per group.** The v0 profile
-   quantizes activations per group of 256 input channels
-   (`src/model/intmodel.cpp`, `GROUP = 256`). That is the wrong convention for
+3. **Activation scales are per tensor, not per group.** Quantizing
+   activations per group of 256 input channels
+   (`src/model/intmodel.cpp`, `GROUP = 256`) is the wrong convention for
    reproducibility: the published int8 W8A8 training recipe uses per-channel
    weight scales with per-tensor activation scales (arXiv:2609.17380), and
    per-group activation scales would break the dispatch-invariance property.
@@ -64,31 +54,33 @@ something outside the profile's own convenience:
    over the whole input row. So the result does not depend on how the matmul
    was dispatched, which is the property the change is for.
 
-Everything else is carried over unchanged from
-`doc/protocol-model.md`: the Q16 fixed-point activations, the `rdiv` rounding
-rule, the int8 weights with `|w| <= 95`, the integer `exp`, and the exactness
+The rest of the profile is: Q16 fixed-point activations, the `rdiv` rounding
+rule, int8 weights with `|w| <= 95`, the integer `exp`, and the exactness
 requirement that every implementation agree bit for bit.
 
-The .apm changes
-----------------
+The .apm format
+---------------
 
-The file format is unchanged (`doc/protocol-model.md`, "The .apm format"):
-`"APMODEL1" | u32 header_len | canonical JSON header | pad64 | tensors`.
+One canonical file per model (`contrib/aperture-model/aperture_model/apm.py`):
 
-The **header** gains two fields.
+```
+"APMODEL1" | u32 header_len | canonical JSON header | pad64 | tensors (each pad64)
+```
 
-| Field | v0 | v3 |
-|---|---|---|
-| `arch` | `"qwen3-embedding"` | `"qwen3-decoder"` |
-| `pooling` | `"last_token"` | `"decoder"` |
-| `profile` | `"aperture-int-v0"` | `"aperture-int-v1"` |
+The header holds the architecture config, `tokenizer_blake3`, and a tensor
+table of `[name, dtype, shape, offset, nbytes]`. The dtypes are int8, int32
+and int64, all little-endian.
 
-The **tensor table** is unchanged in shape, but under the v3 profile two
-conventions apply to the tensors it names:
+- `weights_root` = BLAKE3 of the file.
+- `model_id` = `BLAKE3("ApertureModel/v0" || weights_root)`.
 
-- **Weight scales are powers of two.** The v0 profile stores a per-tensor
-  `*.s` scale as a Q30 multiplier (the scale times `2^30`). Under v3, the
-  multiplier is a power of two and the stored value is its **exponent**:
+A node checks its model file against `weights_root` once at startup.
+
+Under this profile two conventions apply to the tensors the header names:
+
+- **Weight scales are powers of two.** The scale is stored as a Q30
+  multiplier (the scale times `2^30`), but the multiplier is a power of two
+  and the stored value is its **exponent**:
   `*.s` holds `log2(multiplier) - 30`, so the multiplier is
   `2^exponent << 30` exactly. The multiplication stays exact and the value is
   a single bit pattern on every hardware.
@@ -114,24 +106,22 @@ conventions apply to the tensors it names:
 
   The embedding table's `embed.s` is an **activation** scale, not a weight
   scale, and it stays Q16 in both profiles.
-- **Activation scales are per tensor.** The v0 profile derives an activation
-  scale per group of 256 input channels. Under v3, one scale covers the whole
+- **Activation scales are per tensor.** The activation scale is not derived
+  per group of 256 input channels. Under v3, one scale covers the whole
   input row of a weight matmul.
 
 The decoder head is a tensor set like any other: `lm_head.weight` (int8) and
 `lm_head.scale` (int64 exponent). Its shape is `[vocab_size, hidden_size]`.
 
-The v3 profile is a *new* profile, not a variant: a node that only
-understands `aperture-int-v0` refuses a v3 file, and a node that only
-understands v3 refuses a v0 file. The switch is a chain parameter, announced
-at a height (`doc/pouw-v3.md`, "Implementation status").
+A node that does not understand this profile refuses the file rather than
+compute a different answer from the one the profile describes.
 
 Forward pass
 ------------
 
-The forward pass is the v0 pass with two changes.
+The forward pass has two changes against the plain transformer.
 
-**Pooling.** Under v0 the last token's hidden state is normalized and
+**Pooling.** The last token's hidden state is normalized and
 max-abs scaled to int8. Under v3 there is no pooling: the last token's hidden
 state is the input to the decoder head.
 
@@ -148,7 +138,7 @@ logit, ties broken by the smaller index. Seeded sampling is a later step
 (`doc/pouw-v2.md` leaves the sampling rules open) and is not in this profile.
 
 The decoder head's weight matmul is **not** ticket-eligible in v3's first
-cut: the ticket geometry of v2 was fixed against the embedding model's
+cut: the ticket geometry was fixed against the model's
 matmuls, and the head's `[vocab_size, hidden_size]` shape puts it outside
 that geometry. Adding it is a ticket-geometry change and belongs with the
 consensus wiring, not with the profile.
@@ -401,7 +391,7 @@ What this document does not settle
 Verification
 ------------
 
-The v0 profile's verification harness is the golden-vector test: a tiny
+The profile's verification harness is the golden-vector test: a tiny
 model generated from BLAKE3-XOF, so any implementation can regenerate it
 without numpy, with golden hashes in
 `contrib/aperture-model/test/test_intprofile.py` and the C++ port's copy in
@@ -429,8 +419,8 @@ Implementation status
 
 | Piece | State |
 |---|---|
-| v0 profile, forward only | implemented, Python and C++, bit-exact |
-| v0 GPU kernel (v1) | implemented, bit-exact against the node's CPU reference |
+| the decoder profile, forward and backward | implemented, Python and C++, bit-exact |
+| the GPU kernel | implemented, bit-exact against the node's CPU reference |
 | v3 `.apm` arch and header fields | implemented |
 | v3 decoder forward pass | implemented, Python and C++, bit-exact |
 | v3 backward pass | implemented, Python and C++, bit-exact |

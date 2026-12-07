@@ -2,8 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#ifndef BITCOIN_CRYPTO_MATMULPOW_V2_H
-#define BITCOIN_CRYPTO_MATMULPOW_V2_H
+#ifndef BITCOIN_CRYPTO_MATMULPOW_TICKET_H
+#define BITCOIN_CRYPTO_MATMULPOW_TICKET_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -12,7 +12,7 @@
 
 /**
  * ApertureMatMul v2: proof of useful work by protocol-model inference
- * (doc/pouw-v2.md, arXiv:2504.09971 Algorithm 6.4 with per-tile tickets).
+ * (doc/tickets.md, arXiv:2504.09971 Algorithm 6.4 with per-tile tickets).
  *
  * Every weight matmul of the protocol model's forward pass is computed on
  * noised operands A' = A + E_L*E_R and W' = W^T + F_L*F_R (ternary, rank r
@@ -26,7 +26,7 @@
  * A (the int8 activation panel) is supplied by the miner and is not
  * authenticated; W comes from the node's own copy of the pinned weights.
  */
-namespace matmulpow_v2 {
+namespace matmulpow_ticket {
 
 static constexpr unsigned int GROUP = 256; //!< activation scale group of the integer profile
 static constexpr int QMAX = 95;            //!< |activation| and |weight| bound (127 - 32)
@@ -103,23 +103,19 @@ void DecodeGroup(const unsigned char sigma[32], unsigned int r, uint16_t op, con
                  const int8_t* a, unsigned int rows, unsigned int g, const std::vector<int32_t>& w_noisy,
                  const std::vector<int32_t>& c_noisy_g, std::vector<int32_t>& c_out);
 
-/** Global protocol-model ops used by CBlockHeader::GetPoWHash (set at startup). */
+/**
+ * The round model's ops, used by CBlockHeader::GetPoWHash (set at startup).
+ *
+ * There is one model: the epoch's student, the model the rounds train
+ * (doc/pouw-v3.md). The proof of work runs on it and the node recomputes the
+ * panel from it, so the ops and the rank here are the ones both the miner
+ * and the validator use.
+ */
 void SetModel(std::vector<Op> ops, unsigned int rank);
 const std::vector<Op>& GetOps();
 unsigned int GetRank();
 bool HasModel();
 
-/**
- * The v3 proof of work's ops: the round's model, which is a different model
- * from the market's embedding model (doc/pouw-v3.md). Kept apart so the
- * chain can hold both models and have the right one's ops for each proof of
- * work variant.
- */
-void SetRoundModel(std::vector<Op> ops, unsigned int rank);
-const std::vector<Op>& GetRoundOps();
-unsigned int GetRoundRank();
-bool HasRoundModel();
+} // namespace matmulpow_ticket
 
-} // namespace matmulpow_v2
-
-#endif // BITCOIN_CRYPTO_MATMULPOW_V2_H
+#endif // BITCOIN_CRYPTO_MATMULPOW_TICKET_H

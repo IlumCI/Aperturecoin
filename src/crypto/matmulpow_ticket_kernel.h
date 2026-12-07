@@ -2,10 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#ifndef BITCOIN_CRYPTO_MATMULPOW_V2_KERNEL_H
-#define BITCOIN_CRYPTO_MATMULPOW_V2_KERNEL_H
+#ifndef BITCOIN_CRYPTO_MATMULPOW_TICKET_KERNEL_H
+#define BITCOIN_CRYPTO_MATMULPOW_TICKET_KERNEL_H
 
-#include <crypto/matmulpow_v2.h>
+#include <crypto/matmulpow_ticket.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -14,11 +14,11 @@
 #include <vector>
 
 /**
- * Mining and inference kernels for ApertureMatMul v2 (doc/pouw-v2.md).
+ * Mining and inference kernels for ApertureMatMul (doc/tickets.md).
  *
- * The reference definitions are in matmulpow_v2.cpp (TicketTile/TicketPoW)
+ * The reference definitions are in matmulpow_ticket.cpp (TicketTile/TicketPoW)
  * and model/intmodel.cpp; every backend here must reproduce them bit for bit
- * (src/test/matmulpow_v2_kernel_tests.cpp).
+ * (src/test/matmulpow_ticket_kernel_tests.cpp).
  *
  * Mining one nonce, per weight matmul (op):
  *   1. ternary noise factors from the seed (BLAKE3 XOF),
@@ -26,7 +26,7 @@
  *   3. every r x r x r ticket tile with int8 dot products,
  *   4. Fold and the ticket hash (BLAKE3, one block per ticket).
  */
-namespace matmulpow_v2 {
+namespace matmulpow_ticket {
 
 enum class Backend {
     SCALAR,       //!< portable C++, always available
@@ -94,6 +94,6 @@ unsigned int GetGemmThreads();
 /** 16 independent single-block BLAKE3 hashes (exposed for tests). */
 void Blake3OneBlock16(Backend backend, const unsigned char* const msgs[16], const size_t lens[16], unsigned char out[16][32]);
 
-} // namespace matmulpow_v2
+} // namespace matmulpow_ticket
 
-#endif // BITCOIN_CRYPTO_MATMULPOW_V2_KERNEL_H
+#endif // BITCOIN_CRYPTO_MATMULPOW_TICKET_KERNEL_H

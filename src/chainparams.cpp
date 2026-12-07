@@ -100,15 +100,22 @@ public:
         consensus.fPowNoRetargeting = false;
         consensus.nASERTHalfLife = 2 * 24 * 60 * 60; // two days
         consensus.nMatMulDim = 512;
-        // ApertureMatMul v2 (useful work) from block 1 with the launch protocol
-        // model, Qwen3-Embedding-0.6B (Apache-2.0) in the integer profile
-        // (doc/protocol-model.md, "Launch model"). Same parameters as testnet.
-        consensus.nPowV2Height = 1;
-        consensus.nPowV2Rank = 32;
-        consensus.powV2ModelId = "036e18a4393ab94c024da544ca7298358b4b937d8d777d02ff6cda4de95fe626";
-        consensus.fPowV2Optimistic = false;
-        consensus.nMaxEmbedTokens = 1024;
-        consensus.nMinRequestFeePerToken = 100;
+        // ApertureMatMul v3 (useful work) from block 1: the proof of work is
+        // the training (doc/pouw-v3.md). The epoch's corpus and the epoch's
+        // student are set when the epoch is announced, and the genesis is
+        // re-mined then; until then a node on this network refuses to start,
+        // because it cannot compute an epoch it does not have.
+        consensus.nPowV3Height = 1;
+        consensus.nPowV3Rank = 32;
+        consensus.powV3CorpusRoot = "";
+        consensus.powV3CorpusLen = 0;
+        consensus.powV3WeightsRoot = "";
+        consensus.powV3BatchSize = 8;
+        consensus.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
+        consensus.powV3LrQ16 = 4096;
+        consensus.powV3Beta1Q16 = 58982;
+        consensus.powV3Beta2Q16 = 58982;
+        consensus.powV3EpsQ16 = 1;
         consensus.nRuleChangeActivationThreshold = 9072; // 90% of 10080
         consensus.nMinerConfirmationWindow = 10080; // nPowTargetTimespan / nPowTargetSpacing
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -207,20 +214,22 @@ public:
         consensus.fPowNoRetargeting = false;
         consensus.nASERTHalfLife = 60 * 60; // one hour
         consensus.nMatMulDim = 512;
-        // ApertureMatMul v2 (useful work) from block 1, with the placeholder
-        // protocol model Qwen3-Embedding-0.6B in the integer profile
-        // (doc/protocol-model.md). Results are fully verified: a fraud claim
-        // carries one layer's state (8 KiB per token for this model), so
-        // optimistic verification needs sub-layer commitments first. The token
-        // budget bounds full verification to about one minute of one CPU core
-        // per block.
-        consensus.nPowV2Height = 1;
-        consensus.nPowV2Rank = 32;
-        consensus.powV2ModelId = "036e18a4393ab94c024da544ca7298358b4b937d8d777d02ff6cda4de95fe626";
-        consensus.fPowV2Optimistic = false;
-        consensus.nMaxEmbedTokens = 1024;
-        // 100 sat per token: a 512-token request pays at least 0.000512 SCIENCE.
-        consensus.nMinRequestFeePerToken = 100;
+        // ApertureMatMul v3 (useful work) from block 1: the proof of work is
+        // the training (doc/pouw-v3.md). The epoch's corpus and the epoch's
+        // student are set when the epoch is announced, and the genesis is
+        // re-mined then; until then a node on this network refuses to start,
+        // because it cannot compute an epoch it does not have.
+        consensus.nPowV3Height = 1;
+        consensus.nPowV3Rank = 32;
+        consensus.powV3CorpusRoot = "";
+        consensus.powV3CorpusLen = 0;
+        consensus.powV3WeightsRoot = "";
+        consensus.powV3BatchSize = 8;
+        consensus.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
+        consensus.powV3LrQ16 = 4096;
+        consensus.powV3Beta1Q16 = 58982;
+        consensus.powV3Beta2Q16 = 58982;
+        consensus.powV3EpsQ16 = 1;
         consensus.nRuleChangeActivationThreshold = 1512; // 75% for testchains
         consensus.nMinerConfirmationWindow = 2016;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -308,9 +317,6 @@ public:
         consensus.fPowNoRetargeting = true;
         consensus.nASERTHalfLife = 2 * 24 * 60 * 60;
         consensus.nMatMulDim = 32;
-        // ApertureMatMul v2 is off by default on regtest; see -powv2height.
-        consensus.nPowV2Rank = 8;
-        consensus.powV2ModelId = "f4cb7bf674eedb6bec59de9f06510ecd42599ab4a903366c4c22b56e6c2bc31d"; // tiny_model(seed=1)
         // ApertureMatMul v3 (doc/pouw-v3.md) is off by default on regtest;
         // see -powv3height. The epoch's spec is fixed here: the corpus's
         // Merkle root, the student's weights root, the seed and the
@@ -428,40 +434,12 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         consensus.nDevFundEndHeight = static_cast<int>(height);
     }
 
-    if (args.IsArgSet("-powv2height")) {
-        const int64_t height = args.GetArg("-powv2height", consensus.nPowV2Height);
-        if (height < 1 || height >= std::numeric_limits<int>::max()) {
-            throw std::runtime_error(strprintf("ApertureMatMul v2 activation height %ld is out of valid range.", height));
-        }
-        consensus.nPowV2Height = static_cast<int>(height);
-    }
-
     if (args.IsArgSet("-powv3height")) {
         const int64_t height = args.GetArg("-powv3height", consensus.nPowV3Height);
         if (height < 1 || height >= std::numeric_limits<int>::max()) {
             throw std::runtime_error(strprintf("ApertureMatMul v3 activation height %ld is out of valid range.", height));
         }
         consensus.nPowV3Height = static_cast<int>(height);
-    }
-
-    if (args.IsArgSet("-powv2maxtokens")) {
-        const int64_t tokens = args.GetArg("-powv2maxtokens", 0);
-        if (tokens < 1 || tokens > std::numeric_limits<unsigned int>::max()) {
-            throw std::runtime_error(strprintf("ApertureMatMul v2 token budget %ld is out of valid range.", tokens));
-        }
-        consensus.nMaxEmbedTokens = static_cast<unsigned int>(tokens);
-    }
-
-    if (args.IsArgSet("-powv2tokenfee")) {
-        const int64_t fee = args.GetArg("-powv2tokenfee", 0);
-        if (fee < 0 || fee > MAX_MONEY) {
-            throw std::runtime_error(strprintf("ApertureMatMul v2 request fee %ld is out of valid range.", fee));
-        }
-        consensus.nMinRequestFeePerToken = fee;
-    }
-
-    if (args.IsArgSet("-powv2optimistic")) {
-        consensus.fPowV2Optimistic = args.GetBoolArg("-powv2optimistic", false);
     }
 
     if (!args.IsArgSet("-vbparams")) return;

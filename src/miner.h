@@ -35,7 +35,6 @@ struct CBlockTemplate
     std::vector<unsigned char> vchCoinbaseCommitment;
     //! ApertureMatMul v2: quantized inputs of every weight matmul of the
     //! block's forward pass (requests concatenated per op), used to search tickets.
-    std::vector<intmodel::OpTrace> powv2_trace;
     //! ApertureMatMul v3: the training's forward pass over the block's
     //! batch, used to search tickets (doc/pouw-v3.md).
     intmodel::BatchTrace powv3_trace;
@@ -150,7 +149,6 @@ private:
     uint64_t nBlockSigOpsCost;
     unsigned int nBlockRequests;
     uint64_t nBlockRequestTokens;
-    bool fPowV2;
     bool fPowV3;
     CAmount nFees;
     CTxMemPool::setEntries inBlock;
@@ -219,18 +217,9 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 void RegenerateCommitments(CBlock& block);
 
 /**
- * ApertureMatMul v2 block body: serve every embedding request in the block
- * with a coinbase result, set the header batch_root, and return the forward
- * pass trace for ticket search. Existing results are replaced.
+ * ApertureMatMul v3 block body: the batch the height gives, and the forward
+ * pass trace the ticket search runs over (doc/pouw-v3.md).
  */
-bool FillPowV2Body(CBlock& block, std::vector<intmodel::OpTrace>& trace, std::string& error);
-
-/**
- * Search the tickets of the current header (nonce) over the forward-pass
- * trace. On success the header's ticket fields and panel are set. Every
- * ticket tried decrements max_tries.
- */
-bool SolvePowV2(CBlock& block, const std::vector<intmodel::OpTrace>& trace, const Consensus::Params& params, uint64_t& max_tries);
 bool FillPowV3Body(CBlock& block, int height, intmodel::BatchTrace& trace, std::string& error);
 
 #endif // BITCOIN_MINER_H

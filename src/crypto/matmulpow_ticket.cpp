@@ -2,7 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <crypto/matmulpow_v2.h>
+#include <crypto/matmulpow_ticket.h>
 
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
@@ -11,7 +11,7 @@
 
 #include <mutex>
 
-namespace matmulpow_v2 {
+namespace matmulpow_ticket {
 namespace {
 
 const char SEED_TAG[] = "ApertureMatMul/v2/seed";
@@ -21,8 +21,6 @@ const char NOISE_TAG[] = "ApertureMatMul/v2/noise";
 std::mutex g_model_mutex;
 std::vector<Op> g_ops;
 unsigned int g_rank = 0;
-std::vector<Op> g_round_ops;
-unsigned int g_round_rank = 0;
 
 inline uint32_t Rotl32(uint32_t x, unsigned int k) { return k == 0 ? x : (x << k) | (x >> (32 - k)); }
 
@@ -79,7 +77,7 @@ bool TicketTile(const unsigned char sigma[32], unsigned int r, const Op& od, con
 {
     // Ticket K-width equals the noise rank r (KW Algorithm 6.1: block size = rank),
     // so no ticket can be assembled from precomputed clean tiles plus low-rank
-    // corrections for less than the honest r^3 (doc/pouw-v2.md).
+    // corrections for less than the honest r^3 (doc/tickets.md).
     if (r == 0 || r > MAX_RANK || od.d_in % r != 0 || od.d_out % r != 0) return false;
     if (static_cast<uint64_t>(t.s) * r >= od.d_in || static_cast<uint64_t>(t.j) * r >= od.d_out) return false;
     for (unsigned int k = 0; k < r * r; ++k) {
@@ -220,15 +218,4 @@ const std::vector<Op>& GetOps() { return g_ops; }
 unsigned int GetRank() { return g_rank; }
 bool HasModel() { return !g_ops.empty() && g_rank != 0; }
 
-void SetRoundModel(std::vector<Op> ops, unsigned int rank)
-{
-    std::lock_guard<std::mutex> lock(g_model_mutex);
-    g_round_ops = std::move(ops);
-    g_round_rank = rank;
-}
-
-const std::vector<Op>& GetRoundOps() { return g_round_ops; }
-unsigned int GetRoundRank() { return g_round_rank; }
-bool HasRoundModel() { return !g_round_ops.empty() && g_round_rank != 0; }
-
-} // namespace matmulpow_v2
+} // namespace matmulpow_ticket

@@ -1,14 +1,13 @@
-aperture-gpu: GPU kernels for ApertureMatMul v1 and v2
+aperture-gpu: GPU kernels for ApertureMatMul v1 and v3
 ======================================================
 
-GPU mining for the ApertureMatMul proofs of work: v2
-(`doc/pouw-v2.md`), the proof of useful work, and v1 (`doc/matmulpow.md`),
-the production proof of work. The v1 kernel is described at the end of this
-file.
+GPU mining for the ApertureMatMul proofs of work: v3 (`doc/pouw-v3.md`), the
+proof of useful work, and v1 (`doc/matmulpow.md`), the plain proof of work.
+The v1 kernel is described at the end of this file.
 
-GPU mining for the v2 proof of useful work (`doc/pouw-v2.md`). One nonce runs
-entirely on the device, for each weight matmul of the protocol model's forward
-pass:
+GPU mining for the ApertureMatMul proof of useful work (`doc/tickets.md`). One
+nonce runs entirely on the device, for each weight matmul of the training's
+forward pass:
 
 1. **Noise.** BLAKE3 XOF blocks, one thread per 64-byte block, giving the
    ternary factors E_L, E_R, F_L and F_R.
@@ -24,7 +23,7 @@ pass:
    ticket).
 
 Tickets are numbered like the CPU kernels, so `Miner::Search` returns
-exactly the ticket that `matmulpow_v2::SearchNonce` returns. Every hit is
+exactly the ticket that `matmulpow_ticket::SearchNonce` returns. Every hit is
 re-verified on the host with the consensus reference `TicketPoW` before it
 is reported.
 

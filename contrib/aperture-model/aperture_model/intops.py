@@ -4,11 +4,11 @@
 """Aperture integer inference profile v0: the exact integer operators.
 
 This module is normative. Every node, miner and kernel must reproduce these
-functions bit for bit (doc/protocol-model.md). All values are integers:
+functions bit for bit (doc/protocol-model-v3.md). All values are integers:
 
 - Activations are int64 fixed point with FRAC = 16 fractional bits ("Q16").
 - Weight-matmul inputs are int8 with |q| <= QMAX (Variant Z headroom for the
-  PoW noise, doc/pouw-v2.md), one scale per row per GROUP input channels.
+  PoW noise, doc/tickets.md), one scale per row per GROUP input channels.
 - Weights are int8 with |w| <= QMAX, one scale per output channel, stored as
   a Q30 multiplier.
 
@@ -105,24 +105,15 @@ def bitlen(x):
     return np.where(x > 0, out + 1, 0)
 
 
-def quantize_rows(x):
-    """Q16 rows -> (int8 values with |q| <= QMAX, per-row max |x| in Q16)."""
-    x = np.asarray(x, dtype=I64)
-    m = np.max(np.abs(x), axis=-1, keepdims=True)
-    safe = np.where(m == 0, 1, m)
-    q = rdiv(x * QMAX, safe)
-    return q.astype(np.int8), m
-
-
-def quantize_groups(x, per_tensor=False):
+def quantize_groups(x):
     """Q16 [T, d_in] -> int8 [T, d_in/GROUP, GROUP] and the scales [T, d_in/GROUP, 1].
 
-    GROUP equals the PoW K-span (g * r = 256, doc/pouw-v2.md), so every
-    ticket tile is a pure int8 x int8 product within one scale group.
+    GROUP equals the PoW K-span (g * r = 256), so every ticket tile is a pure
+    int8 x int8 product within one scale group.
 
-    Under the v1 profile the activation scale is per *tensor* rather than per
-    group (doc/protocol-model-v3.md): one scale covers the whole input row.
-    The accumulator is still per group - the ticket geometry requires it - but
+    The activation scale is per *tensor* rather than per group
+    (doc/protocol-model-v3.md): one scale covers the whole input row. The
+    accumulator is still per group - the ticket geometry requires it - but
     the scale that dequantizes the groups is the row's one scale, so the
     result does not depend on how the matmul was dispatched. The scales are
     broadcast to the groups so that the rest of the code does not have to
@@ -132,12 +123,10 @@ def quantize_groups(x, per_tensor=False):
     T, d = x.shape
     assert d % GROUP == 0
     ng = d // GROUP
-    if per_tensor:
-        m = np.max(np.abs(x), axis=-1, keepdims=True)
-        safe = np.where(m == 0, 1, m)
-        q = rdiv(x * QMAX, safe)
-        return q.astype(np.int8).reshape(T, ng, GROUP), np.repeat(m.reshape(T, 1, 1), ng, axis=1)
-    return quantize_rows(x.reshape(T, d // GROUP, GROUP))
+    m = np.max(np.abs(x), axis=-1, keepdims=True)
+    safe = np.where(m == 0, 1, m)
+    q = rdiv(x * QMAX, safe)
+    return q.astype(np.int8).reshape(T, ng, GROUP), np.repeat(m.reshape(T, 1, 1), ng, axis=1)
 
 
 def weight_matmul(q, m, wq_f64, ws):
@@ -386,10 +375,3 @@ def softmax_rows(s, mask=None):
         e = np.where(mask, e, 0)
     tot = np.sum(e, axis=-1, keepdims=True)
     return rdiv(e * ONE, tot)
-
-
-def to_int8_direction(v):
-    """Final embedding: max-abs scaled int8 (cosine similarity is scale-free)."""
-    v = np.asarray(v, dtype=I64)
-    m = np.max(np.abs(v), axis=-1, keepdims=True)
-    return rdiv(v * 127, np.where(m == 0, 1, m)).astype(np.int8)

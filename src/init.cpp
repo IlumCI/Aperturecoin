@@ -10,7 +10,6 @@
 #include <init.h>
 
 #include <model/corpusstore.h>
-#include <model/embed.h>
 #include <model/roundmodel.h>
 
 #include <addrman.h>
@@ -19,7 +18,7 @@
 #include <blockfilter.h>
 #include <chain.h>
 #include <chainparams.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #include <compat/sanity.h>
 #include <consensus/validation.h>
 #include <fs.h>
@@ -410,7 +409,6 @@ void SetupServerArgs(NodeContext& node)
     argsman.AddArg("-blocknotify=<cmd>", "Execute command when the best block changes (%s in cmd is replaced by block hash)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #endif
     argsman.AddArg("-blockreconstructionextratxn=<n>", strprintf("Extra transactions to keep in memory for compact block reconstructions (default: %u)", DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-protocolmodel=<file>", "Protocol model (.apm) for ApertureMatMul v2 mining and validation (doc/protocol-model.md). Default: <datadir>/models/<model_id>.apm. Regtest uses the built-in tiny model by default and accepts any model file.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-powv3model=<file>", "The round's model (.apm) for ApertureMatMul v3 mining and validation (doc/pouw-v3.md). Regtest uses the built-in tiny decoder model by default.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-powv3corpus=<file>", "The epoch's corpus, in its canonical encoding, for ApertureMatMul v3 mining (doc/pouw-v3.md). Regtest uses the built-in tiny corpus by default.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blocksonly", strprintf("Whether to reject transactions from network peers. Automatic broadcast and rebroadcast of any transactions from inbound peers is disabled, unless the peer has the 'forcerelay' permission. RPC transactions are not affected. (default: %u)", DEFAULT_BLOCKSONLY), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -1222,36 +1220,6 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         return InitError(_("No proxy server specified. Use -proxy=<ip> or -proxy=<ip:port>."));
     }
 
-    // ApertureMatMul v2 protocol model (doc/pouw-v2.md, doc/protocol-model.md).
-    {
-        const Consensus::Params& cp = chainparams.GetConsensus();
-        std::string model_path = args.GetArg("-protocolmodel", "");
-        const bool is_regtest = chainparams.NetworkIDString() == CBaseChainParams::REGTEST;
-        if (model_path.empty() && !is_regtest && cp.nPowV2Height != std::numeric_limits<int>::max()) {
-            // Default store, shared by all networks: <datadir>/models/<model_id>.apm
-            // (contrib/aperture-model/fetch_protocol_model.py installs it there).
-            const fs::path store = GetDataDir(false) / "models" / (cp.powV2ModelId + ".apm");
-            if (!fs::exists(store)) {
-                return InitError(Untranslated(strprintf("ApertureMatMul v2 needs the protocol model %s. Install it with "
-                    "contrib/aperture-model/fetch_protocol_model.py --datadir=%s, or pass -protocolmodel=<file.apm>.",
-                    cp.powV2ModelId, GetDataDir(false).string())));
-            }
-            model_path = store.string();
-        }
-        if (cp.nPowV2Height != std::numeric_limits<int>::max() || !model_path.empty()) {
-            if (model_path.empty() && cp.powV2ModelId.empty()) {
-                return InitError(_("ApertureMatMul v2 is active but no -protocolmodel was given"));
-            }
-            std::string error;
-            const bool allow_override = is_regtest && !model_path.empty();
-            if (!embed::LoadProtocolModel(model_path, cp.powV2ModelId, cp.nPowV2Rank, allow_override, error)) {
-                return InitError(Untranslated("Cannot load protocol model: " + error));
-            }
-            const intmodel::IntModel* model = embed::GetProtocolModel();
-            LogPrintf("Protocol model %s loaded (%u weight matmuls, rank %u)\n", model->Apm().ModelIdHex(), model->Ops().size(), cp.nPowV2Rank);
-        }
-    }
-
     // ApertureMatMul v3 (doc/pouw-v3.md): the round's model and the epoch's
     // corpus. The model is the chain's pinned student, and the node checks
     // its own copy against the chain's weights root at startup, so a node
@@ -1261,6 +1229,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         const Consensus::Params& cp = chainparams.GetConsensus();
         if (cp.nPowV3Height != std::numeric_limits<int>::max()) {
             std::string error;
+            if (cp.powV3WeightsRoot.empty() || cp.powV3CorpusRoot.empty()) {
+                return InitError(Untranslated("ApertureMatMul v3 is active but the epoch is not announced: the chain's "
+                    "parameters carry no corpus root and no weights root, so there is no epoch to compute. The epoch's "
+                    "corpus and student are set when the epoch is announced (doc/pouw-v3.md)."));
+            }
             const std::string model_path = args.GetArg("-powv3model", "");
             const bool is_regtest = chainparams.NetworkIDString() == CBaseChainParams::REGTEST;
             if (model_path.empty() && !is_regtest) {
@@ -1430,7 +1403,7 @@ bool AppInitMain(const util::Ref& context, NodeContext& node, interfaces::BlockA
 
     LogPrintf("Script verification uses %d additional threads\n", script_threads);
     // Protocol-model inference (v2 result verification, mining) uses the same budget.
-    matmulpow_v2::SetGemmThreads(script_threads + 1);
+    matmulpow_ticket::SetGemmThreads(script_threads + 1);
     if (script_threads >= 1) {
         g_parallel_script_checks = true;
         for (int i = 0; i < script_threads; ++i) {

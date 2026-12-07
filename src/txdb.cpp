@@ -243,14 +243,6 @@ bool CBlockTreeDB::ReadFlag(const std::string &name, bool &fValue) {
     return true;
 }
 
-bool CBlockTreeDB::ReadPowV2(const uint256& hash, PowV2Proof& out)
-{
-    CDiskBlockIndex diskindex;
-    if (!Read(std::make_pair(DB_BLOCK_INDEX, hash), diskindex)) return false;
-    out = diskindex.powv2;
-    return true;
-}
-
 bool CBlockTreeDB::ReadPowV3(const uint256& hash, PowV3Proof& out)
 {
     CDiskBlockIndex diskindex;
@@ -284,8 +276,6 @@ bool CBlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, 
                 pindexNew->nTime          = diskindex.nTime;
                 pindexNew->nBits          = diskindex.nBits;
                 pindexNew->nNonce         = diskindex.nNonce;
-                pindexNew->powv2          = diskindex.powv2;
-                pindexNew->TrimPowV2Panel(); // on disk already; read back on demand
                 pindexNew->powv3          = diskindex.powv3;
                 pindexNew->TrimPowV3Panel(); // on disk already; read back on demand
                 pindexNew->nStatus        = diskindex.nStatus;

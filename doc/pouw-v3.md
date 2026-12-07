@@ -7,11 +7,9 @@ panel and the ticket over it - is in the tree and regtest-verified
 (`src/model/powv3*.{h,cpp}`, `test/functional/feature_pouw_v3.py`). What
 is not yet implemented is the chain's record of accepted rounds and the
 activation rule that turns a round's result into the next epoch's incumbent.
-v2 (`doc/pouw-v2.md`) remains the implemented proof of work and is superseded
-only when v3 activates at a height announced in a release.
 
-This document replaces the useful-work story of v2. v2 mined by running an
-embedding model over paid embedding requests; v3 replaces that with **training
+**v3 is the chain's proof of work.** The inference workload that preceded it
+is gone from the tree, and this document is what replaces it: **training
 rounds whose output is measured**.
 
 Read `doc/research-findings.md` first. It records the literature and the
@@ -60,8 +58,9 @@ Two facts from that study drive this design.
    incentive for useful computation can live inside the difficulty check. The
    incentive has to live outside it.
 
-v3 therefore inverts v2's structure. v2 verifies that the *computation* was
-correct and separately trusts that the *workload* was useful. v3 makes the
+The structure is inverted here. A chain that verifies that the *computation*
+was correct and separately trusts that the *workload* was useful has two
+claims and one check. v3 makes the
 workload a commitment (the spec pins corpus, model and knobs) and makes the
 usefulness claim an output measurement (the candidate model is scored on
 held-out data the submitter could not have seen).
@@ -176,8 +175,7 @@ What we cannot take from it: its verification model. NEB's model is 26,000
 weights and one attempt costs 0.5 ms on one core, because verification is
 proportional to the model. At 0.5B parameters a training step is roughly a
 million times more work, so **re-executing a whole step per block is not
-affordable**. That is precisely why v2 uses a ticket over a single tile, and
-why v3 keeps it.
+affordable**. That is precisely why the ticket is over a single tile.
 
 **Proof-of-Learning** (Jia et al., *IEEE S&P 2021*, arXiv:2103.05633,
 peer-reviewed) is the other anchor: re-execution of a random subset of steps
@@ -327,12 +325,10 @@ forward pass is fixed, and therefore **every activation panel in that forward
 pass is determined**. A miner cannot choose what to compute; a miner can only
 choose the nonce.
 
-This is the difference from v2, and it is the whole anti-Pearl mechanism. In
-v2 the batch of paid requests is chosen by the miner from the mempool, so the
-activation panel is not consensus-derivable, and the pool had to enforce
-panel equality as a *pool policy* rather than a consensus rule
-(`doc/pouw-v2.md`, "Pooled mining"). In v3 the batch is fixed by the spec
-before any computation happens, so job binding is total by construction.
+This is the whole anti-Pearl mechanism. The batch is fixed by the spec
+before any computation happens, so job binding is total by construction, and
+the pool has nothing to enforce as a *policy*: there is only one panel that
+the chain accepts.
 
 The batch is fixed *by the height*, not by the miner: the epoch's blocks walk
 the corpus in order, one window per block, and the window wraps at the
@@ -405,8 +401,9 @@ The proof of work is the **forward matmuls of the training step**.
 1. The miner reads the spec: corpus, weights, knobs, seed.
 2. The miner runs the round's forward pass over the spec's batch.
 3. Every weight matmul in that pass emits proof-of-work tickets, by the
-   Komargodski-Weinstein low-rank-noise construction, as in v2
-   ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)).
+   Komargodski-Weinstein low-rank-noise construction
+   ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)), which is described
+   in `doc/tickets.md`.
 4. When a ticket meets the target, the miner finishes the pass and publishes
    the block, carrying the ticket fields and the activation panel.
 5. A ticket that meets a *share* target, which is easier than the block
@@ -443,7 +440,7 @@ has two separate reasons.
 matmul's operand is the activation panel, which is determined by the spec. A
 gradient matmul's operand is the upstream gradient `dY`, which is
 miner-supplied and cannot be derived by anyone else. KW's hardness holds for
-*any* left-hand matrix, which is exactly why the v2 activation panel is
+*any* left-hand matrix, which is exactly why the activation panel is
 unauthenticated in consensus. Ticketing gradient matmuls would put an
 unauthenticated operand inside the proof of work, and the fix would be a
 pool-level panel-equality rule, which is a pool trust root — the shape Pearl
@@ -476,8 +473,8 @@ update are verified by committee re-execution and by the measured score
 Ticket mechanics
 ----------------
 
-The ticket machinery is v2's, unchanged, and is described in `doc/pouw-v2.md`
-rather than restated here. The parts that change are the header and the
+The ticket machinery is unchanged, and it is described in `doc/tickets.md`
+rather than restated here. The parts that are v3's are the header and the
 weight commitment:
 
 ```
@@ -490,7 +487,7 @@ span_s     (u16)  K-block (width r)
 panel      (compact size + r*r int8)  activation panel of the ticket
 ```
 
-The header's model is implied by height, as in v2. The seed is
+The header's model is implied by the epoch. The seed is
 `BLAKE3("ApertureMatMul/v3/seed" || header[0:112])`, so it commits to the
 spec before any computation happens.
 
@@ -501,10 +498,10 @@ Verification of a header:
 2. derive the noise slices for the op and the tile from the seed;
 3. compute the tile product, fold it, hash it, compare with the target.
 
-The cost is about 3·r³ MACs, about 83 microseconds on one core in the v2
+The cost is about 3·r³ MACs, about 83 microseconds on one core in the
 reference implementation.
 
-**A note on the panel.** As in v2, the activation panel is not *carried* as
+**A note on the panel.** The activation panel is not *carried* as
 proof of anything: the header's panel is the miner's word for what the
 activation was, and KW hardness holds for any A, so the ticket hash over a
 fabricated panel is perfectly well formed.
@@ -537,7 +534,7 @@ no-overflow bound, the int8-by-int8-to-int32 dot product is exact and
 order-independent, so the accumulator cannot be the source of any difference
 between two implementations (arXiv:2608.13756). Integer addition is
 associative, so the property extends to split-K. This is what makes a GPU
-implementation bit-identical to a CPU one, and it already holds for v2's
+implementation bit-identical to a CPU one, and it already holds for the
 ticket products.
 
 **Three traps, all of which the kernels must avoid.**
@@ -595,12 +592,12 @@ and instead recompute the quantizer's step size deterministically each step.
 of the profile, so that a re-execution from the same spec reaches the same
 weights.
 
-These are requirements on the profile, not properties of the current code.
-The current int8 profile is forward-only: `src/model/intmodel.h` exposes
-`Embed`, `Layer` and `Final`, and `contrib/aperture-model/aperture_model/intops.py`
-has no gradient or optimizer operation. Adding a backward pass and a
-fixed-point optimizer is the largest single piece of new consensus-critical
-code in this document, and it is listed as such in "Implementation status".
+These are requirements on the profile, and they are met: the int8 profile
+is a decoder with a backward pass and a fixed-point optimizer
+(`src/model/intmodel.h`: `TrainingTrace`, `Backprop`, and
+`src/model/optim.{h,cpp}`), and the Python in
+`contrib/aperture-model/aperture_model/intops.py` is the second
+implementation of the same arithmetic.
 
 Verification
 ------------
@@ -632,7 +629,7 @@ and it is stated as one.
 Fraud proofs
 ------------
 
-v2's fraud proofs exploit the fact that a forward pass can be re-executed one
+A fraud proof exploits the fact that a forward pass can be re-executed one
 layer at a time, so a challenger can name the first step where a miner's
 commitments diverge from the honest computation.
 
@@ -642,7 +639,7 @@ whose weights cannot be re-derived from the incumbent through the spec's
 steps can name the first diverging step, and the challenge costs one step to
 verify rather than a whole round.
 
-Two limits, inherited from v2 and not yet solved:
+Two limits, not yet solved:
 
 - A challenge carries one step's state. For a large model that is large.
   Sub-step commitments, or a cap on the round's batch, are still open.
@@ -694,8 +691,8 @@ A chain where every round is promoted is not improving; it is measuring noise.
 The score delta and the discard rate are the operational numbers, and they are
 the ones to watch.
 
-This replaces v2's useful-share metric, which was bounded by demand per block
-and therefore decayed towards zero as hash rate grew. Under v3 the work is
+This replaces the old useful-share metric, which was bounded by demand per
+block and therefore decayed towards zero as hash rate grew. Under v3 the work is
 produced by the chain, not demanded by it, so there is no such ceiling. The
 corresponding risk is the opposite one: that the rounds are pointless. The
 measured score is the check on that, and it is the number to publish.
@@ -723,9 +720,9 @@ Implemented:
   and the epoch's corpus, loaded at startup and checked against the chain's
   commitments.
 - Consensus: `spec_root` in the header, the header's v3 extension, the
-  version-bit rule that replaces v2 at the activation height, and the panel's
-  recomputation. The v3 seed has its own tag, so the two proofs do not share
-  a seed stream.
+  version-bit rule that activates it at the activation height, and the
+  panel's recomputation. The v3 seed has its own tag, so the proof of work's
+  seed stream is its own.
 - `src/model/intmodel.*`: the training's forward pass (`TrainingTrace`), which
   is the pass the panel comes from, with Python parity in
   `contrib/aperture-model/`.
@@ -749,7 +746,7 @@ Not implemented:
 - `doc/protocol-model-v3.md`: the dense-code profile, the backward and
   optimizer arithmetic, and the determinism rules.
 
-**Reused from v2 without change:** the KW ticket construction, the ticket
+**Reused without change:** the KW ticket construction, the ticket
 fold, the noise derivation, the BLAKE3 primitives, the CPU kernels and their
 VNNI dispatch, the header's ticket fields, the panel trimming, the in-node
 miner, and the Stratum V2 extension.
@@ -765,7 +762,7 @@ Implementation plan
 2. **The backward pass and optimizer**, bit-exact and reproducible across
    CPU (AVX-512 VNNI) and GPU (int8 tensor cores). The cross-hardware
    equality test is part of the deliverable, not a follow-up.
-3. **Tickets over a training step.** The v3 kernel, with the v2 kernel's
+3. **Tickets over a training step.** The kernel keeps the machinery's
    structure: one nonce runs entirely on the device, and every ticket is
    bit-identical to the CPU reference.
 4. **The spec type and the knob schema**, as consensus parameters, with the

@@ -42,7 +42,7 @@ EPS_Q16 = 1
 STEPS = 200
 
 # The golden weights after STEPS, as the int8 values and the per-row scale
-# exponents. The C++ has to reproduce these exactly (src/test/protocolmodel_tests.cpp).
+# exponents. The C++ has to reproduce these exactly (src/test/modelprofile_tests.cpp).
 GOLDEN_WEIGHTS = {
     "rows.0.q": "b834b0c14adfdcda2bd54afbfefe1603",
     "rows.1.q": "f95b3d412220e44c04bb4dae5013b3ab",

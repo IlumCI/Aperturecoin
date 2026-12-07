@@ -5,8 +5,8 @@
 #ifndef BITCOIN_MODEL_INTMODEL_H
 #define BITCOIN_MODEL_INTMODEL_H
 
-#include <crypto/matmulpow_v2.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #include <model/apm.h>
 
 #include <stdint.h>
@@ -18,10 +18,10 @@
 #include <vector>
 
 /**
- * Integer inference profile "aperture-int-v0" (doc/protocol-model.md). This is
- * a line-by-line port of contrib/aperture-model/aperture_model/intops.py and
- * IntModel; the two must agree bit for bit (golden vectors in
- * src/test/protocolmodel_tests.cpp and contrib/aperture-model/test).
+ * The integer decoder profile "aperture-int-v1" (doc/protocol-model-v3.md).
+ * This is a line-by-line port of contrib/aperture-model/aperture_model/intops.py
+ * and IntModel; the two must agree bit for bit (golden vectors in
+ * src/test/modelprofile_tests.cpp and contrib/aperture-model/test).
  */
 namespace intmodel {
 
@@ -32,18 +32,11 @@ static constexpr unsigned int GROUP = 256;
 static constexpr int WS_SHIFT = 30;
 
 /**
- * The profiles. "aperture-int-v0" is the forward-only embedding profile
- * (doc/protocol-model.md). "aperture-int-v1" is the decoder profile with
- * per-tensor activation scales and power-of-two weight scales
- * (doc/protocol-model-v3.md). They are separate profiles, not variants: a
- * node that understands one refuses the other, and the switch is a chain
- * parameter announced at a height.
+ * The profile: per-tensor activation scales and power-of-two weight scales
+ * (doc/protocol-model-v3.md).
  */
-static constexpr const char* PROFILE_V0 = "aperture-int-v0";
 static constexpr const char* PROFILE_V1 = "aperture-int-v1";
-static constexpr const char* ARCH_EMBED = "qwen3-embedding";
 static constexpr const char* ARCH_DECODE = "qwen3-decoder";
-static constexpr const char* POOL_LAST = "last_token";
 static constexpr const char* POOL_DECODE = "decoder";
 
 /**
@@ -83,30 +76,16 @@ struct OpTrace {
 
 class IntModel {
 public:
-    /** Takes ownership of a loaded .apm model (arch "qwen3-embedding" or "qwen3-decoder"). */
+    /** Takes ownership of a loaded .apm model (arch "qwen3-decoder"). */
     bool Init(std::unique_ptr<apm::Model> model, std::string& error);
 
     const apm::Config& Config() const { return m_model->GetConfig(); }
     const apm::Model& Apm() const { return *m_model; }
 
     /** Weight matmuls in forward order: op = layer * 7 + {q,k,v,o,gate,up,down}. */
-    const std::vector<matmulpow_v2::Op>& Ops() const { return m_ops; }
-
-    /** True under the v1 decoder profile (doc/protocol-model-v3.md). */
-    bool IsDecoder() const { return m_decoder; }
+    const std::vector<matmulpow_ticket::Op>& Ops() const { return m_ops; }
 
     using StateHash = std::array<unsigned char, 32>;
-
-    /**
-     * Embed one token sequence (ending with EOS). Returns the int8 direction
-     * vector (hidden_size). If trace is set, every weight-matmul input is
-     * reported in forward order. If states is set, it receives the
-     * num_hidden_layers + 1 state hashes committed in results (fraud proofs,
-     * doc/pouw-v2.md): HashState(0, x_0) after the embedding lookup and
-     * HashState(l, x_l) after layer l.
-     */
-    std::vector<int8_t> Embed(const std::vector<uint32_t>& ids, std::vector<OpTrace>* trace = nullptr,
-                              std::vector<StateHash>* states = nullptr) const;
 
     /**
      * The int8 products of one weight matmul, per group.
@@ -125,12 +104,11 @@ public:
     /** The products the forward pass uses. The CPU's, unless a test says otherwise. */
     void SetProducts(Products p) { m_products = p; }
 
-    /** The forward pass as single steps (fraud-proof granularity). x is T x hidden_size, Q16. */
+    /** The forward pass as single steps. x is T x hidden_size, Q16. */
     bool ValidInput(const std::vector<uint32_t>& ids) const;
     std::vector<int64_t> Tokens(const std::vector<uint32_t>& ids) const;
     void Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace = nullptr,
                std::vector<std::vector<int64_t>>* op_inputs = nullptr) const;
-    std::vector<int8_t> Final(std::vector<int64_t> x, size_t T) const;
 
     /**
      * The decoder head's logits for the last token, one per vocabulary entry
@@ -143,9 +121,6 @@ public:
      * smaller index. The v1 decoder profile only.
      */
     uint32_t Decode(const std::vector<uint32_t>& ids) const;
-    /** BLAKE3("ApertureState/v0" || index u32 LE || x as int64 LE). */
-    static StateHash HashState(uint32_t index, const std::vector<int64_t>& x);
-
     /**
      * One weight matmul of the forward pass: the activation's quantization,
      * the exact int8 products and the dequantization.
@@ -166,7 +141,7 @@ public:
      */
     std::vector<int64_t> LinearOp(uint16_t op, const std::vector<int64_t>& in, size_t T,
                                   std::vector<int8_t>* q_out = nullptr,
-                                  matmulpow_v2::Backend backend = matmulpow_v2::BestBackend()) const;
+                                  matmulpow_ticket::Backend backend = matmulpow_ticket::BestBackend()) const;
 
     /**
      * The weight multipliers of one op, as the forward pass uses them.
@@ -235,7 +210,7 @@ public:
 
     /** The decoder head: one weight matmul over the last token's hidden state. */
     struct Head {
-        matmulpow_v2::Op op;
+        matmulpow_ticket::Op op;
         const apm::Tensor* scale{nullptr};
     };
 
@@ -265,17 +240,15 @@ public:
 
 private:
     std::unique_ptr<apm::Model> m_model;
-    std::vector<matmulpow_v2::Op> m_ops;
+    std::vector<matmulpow_ticket::Op> m_ops;
     std::vector<const apm::Tensor*> m_scales;
     std::unique_ptr<Head> m_head;
     std::vector<Matrix> m_trainable;
-    bool m_decoder{false};
     int64_t m_isq{0};
     Products m_products{nullptr}; //!< the products, or null for the CPU's
 };
 
-/** Build the deterministic tiny model image (doc/protocol-model.md, regtest). */
-std::vector<unsigned char> BuildTinyModel(uint32_t seed);
+/** Build the deterministic tiny model image (doc/protocol-model-v3.md, regtest). */
 
 /**
  * Build the deterministic tiny decoder model image, under the v1 profile

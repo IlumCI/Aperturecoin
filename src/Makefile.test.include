@@ -245,8 +245,8 @@ BITCOIN_TESTS =\
   test/validation_tests.cpp \
   test/mempool_tests.cpp \
   test/matmulpow_tests.cpp \
-  test/matmulpow_v2_kernel_tests.cpp \
-  test/protocolmodel_tests.cpp \
+  test/matmulpow_ticket_kernel_tests.cpp \
+  test/modelprofile_tests.cpp \
   test/token_tests.cpp \
   test/merkle_tests.cpp \
   test/merkleblock_tests.cpp \
@@ -258,7 +258,6 @@ BITCOIN_TESTS =\
   test/policy_fee_tests.cpp \
   test/policyestimator_tests.cpp \
   test/pow_tests.cpp \
-  test/powv2_index_tests.cpp \
   test/prevector_tests.cpp \
   test/raii_event_tests.cpp \
   test/random_tests.cpp \

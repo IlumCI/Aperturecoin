@@ -235,7 +235,7 @@ order is fixed.
 **OPEN-1B** — Donaghy, Wilcox, Ersoy, Rastogi, St Arnaud, Titov, Greenberg,
 Fielding, Grieve, "OPEN-1B: A Fully Auditable Training Run", arXiv:2609.17380
 (preprint; technical report at <https://open1b.gensyn.ai/open1b-tech-report.pdf>).
-This is the paper `doc/pouw-v2.md` cites for bit-exact replay, and it does
+This is the paper `doc/pouw-v3.md` cites for bit-exact replay, and it does
 support the claim, with scope caveats:
 
 - 1.61B parameters (1.08B non-embedding), 24 layers, d=2048, **int8 W8A8 LSQ

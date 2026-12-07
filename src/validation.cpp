@@ -5,8 +5,6 @@
 
 #include <validation.h>
 
-#include <consensus/fraudclaim.h>
-#include <model/embed.h>
 #include <model/powv3block.h>
 #include <model/roundmodel.h>
 
@@ -203,77 +201,21 @@ CBlockIndex* FindForkInGlobalIndex(const CChain& chain, const CBlockLocator& loc
 
 std::unique_ptr<CBlockTreeDB> pblocktree;
 
-namespace {
-// Trimmed ApertureMatMul v2 panels are read back from the block index database.
-struct PowV2LoaderRegistration {
-    PowV2LoaderRegistration()
-    {
-        g_powv2_loader = [](const uint256& hash, PowV2Proof& out) { return pblocktree && pblocktree->ReadPowV2(hash, out); };
-    g_powv3_loader = [](const uint256& hash, PowV3Proof& out) { return pblocktree && pblocktree->ReadPowV3(hash, out); };
-    }
-} g_powv2_loader_registration;
-} // namespace
 
 bool CheckInputScripts(const CTransaction& tx, TxValidationState &state, const CCoinsViewCache &inputs, unsigned int flags, bool cacheSigStore, bool cacheFullScriptStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks = nullptr);
+namespace {
+// Trimmed ApertureMatMul v3 panels are read back from the block index database.
+struct PowV3LoaderRegistration {
+    PowV3LoaderRegistration()
+    {
+        g_powv3_loader = [](const uint256& hash, PowV3Proof& out) { return pblocktree && pblocktree->ReadPowV3(hash, out); };
+    }
+} g_powv3_loader_registration;
+} // namespace
+
 static FILE* OpenUndoFile(const FlatFilePos &pos, bool fReadOnly = false);
 static FlatFileSeq BlockFileSeq();
 static FlatFileSeq UndoFileSeq();
-
-/**
- * Fraud claims (doc/pouw-v2.md, "Fraud proofs"). A claim proves one embedding
- * result of block H wrong by re-executing a single forward-pass step, and
- * spends every positive-value coinbase output of H except the development
- * fund. It is exempt from coinbase maturity and script checks, so it must
- * be validated here wherever it can enter the mempool or a block.
- */
-std::string CheckFraudClaim(const CTransaction& tx, const CCoinsViewCache& view, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
-{
-    const intmodel::IntModel* model = embed::GetProtocolModel();
-    if (!model) return "fraud-claim-no-model";
-    embed::FraudProof proof;
-    int claims = 0;
-    for (const CTxOut& out : tx.vout) {
-        if (!IsFraudClaimScript(out.scriptPubKey)) continue;
-        if (++claims > 1 || !embed::ParseFraudProof(out.scriptPubKey, proof)) return "fraud-claim-malformed";
-    }
-    if (tx.vin.empty()) return "fraud-claim-malformed";
-    const uint256 coinbase_txid = tx.vin[0].prevout.hash;
-    int height = -1;
-    for (const CTxIn& in : tx.vin) {
-        const Coin& coin = view.AccessCoin(in.prevout);
-        if (coin.IsSpent() || !coin.IsCoinBase() || in.prevout.hash != coinbase_txid) return "fraud-claim-bad-inputs";
-        if (height >= 0 && static_cast<int>(coin.nHeight) != height) return "fraud-claim-bad-inputs";
-        height = coin.nHeight;
-    }
-    if (height < params.nPowV2Height || height > ::ChainActive().Height()) return "fraud-claim-bad-inputs";
-    CBlock block;
-    if (!ReadBlockFromDisk(block, ::ChainActive()[height], params) || block.vtx.empty() || block.vtx[0]->GetHash() != coinbase_txid) {
-        return "fraud-claim-block-unavailable";
-    }
-    // The claim must forfeit the whole miner share: every positive-value
-    // coinbase output except the development fund.
-    const CScript devfund(params.devFundScript.begin(), params.devFundScript.end());
-    std::set<uint32_t> required;
-    for (uint32_t n = 0; n < block.vtx[0]->vout.size(); ++n) {
-        const CTxOut& out = block.vtx[0]->vout[n];
-        if (out.nValue > 0 && out.scriptPubKey != devfund) required.insert(n);
-    }
-    std::set<uint32_t> spent;
-    for (const CTxIn& in : tx.vin) spent.insert(in.prevout.n);
-    if (spent != required) return "fraud-claim-incomplete";
-
-    const std::vector<embed::Request> requests = embed::CollectRequests(block);
-    std::vector<embed::Result> results;
-    for (const CTxOut& out : block.vtx[0]->vout) {
-        embed::Result r;
-        if (embed::ParseResult(out.scriptPubKey, r)) results.push_back(std::move(r));
-    }
-    if (proof.result_index >= results.size() || results.size() != requests.size()) return "fraud-claim-bad-index";
-    const std::vector<uint32_t> input = embed::ModelInput(*model, requests[proof.result_index].ids);
-    std::string why;
-    if (!embed::VerifyFraudProof(*model, input, results[proof.result_index], proof, why)) return "fraud-claim-invalid (" + why + ")";
-    return "";
-}
 
 bool CheckFinalTx(const CTransaction &tx, int flags)
 {
@@ -654,23 +596,6 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (fRequireStandard && !IsStandardTx(tx, reason))
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
 
-    // Embedding requests must be servable by the protocol model, otherwise no
-    // valid block could include them (doc/pouw-v2.md).
-    if (const intmodel::IntModel* model = embed::GetProtocolModel()) {
-        uint64_t tokens = 0;
-        for (const CTxOut& out : tx.vout) {
-            std::vector<uint32_t> ids;
-            if (!embed::IsRequestScript(out.scriptPubKey)) continue;
-            if (!embed::ParseRequest(out.scriptPubKey, ids) || embed::ModelInput(*model, ids).empty()) {
-                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-embed-request");
-            }
-            tokens += ids.size() + 1;
-        }
-        if (tokens > args.m_chainparams.GetConsensus().nMaxEmbedTokens) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-embed-tokens");
-        }
-    }
-
     // Do not work on transactions that are too small.
     // A transaction with 1 segwit input and 1 P2WPHK output has non-witness size of 82 bytes.
     // Transactions smaller than this are not relayed to mitigate CVE-2017-12842 by not relaying
@@ -776,18 +701,6 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (!Consensus::CheckTxInputs(tx, state, m_view, GetSpendHeight(m_view), nFees)) {
         return false; // state filled in by CheckTxInputs
     }
-    if (IsFraudClaimTx(tx)) {
-        const std::string reject = CheckFraudClaim(tx, m_view, args.m_chainparams.GetConsensus());
-        if (!reject.empty()) return state.Invalid(TxValidationResult::TX_CONSENSUS, reject);
-    }
-    if (GetSpendHeight(m_view) >= args.m_chainparams.GetConsensus().nPowV2Height) {
-        const CAmount min_request_fee = embed::MinRequestFee(tx, args.m_chainparams.GetConsensus());
-        if (nFees < min_request_fee) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-embed-request-fee",
-                                 strprintf("%d < %d", nFees, min_request_fee));
-        }
-    }
-
     // If fee_out is passed, return the fee to the caller
     if (args.m_fee_out) {
         *args.m_fee_out = nFees;
@@ -796,8 +709,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // Check for non-standard pay-to-script-hash in inputs
     const auto& params = args.m_chainparams.GetConsensus();
     auto taproot_state = VersionBitsState(::ChainActive().Tip(), params, Consensus::DEPLOYMENT_TAPROOT, versionbitscache);
-    // Fraud claims never execute input scripts (CheckFraudClaim authorizes them).
-    if (fRequireStandard && !IsFraudClaimTx(tx) && !AreInputsStandard(tx, m_view, taproot_state == ThresholdState::ACTIVE)) {
+    if (fRequireStandard && !AreInputsStandard(tx, m_view, taproot_state == ThresholdState::ACTIVE)) {
         return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs");
     }
 
@@ -1631,9 +1543,6 @@ void InitScriptExecutionCache() {
 bool CheckInputScripts(const CTransaction& tx, TxValidationState &state, const CCoinsViewCache &inputs, unsigned int flags, bool cacheSigStore, bool cacheFullScriptStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     if (tx.IsCoinBase()) return true;
-    // Fraud claims spend forfeited coinbase outputs without signatures; their
-    // authorization is the proof checked by CheckFraudClaim().
-    if (IsFraudClaimTx(tx)) return true;
 
     if (pvChecks) {
         pvChecks->reserve(tx.vin.size());
@@ -1950,7 +1859,6 @@ int32_t ComputeBlockVersion(const CBlockIndex* pindexPrev, const Consensus::Para
     LOCK(cs_main);
     int32_t nVersion = VERSIONBITS_TOP_BITS;
     const int32_t next_height = pindexPrev ? pindexPrev->nHeight + 1 : 0;
-    if (next_height >= params.nPowV2Height && next_height < params.nPowV3Height) nVersion |= CBlockHeader::VERSION_POWV2;
     if (next_height >= params.nPowV3Height) nVersion |= CBlockHeader::VERSION_POWV3;
 
     for (int i = 0; i < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; i++) {
@@ -2259,18 +2167,6 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                             tx_state.GetRejectReason(), tx_state.GetDebugMessage());
                 return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), state.ToString());
             }
-            if (IsFraudClaimTx(tx)) {
-                const std::string reject = CheckFraudClaim(tx, view, chainparams.GetConsensus());
-                if (!reject.empty()) {
-                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reject, "invalid fraud claim");
-                }
-            }
-            if (pindex->nHeight >= chainparams.GetConsensus().nPowV2Height &&
-                txfee < embed::MinRequestFee(tx, chainparams.GetConsensus())) {
-                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-embed-request-fee",
-                                     strprintf("tx %s pays %d, its requests need %d", tx.GetHash().ToString(), txfee,
-                                               embed::MinRequestFee(tx, chainparams.GetConsensus())));
-            }
             nFees += txfee;
             if (!MoneyRange(nFees)) {
                 LogPrintf("ERROR: %s: accumulated fee in the block out of range.\n", __func__);
@@ -2488,11 +2384,7 @@ bool CChainState::FlushStateToDisk(
                 if (!pblocktree->WriteBatchSync(vFiles, nLastBlockFile, vBlocks)) {
                     return AbortNode(state, "Failed to write to block index database");
                 }
-                // The v2 panels are on disk now; keep only the small fields in memory.
-                for (CBlockIndex* pindex : written) {
-                    pindex->TrimPowV2Panel();
-                    pindex->TrimPowV3Panel();
-                }
+
             }
             // Finally remove any pruned files
             if (fFlushForPrune) {
@@ -3628,12 +3520,8 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", "incorrect proof of work");
 
     // The ApertureMatMul header extension, exactly from the activation
-    // height. v3 replaces v2: the proof of work becomes the training
-    // (doc/pouw-v3.md), so a block carries one of the two, never both.
-    const bool pow_v2 = nHeight >= consensusParams.nPowV2Height && nHeight < consensusParams.nPowV3Height;
+    // height: the proof of work is the training (doc/pouw-v3.md).
     const bool pow_v3 = nHeight >= consensusParams.nPowV3Height;
-    if (block.IsPowV2() != pow_v2)
-        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-powv2-version", "ApertureMatMul v2 flag does not match the height");
     if (block.IsPowV3() != pow_v3)
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-powv3-version", "ApertureMatMul v3 flag does not match the height");
 
@@ -3723,15 +3611,6 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         }
         if (!found) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-devfund", "coinbase does not pay the development fund");
-        }
-    }
-
-    // ApertureMatMul v2: every embedding request in the block is served by an
-    // exact protocol-model result in the coinbase (doc/pouw-v2.md).
-    if (nHeight >= consensusParams.nPowV2Height) {
-        const std::string reject = embed::CheckBlockEmbeddings(block, consensusParams);
-        if (!reject.empty()) {
-            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reject, "invalid embedding requests or results");
         }
     }
 

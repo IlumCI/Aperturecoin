@@ -6,7 +6,7 @@
 
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #include <tinyformat.h>
 
 #include <algorithm>
@@ -41,15 +41,13 @@ using Mat = std::vector<int64_t>; // row-major
 /**
  * The weight scale of one output channel.
  *
- * Under the v0 profile the scale is stored as a Q16 value. Under the v1
- * profile it is stored as an exponent and the scale is 2^exponent
+ * The scale is stored as an exponent and the scale is 2^exponent
  * (doc/protocol-model-v3.md): a power of two is a single bit pattern on every
  * hardware, which is what makes the CPU and the GPU agree bitwise.
  */
-int64_t WeightScale(const apm::Tensor& s, size_t o, bool exponent_form)
+int64_t WeightScale(const apm::Tensor& s, size_t o)
 {
     const int64_t v = s.i64(o);
-    if (!exponent_form) return v;
     // The stored value is the exponent of the Q30 multiplier, so the
     // multiplier is 2^exp << 30.
     //
@@ -155,17 +153,13 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
 {
     m_model = std::move(model);
     const apm::Config& c = m_model->GetConfig();
-    // The profiles are separate, not variants: the decoder profile has
-    // per-tensor activation scales and power-of-two weight scales
-    // (doc/protocol-model-v3.md), so a node that understands one must refuse
-    // the other rather than compute the wrong answer.
-    const bool v0 = c.profile == PROFILE_V0 && c.arch == ARCH_EMBED && c.pooling == POOL_LAST;
-    const bool v1 = c.profile == PROFILE_V1 && c.arch == ARCH_DECODE && c.pooling == POOL_DECODE;
-    if ((!v0 && !v1) || c.qmax != QMAX) {
+    // The profile has per-tensor activation scales and power-of-two weight
+    // scales (doc/protocol-model-v3.md), and a node that does not understand
+    // it must refuse the file rather than compute the wrong answer.
+    if (c.profile != PROFILE_V1 || c.arch != ARCH_DECODE || c.pooling != POOL_DECODE || c.qmax != QMAX) {
         error = "unsupported model profile/arch";
         return false;
     }
-    m_decoder = v1;
     if (c.num_attention_heads == 0 || c.num_key_value_heads == 0 || c.num_attention_heads % c.num_key_value_heads != 0 ||
         c.head_dim % 2 != 0 || c.max_positions == 0) {
         error = "bad model config";
@@ -188,7 +182,7 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
                 error = "bad tensor " + base;
                 return false;
             }
-            m_ops.push_back(matmulpow_v2::Op{shapes[p][1], shapes[p][0], q->i8()});
+            m_ops.push_back(matmulpow_ticket::Op{shapes[p][1], shapes[p][0], q->i8()});
             m_scales.push_back(s);
             // The matrix a round trains: the weights and the row's scale
             // exponents, both writable.
@@ -205,13 +199,11 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             // inside the range the arithmetic can represent: the multiplier
             // is 2^(exp + 30), the accumulator is at most GROUP * QMAX^2, and
             // their product has to stay inside int64.
-            if (m_decoder) {
-                for (uint32_t o = 0; o < s->shape[0]; ++o) {
-                    const int64_t e = s->i64(o);
-                    if (e < EXP_MIN || e > EXP_MAX) {
-                        error = strprintf("weight scale exponent %d out of range in %s", e, base);
-                        return false;
-                    }
+            for (uint32_t o = 0; o < s->shape[0]; ++o) {
+                const int64_t e = s->i64(o);
+                if (e < EXP_MIN || e > EXP_MAX) {
+                    error = strprintf("weight scale exponent %d out of range in %s", e, base);
+                    return false;
                 }
             }
         }
@@ -222,10 +214,9 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             return false;
         }
     }
-    // The decoder head, under the v1 profile only: the v0 profile embeds and
-    // has no head.
+    // The decoder head.
     m_head.reset();
-    if (m_decoder) {
+    {
         const apm::Tensor* w = m_model->Get("lm_head.weight");
         const apm::Tensor* sc = m_model->Get("lm_head.scale");
         if (!w || !sc || w->dtype != "int8" || sc->dtype != "int64" || w->shape.size() != 2 ||
@@ -234,7 +225,7 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             return false;
         }
         m_head = std::make_unique<Head>();
-        m_head->op = matmulpow_v2::Op{c.hidden_size, c.vocab_size, w->i8()};
+        m_head->op = matmulpow_ticket::Op{c.hidden_size, c.vocab_size, w->i8()};
         m_head->scale = sc;
         {
             Matrix t;
@@ -292,7 +283,7 @@ std::vector<int64_t> IntModel::Tokens(const std::vector<uint32_t>& ids) const
 /** Run fn(0..n-1) on up to GetGemmThreads() threads (the -par budget). */
 static void ParallelFor(size_t n, const std::function<void(size_t)>& fn)
 {
-    const size_t threads = std::min<size_t>(matmulpow_v2::GetGemmThreads(), n);
+    const size_t threads = std::min<size_t>(matmulpow_ticket::GetGemmThreads(), n);
     if (threads <= 1) {
         for (size_t k = 0; k < n; ++k) fn(k);
         return;
@@ -308,55 +299,40 @@ static void ParallelFor(size_t n, const std::function<void(size_t)>& fn)
 }
 
 std::vector<int64_t> IntModel::LinearOp(uint16_t op, const std::vector<int64_t>& in, size_t T,
-                                         std::vector<int8_t>* q_out, matmulpow_v2::Backend backend) const
+                                         std::vector<int8_t>* q_out, matmulpow_ticket::Backend backend) const
 {
-    const matmulpow_v2::Op& od = m_ops[op];
+    const matmulpow_ticket::Op& od = m_ops[op];
     const apm::Tensor& ws = *m_scales[op];
     const size_t din = od.d_in, dout = od.d_out, ng = din / GROUP;
     std::vector<int8_t> q(T * din);
     std::vector<int64_t> m(T * ng);
     for (size_t t = 0; t < T; ++t) {
-        if (m_decoder) {
-            // The v1 profile's activation scale is per tensor: one scale
-            // for the whole input row (doc/protocol-model-v3.md). The
-            // accumulator is still per group - the ticket geometry
-            // requires it - but the scale that dequantizes the groups is
-            // the row's one scale, so the result does not depend on how
-            // the matmul was dispatched.
-            int64_t mx = 0;
-            for (size_t k = 0; k < din; ++k) {
-                const int64_t v = in[t * din + k];
-                mx = std::max(mx, v < 0 ? -v : v);
-            }
-            const int64_t safe = mx == 0 ? 1 : mx;
-            for (size_t k = 0; k < din; ++k)
-                q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
-            for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
-            continue;
+        // The activation scale is per tensor: one scale for the whole input
+        // row (doc/protocol-model-v3.md). The accumulator is still per group -
+        // the ticket geometry requires it - but the scale that dequantizes
+        // the groups is the row's one scale, so the result does not depend on
+        // how the matmul was dispatched.
+        int64_t mx = 0;
+        for (size_t k = 0; k < din; ++k) {
+            const int64_t v = in[t * din + k];
+            mx = std::max(mx, v < 0 ? -v : v);
         }
-        for (size_t g = 0; g < ng; ++g) {
-            int64_t mx = 0;
-            for (size_t k = 0; k < GROUP; ++k) {
-                const int64_t v = in[t * din + g * GROUP + k];
-                mx = std::max(mx, v < 0 ? -v : v);
-            }
-            m[t * ng + g] = mx;
-            const int64_t safe = mx == 0 ? 1 : mx;
-            for (size_t k = 0; k < GROUP; ++k)
-                q[t * din + g * GROUP + k] = static_cast<int8_t>(RDiv(in[t * din + g * GROUP + k] * QMAX, safe));
-        }
+        const int64_t safe = mx == 0 ? 1 : mx;
+        for (size_t k = 0; k < din; ++k)
+            q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
+        for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
     }
     // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
     std::vector<int32_t> accs(T * dout * ng);
     if (m_products) {
         m_products(q.data(), od.w, T, din, dout, accs.data());
     } else {
-        matmulpow_v2::GemmGroups(backend, q.data(), od.w, T, din, dout, accs.data());
+        matmulpow_ticket::GemmGroups(backend, q.data(), od.w, T, din, dout, accs.data());
     }
     std::vector<int64_t> out(T * dout, 0);
     for (size_t t = 0; t < T; ++t) {
         for (size_t o = 0; o < dout; ++o) {
-            const int64_t s = WeightScale(ws, o, m_decoder);
+            const int64_t s = WeightScale(ws, o);
             int64_t y = 0;
             for (size_t g = 0; g < ng; ++g) {
                 const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
@@ -373,7 +349,7 @@ std::vector<int64_t> IntModel::WeightMultipliers(uint16_t op) const
 {
     const apm::Tensor& ws = *m_scales[op];
     std::vector<int64_t> out(ws.shape[0]);
-    for (size_t o = 0; o < out.size(); ++o) out[o] = WeightScale(ws, o, m_decoder);
+    for (size_t o = 0; o < out.size(); ++o) out[o] = WeightScale(ws, o);
     return out;
 }
 
@@ -457,19 +433,6 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     for (size_t z = 0; z < x.size(); ++z) x[z] += dn[z];
 }
 
-std::vector<int8_t> IntModel::Final(std::vector<int64_t> x, size_t T) const
-{
-    const size_t H = Config().hidden_size;
-    int64_t* last = &x[(T - 1) * H];
-    RmsNormRow(last, H, *m_model->Get("norm"));
-    int64_t mx = 0;
-    for (size_t k = 0; k < H; ++k) mx = std::max(mx, last[k] < 0 ? -last[k] : last[k]);
-    std::vector<int8_t> out(H);
-    for (size_t k = 0; k < H; ++k) out[k] = static_cast<int8_t>(RDiv(last[k] * 127, mx == 0 ? 1 : mx));
-    return out;
-}
-
-
 std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
 {
     if (!m_head) return {};
@@ -486,12 +449,12 @@ std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
     // this cut (doc/protocol-model-v3.md), so it does not report a trace.
     std::vector<int8_t> q(H);
     std::vector<int64_t> m(ng);
-    if (m_decoder) {
-        // The v1 profile's activation scale is per tensor: one scale for the
-        // whole input row (doc/protocol-model-v3.md). The groups still exist
-        // in the accumulator - the ticket geometry requires it - but they
-        // share the row's scale, so the result does not depend on how the
-        // matmul was dispatched.
+    {
+        // The activation scale is per tensor: one scale for the whole input
+        // row (doc/protocol-model-v3.md). The groups still exist in the
+        // accumulator - the ticket geometry requires it - but they share the
+        // row's scale, so the result does not depend on how the matmul was
+        // dispatched.
         int64_t mx = 0;
         for (size_t k = 0; k < H; ++k) {
             const int64_t v = x[(T - 1) * H + k];
@@ -502,26 +465,13 @@ std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
             q[k] = static_cast<int8_t>(RDiv(x[(T - 1) * H + k] * QMAX, safe));
         }
         std::fill(m.begin(), m.end(), mx);
-    } else {
-        for (size_t g = 0; g < ng; ++g) {
-            int64_t mx = 0;
-            for (size_t k = 0; k < GROUP; ++k) {
-                const int64_t v = x[(T - 1) * H + g * GROUP + k];
-                mx = std::max(mx, v < 0 ? -v : v);
-            }
-            m[g] = mx;
-            const int64_t safe = mx == 0 ? 1 : mx;
-            for (size_t k = 0; k < GROUP; ++k) {
-                q[g * GROUP + k] = static_cast<int8_t>(RDiv(x[(T - 1) * H + g * GROUP + k] * QMAX, safe));
-            }
-        }
     }
     std::vector<int32_t> accs(V * ng);
-    matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), m_head->op.w, 1, H, V, accs.data());
+    matmulpow_ticket::GemmGroups(matmulpow_ticket::BestBackend(), q.data(), m_head->op.w, 1, H, V, accs.data());
     const apm::Tensor& ws = *m_head->scale;
     std::vector<int64_t> out(V);
     for (size_t o = 0; o < V; ++o) {
-        const int64_t sc = WeightScale(ws, o, true);
+        const int64_t sc = WeightScale(ws, o);
         int64_t y = 0;
         for (size_t g = 0; g < ng; ++g) {
             const int64_t tt = RDiv(int64_t{accs[o * ng + g]} * sc, int64_t{1} << WS_SHIFT);
@@ -544,37 +494,6 @@ uint32_t IntModel::Decode(const std::vector<uint32_t>& ids) const
         if (logits[v] > logits[best]) best = static_cast<uint32_t>(v);
     }
     return best;
-}
-
-IntModel::StateHash IntModel::HashState(uint32_t index, const std::vector<int64_t>& x)
-{
-    static const char TAG[] = "ApertureState/v0";
-    blake3_hasher h;
-    blake3_hasher_init(&h);
-    blake3_hasher_update(&h, TAG, sizeof(TAG) - 1);
-    unsigned char b[8];
-    WriteLE32(b, index);
-    blake3_hasher_update(&h, b, 4);
-    for (int64_t v : x) {
-        WriteLE64(b, static_cast<uint64_t>(v));
-        blake3_hasher_update(&h, b, 8);
-    }
-    StateHash out;
-    blake3_hasher_finalize(&h, out.data(), out.size());
-    return out;
-}
-
-std::vector<int8_t> IntModel::Embed(const std::vector<uint32_t>& ids, std::vector<OpTrace>* trace, std::vector<StateHash>* states) const
-{
-    if (!ValidInput(ids)) return {};
-    const size_t T = ids.size();
-    std::vector<int64_t> x = Tokens(ids);
-    if (states) states->assign(1, HashState(0, x));
-    for (uint32_t l = 0; l < Config().num_hidden_layers; ++l) {
-        Layer(l, x, T, trace);
-        if (states) states->push_back(HashState(l + 1, x));
-    }
-    return Final(std::move(x), T);
 }
 
 // The backward pass (doc/protocol-model-v3.md).
@@ -707,7 +626,7 @@ void RopeBwd(int64_t* dr, const apm::Tensor& rc, const apm::Tensor& rs, size_t t
  * ticket geometry requires it.
  */
 void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
-               const matmulpow_v2::Op& op, const apm::Tensor& ws, bool decoder,
+               const matmulpow_ticket::Op& op, const apm::Tensor& ws,
                std::vector<int8_t>& q, std::vector<int64_t>& m, std::vector<int64_t>& out,
                IntModel::Products products)
 {
@@ -715,41 +634,28 @@ void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
     q.assign(T * din, 0);
     m.assign(T * ng, 0);
     for (size_t t = 0; t < T; ++t) {
-        if (decoder) {
-            int64_t mx = 0;
-            for (size_t k = 0; k < din; ++k) {
-                const int64_t v = in[t * din + k];
-                mx = std::max(mx, v < 0 ? -v : v);
-            }
-            const int64_t safe = mx == 0 ? 1 : mx;
-            for (size_t k = 0; k < din; ++k)
-                q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
-            for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
-            continue;
+        // The activation scale is per tensor (doc/protocol-model-v3.md).
+        int64_t mx = 0;
+        for (size_t k = 0; k < din; ++k) {
+            const int64_t v = in[t * din + k];
+            mx = std::max(mx, v < 0 ? -v : v);
         }
-        for (size_t g = 0; g < ng; ++g) {
-            int64_t mx = 0;
-            for (size_t k = 0; k < GROUP; ++k) {
-                const int64_t v = in[t * din + g * GROUP + k];
-                mx = std::max(mx, v < 0 ? -v : v);
-            }
-            m[t * ng + g] = mx;
-            const int64_t safe = mx == 0 ? 1 : mx;
-            for (size_t k = 0; k < GROUP; ++k)
-                q[t * din + g * GROUP + k] = static_cast<int8_t>(RDiv(in[t * din + g * GROUP + k] * QMAX, safe));
-        }
+        const int64_t safe = mx == 0 ? 1 : mx;
+        for (size_t k = 0; k < din; ++k)
+            q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
+        for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
     }
     // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
     std::vector<int32_t> accs(T * dout * ng);
     if (products) {
         products(q.data(), op.w, T, din, dout, accs.data());
     } else {
-        matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), op.w, T, din, dout, accs.data());
+        matmulpow_ticket::GemmGroups(matmulpow_ticket::BestBackend(), q.data(), op.w, T, din, dout, accs.data());
     }
     out.assign(T * dout, 0);
     for (size_t t = 0; t < T; ++t) {
         for (size_t o = 0; o < dout; ++o) {
-            const int64_t s = WeightScale(ws, o, decoder);
+            const int64_t s = WeightScale(ws, o);
             int64_t y = 0;
             for (size_t g = 0; g < ng; ++g) {
                 const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
@@ -794,7 +700,7 @@ void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
  */
 void LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
                const std::vector<int64_t>& x,
-               const matmulpow_v2::Op& op, const apm::Tensor& ws, bool decoder,
+               const matmulpow_ticket::Op& op, const apm::Tensor& ws,
                size_t T, size_t din, size_t dout,
                std::vector<int64_t>& dx, std::vector<int64_t>& dw_raw)
 {
@@ -805,7 +711,7 @@ void LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
         std::vector<int64_t> dacc(T * dout);
         for (size_t t = 0; t < T; ++t) {
             for (size_t o = 0; o < dout; ++o) {
-                const int64_t s = WeightScale(ws, o, decoder);
+                const int64_t s = WeightScale(ws, o);
                 dacc[t * dout + o] = RDiv(RDiv(dy[t * dout + o] * s, int64_t{1} << WS_SHIFT) * m[t * ng + g], QMAX);
             }
         }
@@ -899,11 +805,10 @@ struct RawGrad {
 /** Everything the backward pass's helpers need from the model. */
 struct BackwardCtx {
     const apm::Model* model{nullptr};
-    const std::vector<matmulpow_v2::Op>* ops{nullptr};
+    const std::vector<matmulpow_ticket::Op>* ops{nullptr};
     const std::vector<const apm::Tensor*>* scales{nullptr};
-    const matmulpow_v2::Op* head_op{nullptr};
+    const matmulpow_ticket::Op* head_op{nullptr};
     const apm::Tensor* head_scale{nullptr};
-    bool decoder{false};
     int64_t isq{0};
     IntModel::Products products{nullptr};
 };
@@ -924,9 +829,9 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         RmsNormRowFwd(&c.h[t * H], H, *ctx.model->Get(p + "input_norm"), c.h_rms[t]);
 
     Mat q, k, v;
-    LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], ctx.decoder, c.q_q, c.m_q, q, ctx.products);
-    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], ctx.decoder, c.q_k, c.m_k, k, ctx.products);
-    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], ctx.decoder, c.q_v, c.m_v, v, ctx.products);
+    LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], c.q_q, c.m_q, q, ctx.products);
+    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], c.q_k, c.m_k, k, ctx.products);
+    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], c.q_v, c.m_v, v, ctx.products);
 
     // The normed q and k: the projections, normalized per head.
     c.qn.assign(q.begin(), q.end());
@@ -992,7 +897,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     }
 
     Mat o;
-    LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], ctx.decoder, c.o_q, c.o_m, o, ctx.products);
+    LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], c.o_q, c.o_m, o, ctx.products);
     c.x1.assign(T * H, 0);
     for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
 
@@ -1002,15 +907,15 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         RmsNormRowFwd(&c.h2[t * H], H, *ctx.model->Get(p + "post_norm"), c.h2_rms[t]);
 
     Mat g, u;
-    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], ctx.decoder, c.g_q, c.g_m, g, ctx.products);
-    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], ctx.decoder, c.u_q, c.u_m, u, ctx.products);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], c.g_q, c.g_m, g, ctx.products);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], c.u_q, c.u_m, u, ctx.products);
     c.g = g;
     c.u = u;
     c.gu.assign(T * FF, 0);
     for (size_t i = 0; i < T * FF; ++i) c.gu[i] = RDiv(Silu(g[i]) * u[i], ONE);
 
     Mat dn;
-    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], ctx.decoder, c.dn_q, c.dn_m, dn, ctx.products);
+    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], c.dn_q, c.dn_m, dn, ctx.products);
     x.assign(T * H, 0);
     for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + dn[i];
 }
@@ -1027,7 +932,7 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
 
     // --- the feed-forward part
     Mat dgu, ddown;
-    LinearBwd(dx, c.dn_m, c.gu, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], ctx.decoder, T, FF, H, dgu, ddown);
+    LinearBwd(dx, c.dn_m, c.gu, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], T, FF, H, dgu, ddown);
     raw.push_back(RawGrad{p + "down_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(FF), ddown});
     // gu = silu(g) * u
     Mat dg(T * FF), du(T * FF);
@@ -1036,8 +941,8 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
         du[i] = RDiv(dgu[i] * Silu(c.g[i]), ONE);
     }
     Mat dh2a, dh2b, dgate, dup;
-    LinearBwd(dg, c.g_m, c.h2, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], ctx.decoder, T, H, FF, dh2a, dgate);
-    LinearBwd(du, c.u_m, c.h2, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], ctx.decoder, T, H, FF, dh2b, dup);
+    LinearBwd(dg, c.g_m, c.h2, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], T, H, FF, dh2a, dgate);
+    LinearBwd(du, c.u_m, c.h2, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], T, H, FF, dh2b, dup);
     raw.push_back(RawGrad{p + "gate_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dgate});
     raw.push_back(RawGrad{p + "up_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dup});
     Mat dh2(T * H);
@@ -1052,7 +957,7 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
 
     // --- the attention part
     Mat datt, dproj;
-    LinearBwd(dx1, c.o_m, c.att, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], ctx.decoder, T, NH * D, H, datt, dproj);
+    LinearBwd(dx1, c.o_m, c.att, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], T, NH * D, H, datt, dproj);
     raw.push_back(RawGrad{p + "o_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(NH * D), dproj});
     for (size_t i = 0; i < T * H; ++i) dx[i] = dx1[i] + datt[i];
 
@@ -1116,9 +1021,9 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     // the three projections
     Mat dqa(T * NH * D), dka(T * KV * D), dva(T * KV * D);
     Mat dha, dhb, dhc, dqw, dkw, dvw;
-    LinearBwd(dqr, c.m_q, c.h, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], ctx.decoder, T, H, NH * D, dha, dqw);
-    LinearBwd(dkr, c.m_k, c.h, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], ctx.decoder, T, H, KV * D, dhb, dkw);
-    LinearBwd(dvr, c.m_v, c.h, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], ctx.decoder, T, H, KV * D, dhc, dvw);
+    LinearBwd(dqr, c.m_q, c.h, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], T, H, NH * D, dha, dqw);
+    LinearBwd(dkr, c.m_k, c.h, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], T, H, KV * D, dhb, dkw);
+    LinearBwd(dvr, c.m_v, c.h, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], T, H, KV * D, dhc, dvw);
     raw.push_back(RawGrad{p + "q_proj", static_cast<uint32_t>(NH * D), static_cast<uint32_t>(H), dqw});
     raw.push_back(RawGrad{p + "k_proj", static_cast<uint32_t>(KV * D), static_cast<uint32_t>(H), dkw});
     raw.push_back(RawGrad{p + "v_proj", static_cast<uint32_t>(KV * D), static_cast<uint32_t>(H), dvw});
@@ -1174,10 +1079,6 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
                               std::string& error) const
 {
     trace.clear();
-    if (!m_decoder) {
-        error = "the training forward pass needs the v1 decoder profile";
-        return false;
-    }
     const size_t T = ids.size();
     if (T < 2) {
         error = "the training forward pass needs a sequence of at least two tokens";
@@ -1198,7 +1099,6 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
     ctx.scales = &m_scales;
     ctx.head_op = &m_head->op;
     ctx.head_scale = m_head->scale;
-    ctx.decoder = m_decoder;
     ctx.isq = m_isq;
     // The products are the one place the hardware may differ, so the
     // training's forward pass honours the same hook the inference path does.
@@ -1215,7 +1115,7 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
 bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
                         std::vector<Gradient>& grads, std::string& error) const
 {
-    if (!m_decoder || !m_head) {
+    if (!m_head) {
         error = "the backward pass needs the v1 decoder profile";
         return false;
     }
@@ -1237,7 +1137,6 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
     ctx.scales = &m_scales;
     ctx.head_op = &m_head->op;
     ctx.head_scale = m_head->scale;
-    ctx.decoder = m_decoder;
     ctx.isq = m_isq;
     // The products are the one place the hardware may differ, so the
     // training's forward pass honours the same hook the inference path does.
@@ -1257,7 +1156,7 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
         RmsNormRowFwd(&hn[t * H], H, *m_model->Get("norm"), hn_rms[t]);
     std::vector<int8_t> hq;
     std::vector<int64_t> hm, logits;
-    LinearFwd(hn.data(), P, H, V, m_head->op, *m_head->scale, m_decoder, hq, hm, logits, m_products);
+    LinearFwd(hn.data(), P, H, V, m_head->op, *m_head->scale, hq, hm, logits, m_products);
 
     // The loss is the sum of the cross-entropies of the positions that have a
     // target, and the gradient of the logits is p - onehot.
@@ -1279,7 +1178,7 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
 
     std::vector<RawGrad> raw;
     Mat dhn, dhead;
-    LinearBwd(dlogits, hm, hn, m_head->op, *m_head->scale, m_decoder, P, H, V, dhn, dhead);
+    LinearBwd(dlogits, hm, hn, m_head->op, *m_head->scale, P, H, V, dhn, dhead);
     raw.push_back(RawGrad{"lm_head", static_cast<uint32_t>(V), static_cast<uint32_t>(H), dhead});
 
     // The final norm's backward.
@@ -1401,7 +1300,7 @@ struct TinyTensors {
 };
 
 /** The tensors, in the order the .apm header lists them. */
-TinyTensors BuildTinyTensors(Xof& xof, bool decoder)
+TinyTensors BuildTinyTensors(Xof& xof)
 {
     TinyTensors t;
     t.H = 256;
@@ -1454,10 +1353,10 @@ TinyTensors BuildTinyTensors(Xof& xof, bool decoder)
         norm(p + "post_norm", t.H);
         norm(p + "q_norm", t.D);
         norm(p + "k_norm", t.D);
-        for (int pr = 0; pr < 7; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX, decoder);
+        for (int pr = 0; pr < 7; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX, true);
     }
     norm("norm", t.H);
-    if (decoder) {
+    {
         // The decoder head: [vocab_size, hidden_size].
         RawTensor q{"lm_head.weight", "int8", {t.V, t.H}, xof.Read(static_cast<size_t>(t.V) * t.H)};
         for (auto& b : q.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * QMAX + 1)) - QMAX));
@@ -1482,26 +1381,17 @@ TinyTensors BuildTinyTensors(Xof& xof, bool decoder)
 }
 
 /** The .apm image: the header and the tensors. */
-std::vector<unsigned char> BuildTinyImage(Xof& xof, bool decoder, uint32_t seed)
+std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed)
 {
-    const TinyTensors t = BuildTinyTensors(xof, decoder);
+    const TinyTensors t = BuildTinyTensors(xof);
     const unsigned char bytes_tok[] = {'b', 'y', 't', 'e', 's'};
     // Canonical JSON header, identical to json.dumps(sort_keys=True, separators=(",", ":")).
     std::string header = "{\"config\":{";
-    if (decoder) {
-        header += "\"arch\":\"qwen3-decoder\",\"eos_token_id\":256,";
-    } else {
-        header += "\"arch\":\"qwen3-embedding\",\"eos_token_id\":256,";
-    }
+    header += "\"arch\":\"qwen3-decoder\",\"eos_token_id\":256,";
     header += strprintf("\"head_dim\":%u,\"hidden_size\":%u,\"intermediate_size\":%u,\"max_positions\":%u,", t.D, t.H, t.FF, t.MAXPOS);
     header += strprintf("\"num_attention_heads\":%u,\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", t.NH, t.L, t.KV);
-    if (decoder) {
-        header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
-        header += strprintf("\"qmax\":%d,\"source\":\"tiny_decoder_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
-    } else {
-        header += "\"pooling\":\"last_token\",\"profile\":\"aperture-int-v0\",";
-        header += strprintf("\"qmax\":%d,\"source\":\"tiny_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
-    }
+    header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
+    header += strprintf("\"qmax\":%d,\"source\":\"tiny_decoder_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
     header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), t.V);
     uint64_t off = 0;
     for (size_t k = 0; k < t.tensors.size(); ++k) {
@@ -1537,19 +1427,8 @@ std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed)
     WriteLE32(sb, seed);
     xs.insert(xs.end(), sb, sb + 4);
     Xof xof(xs);
-    return BuildTinyImage(xof, true, seed);
+    return BuildTinyImage(xof, seed);
 }
 
-std::vector<unsigned char> BuildTinyModel(uint32_t seed)
-{
-    // The XOF seed matches the Python reference's
-    // BLAKE3-XOF("ApertureTinyModel/v0" || seed as u32 LE).
-    std::vector<unsigned char> xs{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'T', 'i', 'n', 'y', 'M', 'o', 'd', 'e', 'l', '/', 'v', '0'};
-    unsigned char sb[4];
-    WriteLE32(sb, seed);
-    xs.insert(xs.end(), sb, sb + 4);
-    Xof xof(xs);
-    return BuildTinyImage(xof, false, seed);
-}
 
 } // namespace intmodel

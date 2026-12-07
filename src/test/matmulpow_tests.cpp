@@ -91,7 +91,7 @@ BOOST_AUTO_TEST_CASE(block_header_pow_hash)
     // bytes.
     uint32_t version = header_bytes[0] | (header_bytes[1] << 8) | (header_bytes[2] << 16) |
                        (uint32_t(header_bytes[3]) << 24);
-    version &= ~uint32_t(CBlockHeader::VERSION_POWV2 | CBlockHeader::VERSION_POWV3);
+    version &= ~uint32_t(CBlockHeader::VERSION_POWV3);
     header_bytes[0] = version & 0xff;
     header_bytes[1] = (version >> 8) & 0xff;
     header_bytes[2] = (version >> 16) & 0xff;

@@ -12,17 +12,17 @@
 // miner's own node through its own TP. That is the decentralization property
 // Stratum V2 provides.
 //
-// ApertureMatMul v2 (doc/pouw-v2.md): for v2 templates the Template Provider
-// also sends the block's embedding requests (extension 0x4150). The miner runs
-// the protocol model's forward pass over them itself, searches PoW tickets over
-// the resulting activations with the pinned weights, and submits the ticket
-// with SubmitUsefulWorkSolution.
+// ApertureMatMul v3 (doc/pouw-v3.md): for v3 templates the Template Provider
+// also sends the epoch's spec and the batch the miner trains over (extension
+// 0x4150). The miner runs the training's forward pass over that batch itself,
+// searches PoW tickets over the resulting activations with the pinned weights,
+// and submits the ticket with SubmitUsefulWorkSolution.
 
 #include <arith_uint256.h>
 #include <base58.h>
 #include <crypto/matmulpow.h>
-#include <crypto/matmulpow_v2.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #ifdef APERTURE_CUDA
 #include <aperture_gpu.h> // contrib/gpu-miner
 #endif
@@ -71,15 +71,15 @@ struct Options {
     unsigned int dim{512};
     unsigned int threads{std::max(1u, std::thread::hardware_concurrency())};
     int max_blocks{-1};
-    std::string model_path;   //!< -protocolmodel=<file.apm>
+    std::string model_path;   //!< -powv3model=<file.apm>
     bool tiny_model{false};   //!< -tinymodel: built-in regtest model
 };
 
-/** Useful work of a v2 template, with the miner's own forward-pass trace. */
+/** Useful work of a v3 template, with the miner's own forward-pass trace. */
 struct UsefulWork {
-    std::vector<unsigned char> batch_root, model_id;
+    std::vector<unsigned char> spec_root;
     unsigned int rank{0};
-    std::vector<std::vector<uint32_t>> requests;
+    std::vector<std::vector<uint32_t>> batch;  //!< the corpus sequences
     std::vector<intmodel::OpTrace> trace;
 };
 
@@ -97,9 +97,9 @@ struct Template {
     std::shared_ptr<const UsefulWork> useful; //!< set for v2 templates once announced
 };
 
-constexpr uint32_t VERSION_POWV2{1 << 8};
+constexpr uint32_t VERSION_POWV3{1 << 8};
 std::unique_ptr<intmodel::IntModel> g_model;
-matmulpow_v2::Backend g_backend{matmulpow_v2::BestBackend()};
+matmulpow_ticket::Backend g_backend{matmulpow_ticket::BestBackend()};
 #ifdef APERTURE_CUDA
 //! -kernel=cuda: one GPU miner, fed by a single mining thread.
 bool g_use_gpu{false};
@@ -291,7 +291,7 @@ uint256 MerkleRoot(const CMutableTransaction& coinbase, const std::vector<uint25
 }
 
 /** Serialize and send SubmitUsefulWorkSolution (extension 0x4150, type 0x02). */
-void SubmitV2(Connection& conn, const Job& job, const CBlockHeader& header, const matmulpow_v2::Ticket& t,
+void SubmitV2(Connection& conn, const Job& job, const CBlockHeader& header, const matmulpow_ticket::Ticket& t,
               const std::vector<int8_t>& panel, const CMutableTransaction& coinbase)
 {
     std::vector<uint8_t> msg;
@@ -307,11 +307,11 @@ void SubmitV2(Connection& conn, const Job& job, const CBlockHeader& header, cons
 }
 
 /**
- * ApertureMatMul v2: every r x r output tile of every weight matmul of the
- * forward pass over the block's requests is a lottery ticket; a new nonce
- * reseeds the noise (same search as the node's SolvePowV2).
+ * ApertureMatMul v3: every r x r output tile of every weight matmul of the
+ * training's forward pass over the block's batch is a lottery ticket; a new
+ * nonce reseeds the noise (the same search as the node's).
  */
-void MineV2(Connection& conn, const Options& opt, const Job& job, const CMutableTransaction& coinbase)
+void MineV3(Connection& conn, const Options& opt, const Job& job, const CMutableTransaction& coinbase)
 {
     const UsefulWork& uw{*job.tmpl.useful};
     CBlockHeader header;
@@ -320,19 +320,19 @@ void MineV2(Connection& conn, const Options& opt, const Job& job, const CMutable
     header.hashMerkleRoot = MerkleRoot(coinbase, job.tmpl.merkle_path);
     header.nTime = std::max<uint32_t>(job.ntime, static_cast<uint32_t>(time(nullptr)));
     header.nBits = job.nbits;
-    std::vector<matmulpow_v2::OpInput> inputs;
-    for (const intmodel::OpTrace& tr : uw.trace) inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
+    std::vector<matmulpow_ticket::OpInput> inputs;
+    for (const intmodel::OpTrace& tr : uw.trace) inputs.push_back(matmulpow_ticket::OpInput{tr.op, tr.rows, tr.q.data()});
     const uint256 target_le{ArithToUint256(job.target)};
     for (uint32_t nonce = 0; nonce < 0xffffffff && !g_stop; ++nonce) {
         if (g_generation.load() != job.generation) return;
         header.nNonce = nonce;
         std::vector<unsigned char> seed_input;
         VectorWriter{seed_input, 0, header};
-        seed_input.insert(seed_input.end(), uw.batch_root.begin(), uw.batch_root.end());
+        seed_input.insert(seed_input.end(), uw.spec_root.begin(), uw.spec_root.end());
         unsigned char sigma[32];
-        matmulpow_v2::Seed(seed_input.data(), seed_input.size(), sigma);
+        matmulpow_ticket::SeedV3(seed_input.data(), seed_input.size(), sigma);
         // One nonce = the noisy forward-pass matmuls; every r x r x r tile is a ticket.
-        matmulpow_v2::SearchHit hit;
+        matmulpow_ticket::SearchHit hit;
         uint64_t tickets{0};
         bool found{false};
 #ifdef APERTURE_CUDA
@@ -348,7 +348,7 @@ void MineV2(Connection& conn, const Options& opt, const Job& job, const CMutable
         } else
 #endif
         {
-            found = matmulpow_v2::SearchNonce(g_backend, sigma, uw.rank, g_model->Ops(), inputs, target_le.begin(), hit, tickets);
+            found = matmulpow_ticket::SearchNonce(g_backend, sigma, uw.rank, g_model->Ops(), inputs, target_le.begin(), hit, tickets);
         }
         g_hashes += tickets;
         if (!found) continue;
@@ -364,23 +364,24 @@ void MineV2(Connection& conn, const Options& opt, const Job& job, const CMutable
     }
 }
 
-/** Parse UsefulWorkTemplate and run the protocol model over its requests. */
+/**
+ * Parse UsefulWorkTemplate and run the training's forward pass over the
+ * batch (the useful work).
+ */
 std::optional<std::pair<uint64_t, std::shared_ptr<const UsefulWork>>> ParseUsefulWork(const std::vector<uint8_t>& payload)
 {
     if (!g_model) {
-        std::cerr << "v2 template received but no protocol model loaded (use -protocolmodel or -tinymodel)\n";
+        std::cerr << "v3 template received but no round model loaded (use -powv3model or -tinymodel)\n";
         return std::nullopt;
     }
     auto uw{std::make_shared<UsefulWork>()};
     uint64_t template_id;
     SpanReader r{payload};
-    uw->batch_root.resize(32);
-    uw->model_id.resize(32);
+    uw->spec_root.resize(32);
     uint8_t rank;
     uint16_t count;
     r >> template_id;
-    r.read(MakeWritableByteSpan(uw->batch_root));
-    r.read(MakeWritableByteSpan(uw->model_id));
+    r.read(MakeWritableByteSpan(uw->spec_root));
     r >> rank >> count;
     uw->rank = rank;
     for (uint16_t k = 0; k < count; ++k) {
@@ -388,18 +389,15 @@ std::optional<std::pair<uint64_t, std::shared_ptr<const UsefulWork>>> ParseUsefu
         r >> n;
         std::vector<uint32_t> ids(n);
         for (auto& id : ids) {
-            uint8_t b[3];
-            r >> b[0] >> b[1] >> b[2];
-            id = b[0] | (b[1] << 8) | (uint32_t{b[2]} << 16);
+            uint32_t v;
+            r >> v;
+            id = v;
         }
-        uw->requests.push_back(std::move(ids));
+        uw->batch.push_back(std::move(ids));
     }
-    if (HexStr(uw->model_id) != g_model->Apm().ModelIdHex()) {
-        std::cerr << "template model " << HexStr(uw->model_id) << " differs from the loaded model " << g_model->Apm().ModelIdHex() << "\n";
-        return std::nullopt;
-    }
-    matmulpow_v2::SetModel(g_model->Ops(), uw->rank);
-    // Forward pass over every request (the useful work); an empty batch runs EOS only.
+    matmulpow_ticket::SetModel(g_model->Ops(), uw->rank);
+    // The training's forward pass over the batch: the same pass the node
+    // recomputes, so the panel the ticket is over is the model's.
     auto merge = [&](std::vector<intmodel::OpTrace>& part) {
         if (uw->trace.empty()) {
             uw->trace = std::move(part);
@@ -410,18 +408,20 @@ std::optional<std::pair<uint64_t, std::shared_ptr<const UsefulWork>>> ParseUsefu
             uw->trace[k].rows += part[k].rows;
         }
     };
-    std::vector<std::vector<uint32_t>> inputs{uw->requests};
-    if (inputs.empty()) inputs.emplace_back();
-    for (auto ids : inputs) {
-        ids.push_back(g_model->Config().eos_token_id);
+    if (uw->batch.empty()) {
+        std::cerr << "template carries no batch\n";
+        return std::nullopt;
+    }
+    for (const auto& ids : uw->batch) {
+        std::string error;
         std::vector<intmodel::OpTrace> part;
-        if (g_model->Embed(ids, &part).empty()) {
-            std::cerr << "template request cannot be embedded\n";
+        if (!g_model->TrainingTrace(ids, part, error)) {
+            std::cerr << "the batch cannot be trained over: " << error << "\n";
             return std::nullopt;
         }
         merge(part);
     }
-    std::cout << "useful work for template " << template_id << ": " << uw->requests.size() << " embedding requests, "
+    std::cout << "useful work for template " << template_id << ": " << uw->batch.size() << " sequences, "
               << uw->trace.size() << " weight matmuls" << std::endl;
     return std::make_pair(template_id, std::shared_ptr<const UsefulWork>{uw});
 }
@@ -440,12 +440,12 @@ void Mine(Connection& conn, const Options& opt, unsigned int thread_id)
             continue;
         }
         const CMutableTransaction coinbase{BuildCoinbase(job->tmpl, opt.payout, ++extranonce)};
-        if (job->tmpl.version & VERSION_POWV2) {
+        if (job->tmpl.version & VERSION_POWV3) {
             if (!job->tmpl.useful) {
                 std::this_thread::sleep_for(std::chrono::milliseconds{20});
                 continue;
             }
-            MineV2(conn, opt, *job, coinbase);
+            MineV3(conn, opt, *job, coinbase);
             continue;
         }
         CBlockHeader header;
@@ -492,7 +492,7 @@ void Usage()
                  "                          [-dim=<n>] [-threads=<n>] [-blocks=<n>]\n"
                  "  -dim      ApertureMatMul matrix dimension: 512 (main/test), 32 (regtest)\n"
                  "  -payout   scriptPubKey for the reward (default: OP_TRUE, for testing only)\n"
-                 "  -protocolmodel=<file.apm> / -tinymodel   protocol model for ApertureMatMul v2 templates\n"
+                 "  -powv3model=<file.apm> / -tinymodel   the round model for ApertureMatMul v3 templates\n"
                  "  -kernel=scalar|avx512-vnni|cuda   v2 mining kernel (default: fastest CPU kernel)\n";
 }
 
@@ -523,7 +523,7 @@ int main(int argc, char** argv)
             opt.threads = static_cast<unsigned int>(std::stoul(val));
         } else if (key == "-blocks") {
             opt.max_blocks = std::stoi(val);
-        } else if (key == "-protocolmodel") {
+        } else if (key == "-powv3model") {
             opt.model_path = val;
         } else if (key == "-tinymodel") {
             opt.tiny_model = true;
@@ -542,8 +542,8 @@ int main(int argc, char** argv)
             return 1;
 #endif
         } else if (key == "-kernel") {
-            g_backend = val == "scalar" ? matmulpow_v2::Backend::SCALAR : matmulpow_v2::Backend::AVX512_VNNI;
-            if (!matmulpow_v2::BackendAvailable(g_backend)) {
+            g_backend = val == "scalar" ? matmulpow_ticket::Backend::SCALAR : matmulpow_ticket::Backend::AVX512_VNNI;
+            if (!matmulpow_ticket::BackendAvailable(g_backend)) {
                 std::cerr << "kernel " << val << " is not available on this CPU\n";
                 return 1;
             }
@@ -562,14 +562,14 @@ int main(int argc, char** argv)
     if (!opt.model_path.empty() || opt.tiny_model) {
         auto apm_model{std::make_unique<apm::Model>()};
         std::string error;
-        const bool loaded{opt.model_path.empty() ? apm_model->Load(intmodel::BuildTinyModel(1), error)
+        const bool loaded{opt.model_path.empty() ? apm_model->Load(intmodel::BuildTinyDecoderModel(1), error)
                                                  : apm_model->LoadFile(opt.model_path, error)};
         g_model = std::make_unique<intmodel::IntModel>();
         if (!loaded || !g_model->Init(std::move(apm_model), error)) {
             std::cerr << "cannot load protocol model: " << error << "\n";
             return 1;
         }
-        std::cout << "protocol model " << g_model->Apm().ModelIdHex() << ", kernel " << matmulpow_v2::BackendName(g_backend) << std::endl;
+        std::cout << "protocol model " << g_model->Apm().ModelIdHex() << ", kernel " << matmulpow_ticket::BackendName(g_backend) << std::endl;
     }
 
     const int fd{Connect(opt)};

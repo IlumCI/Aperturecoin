@@ -95,34 +95,6 @@ struct Params {
     /** ApertureMatMul proof-of-work matrix dimension (see doc/matmulpow.md) */
     unsigned int nMatMulDim;
     /**
-     * ApertureMatMul v2 (doc/pouw-v2.md): from this height every header carries
-     * the useful-work ticket and every block serves its embedding requests
-     * with the protocol model identified by powV2ModelId. INT_MAX = disabled.
-     */
-    int nPowV2Height{std::numeric_limits<int>::max()};
-    unsigned int nPowV2Rank{32};
-    std::string powV2ModelId;
-    /**
-     * Optimistic verification: blocks are accepted without recomputing their
-     * embedding results; wrong results are proven by fraud claims, which
-     * forfeit the offending block's coinbase (doc/pouw-v2.md, "Fraud proofs").
-     */
-    bool fPowV2Optimistic{false};
-    /** Maximum embedding requests served per block. */
-    unsigned int nMaxEmbedRequests{32};
-    /**
-     * Maximum model input tokens (protocol EOS included) served per block. It
-     * bounds the cost of fully verifying a block's results.
-     */
-    unsigned int nMaxEmbedTokens{std::numeric_limits<unsigned int>::max()};
-    /**
-     * Minimum fee, in satoshis per model input token (EOS included), that a
-     * transaction must pay for its embedding requests from nPowV2Height on.
-     * It prices the compute every validating node spends on a request; the
-     * fee market sets the price above it.
-     */
-    int64_t nMinRequestFeePerToken{0};
-    /**
      * ApertureMatMul v3 (doc/pouw-v3.md): from this height every header
      * carries the epoch's spec and a ticket over the recomputed activation
      * panel, and every block carries the batch of corpus sequences the miner

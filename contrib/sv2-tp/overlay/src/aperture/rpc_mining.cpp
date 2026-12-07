@@ -104,25 +104,20 @@ public:
             required.emplace_back(amount, CScript(script.begin(), script.end()));
             reward -= amount;
         }
-        // ApertureMatMul v2: the coinbase results serving the block's
-        // embedding requests are mandatory outputs, like the development fund.
-        const UniValue& powv2 = find_value(gbt, "powv2");
-        if (powv2.isObject()) {
-            m_powv2 = true;
-            const auto root{ParseHex(find_value(powv2, "batch_root").get_str())};
-            const auto model{ParseHex(find_value(powv2, "model_id").get_str())};
-            if (root.size() != 32 || model.size() != 32) throw RpcTransportError("bad powv2 object");
-            m_batch_root.assign(root.begin(), root.end());
-            m_model_id.assign(model.begin(), model.end());
-            m_rank = static_cast<uint8_t>(find_value(powv2, "rank").get_int());
-            for (const UniValue& req : find_value(powv2, "requests").getValues()) {
+        // ApertureMatMul v3: the epoch's spec and the batch the miner
+        // trains over. The batch is in the coinbase, so it is one of the
+        // template's outputs.
+        const UniValue& powv3 = find_value(gbt, "powv3");
+        if (powv3.isObject()) {
+            m_powv3 = true;
+            const auto root{ParseHex(find_value(powv3, "spec_root").get_str())};
+            if (root.size() != 32) throw RpcTransportError("bad powv3 object");
+            m_spec_root.assign(root.begin(), root.end());
+            m_rank = static_cast<uint8_t>(find_value(powv3, "rank").get_int());
+            for (const UniValue& seq : find_value(powv3, "batch").getValues()) {
                 std::vector<uint32_t> ids;
-                for (const UniValue& id : req.getValues()) ids.push_back(static_cast<uint32_t>(id.get_int64()));
-                m_requests.push_back(std::move(ids));
-            }
-            for (const UniValue& script_hex : find_value(powv2, "results").getValues()) {
-                const auto script{ParseHex(script_hex.get_str())};
-                required.emplace_back(0, CScript(script.begin(), script.end()));
+                for (const UniValue& id : seq.getValues()) ids.push_back(static_cast<uint32_t>(id.get_int64()));
+                m_batch.push_back(std::move(ids));
             }
         }
         const UniValue& commitment = find_value(gbt, "default_witness_commitment");
@@ -214,23 +209,23 @@ public:
     void interruptWait() override { ++m_state->interrupt_generation; }
 
     /**
-     * UsefulWorkTemplate payload (doc/stratum-v2.md): batch_root[32] model_id[32]
-     * rank:u8 request_count:u16 { token_count:u16 token_id:u24... }
+     * UsefulWorkTemplate payload (doc/stratum-v2.md): spec_root[32] rank:u8
+     * batch_count:u16 { token_count:u16 token_id:u32... }
      */
     std::vector<uint8_t> apertureUsefulWork() override
     {
-        if (!m_powv2) return {};
-        std::vector<uint8_t> out(m_batch_root);
-        out.insert(out.end(), m_model_id.begin(), m_model_id.end());
+        if (!m_powv3) return {};
+        std::vector<uint8_t> out(m_spec_root);
         out.push_back(m_rank);
         const auto u16 = [&](uint16_t v) { out.push_back(v & 0xff); out.push_back(v >> 8); };
-        u16(static_cast<uint16_t>(m_requests.size()));
-        for (const auto& ids : m_requests) {
+        u16(static_cast<uint16_t>(m_batch.size()));
+        for (const auto& ids : m_batch) {
             u16(static_cast<uint16_t>(ids.size()));
             for (uint32_t id : ids) {
                 out.push_back(id & 0xff);
                 out.push_back((id >> 8) & 0xff);
                 out.push_back((id >> 16) & 0xff);
+                out.push_back((id >> 24) & 0xff);
             }
         }
         return out;
@@ -243,8 +238,8 @@ public:
      */
     bool apertureSubmitUsefulWork(const std::vector<uint8_t>& payload, std::string& reason) override
     {
-        if (!m_powv2) {
-            reason = "template-not-v2";
+        if (!m_powv3) {
+            reason = "template-not-v3";
             return false;
         }
         CMutableTransaction coinbase;
@@ -271,10 +266,10 @@ public:
         block.vtx[0] = MakeTransactionRef(std::move(coinbase));
         block.hashMerkleRoot = BlockMerkleRoot(block);
 
-        // ApertureCoin v2 header extension after the 80 v1 header bytes:
-        // batch_root, op, tile_i, tile_j, span_s, compact size, panel.
+        // ApertureCoin v3 header extension after the 80 v1 header bytes:
+        // spec_root, op, tile_i, tile_j, span_s, compact size, panel.
         std::vector<unsigned char> raw{ParseHex(SerializeBlockHex(block))};
-        std::vector<unsigned char> ext(m_batch_root);
+        std::vector<unsigned char> ext(m_spec_root);
         for (uint16_t v : ticket) {
             ext.push_back(v & 0xff);
             ext.push_back(v >> 8);
@@ -302,10 +297,10 @@ public:
     }
 
 private:
-    bool m_powv2{false};
-    std::vector<uint8_t> m_batch_root, m_model_id;
+    bool m_powv3{false};
+    std::vector<uint8_t> m_spec_root;
     uint8_t m_rank{0};
-    std::vector<std::vector<uint32_t>> m_requests;
+    std::vector<std::vector<uint32_t>> m_batch;
     std::shared_ptr<RpcMiningState> m_state;
     CBlock m_block;
     std::vector<CAmount> m_fees;

@@ -120,13 +120,13 @@ class PoUWv3Test(BitcoinTestFramework):
         n0.generatetoaddress(ACTIVATION - 1, addr)
         self.sync_blocks()
         hdr = n0.getblockheader(n0.getbestblockhash())
-        assert "powv2" not in hdr and not hdr["version"] & 0x100
+        assert "powv3" not in hdr and not hdr["version"] & 0x100
 
         self.log.info("From the activation height every header carries the epoch's spec and a ticket")
         n0.generatetoaddress(2, addr)
         self.sync_blocks()
         hdr = n1.getblockheader(n1.getbestblockhash())
-        assert hdr["version"] & 0x200
+        assert hdr["version"] & 0x100
         # The spec's root is a uint256, so the RPC prints it in the reversed
         # byte order the node uses.
         assert_equal(bytes.fromhex(hdr["powv3"]["spec_root"])[::-1], SPEC_ROOT)

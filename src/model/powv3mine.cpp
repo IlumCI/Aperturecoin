@@ -8,7 +8,7 @@
 #include <model/powv3block.h>
 #include <model/roundmodel.h>
 
-#include <crypto/matmulpow_v2.h>
+#include <crypto/matmulpow_ticket.h>
 #include <arith_uint256.h>
 #include <pow.h>
 #include <uint256.h>
@@ -52,28 +52,28 @@ bool BuildBatch(const Consensus::Params& params, int height, intmodel::PoWBatch&
 
 bool Solve(CBlock& block, const intmodel::BatchTrace& trace, const Consensus::Params& params, uint64_t& max_tries)
 {
-    const unsigned int r = matmulpow_v2::GetRoundRank();
-    const std::vector<matmulpow_v2::Op>& ops = matmulpow_v2::GetRoundOps();
+    const unsigned int r = matmulpow_ticket::GetRank();
+    const std::vector<matmulpow_ticket::Op>& ops = matmulpow_ticket::GetOps();
     if (r == 0 || ops.empty() || max_tries == 0) return false;
     unsigned char seed_input[112], sigma[32];
     block.SerializeSeedInputV3(seed_input);
-    matmulpow_v2::SeedV3(seed_input, sizeof(seed_input), sigma);
-    std::vector<matmulpow_v2::OpInput> inputs;
+    matmulpow_ticket::SeedV3(seed_input, sizeof(seed_input), sigma);
+    std::vector<matmulpow_ticket::OpInput> inputs;
     for (const intmodel::OpTrace& tr : trace) {
         // The tiles that lie inside the activation's rows: the kernel pads
         // the rows up to a multiple of the rank, and a ticket over the
         // padding is a ticket over a panel the miner could produce without
         // running the forward pass at all.
-        inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data(), true});
+        inputs.push_back(matmulpow_ticket::OpInput{tr.op, tr.rows, tr.q.data(), true});
     }
     bool negative, overflow;
     arith_uint256 target;
     target.SetCompact(block.nBits, &negative, &overflow);
     if (negative || overflow || target == 0) return false;
     const uint256 target_le = ArithToUint256(target);
-    matmulpow_v2::SearchHit hit;
+    matmulpow_ticket::SearchHit hit;
     uint64_t tickets = 0;
-    const bool found = matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, ops, inputs, target_le.begin(), hit, tickets);
+    const bool found = matmulpow_ticket::SearchNonce(matmulpow_ticket::BestBackend(), sigma, r, ops, inputs, target_le.begin(), hit, tickets);
     max_tries = tickets >= max_tries ? 0 : max_tries - tickets;
     if (!found || !CheckProofOfWork(uint256(std::vector<unsigned char>(hit.pow, hit.pow + 32)), block.nBits, params)) return false;
     block.powv3.op = hit.ticket.op;

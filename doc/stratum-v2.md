@@ -28,15 +28,16 @@ Components
 | Reference CPU miner (solo, Template Distribution Protocol) | Done | `contrib/sv2-tp/overlay/src/aperture-sv2-miner.cpp` |
 | ApertureMatMul v2 over SV2 (useful-work extension) | Done: TP, miner, end-to-end test | `patches/0002-*`, `feature_sv2_pouw.py` |
 | End-to-end test | Done. Skipped unless `SV2TP`/`SV2MINER` are set | `test/functional/feature_sv2.py` |
-| Pool, Job Declarator and Translator proxy (SRI `sv2-apps`) | Done for v1 (pool, translator). v2 useful-work pooling done (pool and `aperture-pouw-miner`). v2 through JD is not implemented | `contrib/sri-pool`, `feature_sri_pool.py`, `feature_sri_pool_pouw.py` |
-| GPU miner | Done: CUDA/HIP kernels for v2. Not yet run on a GPU | `contrib/gpu-miner` |
+| Pool, Job Declarator and Translator proxy (SRI `sv2-apps`) | Done for v1 (pool, translator). Useful-work pooling through JD is not implemented | `contrib/sri-pool`, `feature_sri_pool.py` |
+| GPU miner | Done: CUDA/HIP kernels for the ticket machinery. Not yet run on a GPU | `contrib/gpu-miner` |
 
-ApertureMatMul v2: the useful-work extension
+ApertureMatMul v3: the useful-work extension
 --------------------------------------------
 
-A v2 header carries a batch_root, a ticket and the ticket's activation panel
-(`doc/pouw-v2.md`), and the miner needs the block's embedding requests to run
-the protocol model. The standard Template Distribution messages carry neither.
+A v3 header carries the epoch's spec, a ticket and the ticket's activation
+panel (`doc/tickets.md`), and the miner needs the block's batch to run the
+training's forward pass. The standard Template Distribution messages carry
+neither.
 ApertureCoin defines them as an SV2 **extension**:
 - `extension_type = 0x4150` ("AP") in the frame header.
 - Message types are scoped to the extension, so they cannot collide with
@@ -46,21 +47,19 @@ ApertureCoin defines them as an SV2 **extension**:
 
 | Type | Direction | Payload (little-endian) |
 |---|---|---|
-| `0x01` UsefulWorkTemplate | TP → client, right after `NewTemplate` of a v2 template | `template_id:u64` `batch_root[32]` `model_id[32]` `rank:u8` `request_count:u16` then per request `token_count:u16` `token_id:u24…` |
+| `0x01` UsefulWorkTemplate | TP → client, right after `NewTemplate` of a v3 template | `template_id:u64` `spec_root[32]` `rank:u8` `batch_count:u16` then per sequence `token_count:u16` `token_id:u32…` |
 | `0x02` SubmitUsefulWorkSolution | client → TP, instead of `SubmitSolution` | `template_id:u64` `version:u32` `timestamp:u32` `nonce:u32` `op:u16` `tile_i:u16` `tile_j:u16` `span_s:u16` `panel_len:u16` `panel[panel_len]` `coinbase_len:u32` `coinbase` (with witness) |
 
 The flow:
-1. **Node.** `apertured` runs the forward pass while it builds the template.
-   Its coinbase results (`OP_RETURN "APEM"…`) are **mandatory coinbase
-   outputs** in `NewTemplate`, like the development fund. `getblocktemplate`
-   exposes the batch as `powv2 {batch_root, model_id, rank, requests,
-   results}`.
-2. **Miner.** It loads the protocol model itself, with `-protocolmodel=<file.apm>`
-   or `-tinymodel` on regtest, and checks its model id against the template.
-   It runs the forward pass over the requests (the useful work) and searches
-   tickets over its own activations with the pinned weights. On a win it
-   sends `SubmitUsefulWorkSolution`.
-3. **Template Provider.** `sv2-tp` rebuilds the block and inserts the v2
+1. **Node.** `apertured` runs the training's forward pass while it builds
+   the template, and the block's batch is in the coinbase. `getblocktemplate`
+   exposes the epoch's spec, the rank and the batch as
+   `powv3 {spec_root, rank, batch}`.
+2. **Miner.** It loads the round model itself, with `-powv3model=<file.apm>`
+   or `-tinymodel` on regtest. It runs the training's forward pass over the
+   batch (the useful work) and searches tickets over its own activations with
+   the pinned weights. On a win it sends `SubmitUsefulWorkSolution`.
+3. **Template Provider.** `sv2-tp` rebuilds the block and inserts the v3
    header extension after the 80 v1 bytes, then calls `submitblock`.
 
 Upstream changes (`patches/0002-aperture-useful-work-extension.patch`):
@@ -76,8 +75,8 @@ The template provider only forwards opaque payloads. All ApertureCoin
 encoding lives in `overlay/src/aperture/rpc_mining.cpp`.
 
 **Pools.** An SRI pool or Job Declarator must forward the extension payloads
-to its downstream miners, and must validate shares as v2 tickets, which needs
-the protocol-model weights. The work described under "Porting the SRI pool"
+to its downstream miners, and must validate shares as tickets, which needs
+the round model's weights. The work described under "Porting the SRI pool"
 applies unchanged, plus this extension.
 
 SRI pool fork
@@ -176,7 +175,7 @@ The fork pools v2 over the same extension `0x4150`:
   does not require this, but the pool rule makes every pooled share work on
   the real inference.
 - **Block submission.** A share that meets the network target goes to sv2-tp
-  as SubmitUsefulWorkSolution. sv2-tp builds the v2 block, and the embedding
+  as SubmitUsefulWorkSolution. sv2-tp builds the block, and the training's
   results are already template coinbase outputs.
 - **Miner.** `aperture-pouw-miner` is a standard-channel miner. It runs the
   forward pass per batch and searches all tickets of every nonce with the
@@ -186,7 +185,7 @@ The fork pools v2 over the same extension `0x4150`:
   things:
   - the pooled blocks are v2 and accepted;
   - they pay the pool and keep the dev fund;
-  - they serve the embedding requests bit-identically to the node's model;
+  - they train over the block's batch bit-identically to the node's model;
   - their tickets are shares the pool accepted;
   - a miner submitting panels other than the forward pass is rejected
     (`useful-work-panel-mismatch`) before it can find a block.

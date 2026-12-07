@@ -34,8 +34,8 @@ target_include_directories(aperture_blake3 PUBLIC ${APERTURE_SRC}/src)
 # always checked against exactly what consensus runs.
 add_library(aperture_gpu STATIC
   src/aperture_gpu.cu
-  ${APERTURE_SRC}/src/crypto/matmulpow_v2.cpp
-  ${APERTURE_SRC}/src/crypto/matmulpow_v2_kernel.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_ticket.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_ticket_kernel.cpp
 )
 target_include_directories(aperture_gpu PUBLIC src ${APERTURE_SRC}/src)
 target_link_libraries(aperture_gpu PUBLIC aperture_blake3)
@@ -107,8 +107,8 @@ add_library(aperture_gpu_forward STATIC
   src/aperture_gpu_forward.cu
   ${APERTURE_SRC}/src/model/intmodel.cpp
   ${APERTURE_SRC}/src/model/apm.cpp
-  ${APERTURE_SRC}/src/crypto/matmulpow_v2.cpp
-  ${APERTURE_SRC}/src/crypto/matmulpow_v2_kernel.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_ticket.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_ticket_kernel.cpp
   ${APERTURE_SRC}/src/univalue/lib/univalue.cpp
   ${APERTURE_SRC}/src/univalue/lib/univalue_get.cpp
   ${APERTURE_SRC}/src/univalue/lib/univalue_read.cpp

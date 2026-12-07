@@ -4,7 +4,6 @@
 
 #include <consensus/tx_verify.h>
 
-#include <consensus/fraudclaim.h>
 
 #include <chainparams.h>
 #include <consensus/consensus.h>
@@ -296,9 +295,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
         assert(!coin.IsSpent());
 
         // If prev is coinbase, check that it's matured
-        // Fraud claims may take an immature coinbase: that is the forfeit
-        // (consensus/fraudclaim.h, CheckFraudClaim in validation.cpp).
-        if (coin.IsCoinBase() && nSpendHeight - coin.nHeight < COINBASE_MATURITY && !IsFraudClaimTx(tx)) {
+        if (coin.IsCoinBase() && nSpendHeight - coin.nHeight < COINBASE_MATURITY) {
             return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "bad-txns-premature-spend-of-coinbase",
                 strprintf("tried to spend coinbase at depth %d", nSpendHeight - coin.nHeight));
         }

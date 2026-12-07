@@ -3,10 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <crypto/blake3/blake3.h>
-#include <crypto/matmulpow_v2.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #include <model/apm.h>
-#include <model/embed.h>
 #include <model/intmodel.h>
 #include <model/optim.h>
 #include <model/powv3.h>
@@ -22,28 +21,9 @@
 #include <algorithm>
 #include <memory>
 
-BOOST_FIXTURE_TEST_SUITE(protocolmodel_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(modelprofile_tests, BasicTestingSetup)
 
 namespace {
-
-// Golden values from contrib/aperture-model/test/test_intprofile.py.
-const char* const TINY_WEIGHTS_ROOT = "75ed16ed07b559919dd343b24d72c06a6ae582bb55278a81264012a151e46c17";
-const char* const TINY_MODEL_ID = "f4cb7bf674eedb6bec59de9f06510ecd42599ab4a903366c4c22b56e6c2bc31d";
-const std::pair<const char*, const char*> TINY_EMBEDDINGS[] = {
-    {"", "974e6dd48a44d827fee01618ad45baaacc55bbe712dc9efbaa102d6d5615695d"},
-    {"ApertureCoin", "20857c80a0bb06d05653a933ae14062649a95c57017ed190c227791bd34111ed"},
-    {"The quick brown fox jumps over the lazy dog.", "de035429b91db700b5161e63431a8406b6d443b20d0ff4bfddf13e34dcea9eae"},
-};
-
-std::unique_ptr<intmodel::IntModel> TinyModel()
-{
-    auto apm_model = std::make_unique<apm::Model>();
-    std::string error;
-    BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyModel(1), error));
-    auto model = std::make_unique<intmodel::IntModel>();
-    BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
-    return model;
-}
 
 // The v1 decoder profile's golden values (doc/protocol-model-v3.md), from
 // contrib/aperture-model/test/test_intprofile.py.
@@ -111,25 +91,11 @@ BOOST_AUTO_TEST_CASE(integer_ops)
     }
 }
 
-BOOST_AUTO_TEST_CASE(tiny_model_golden)
-{
-    const auto model = TinyModel();
-    BOOST_CHECK_EQUAL(model->Apm().WeightsRootHex(), TINY_WEIGHTS_ROOT);
-    BOOST_CHECK_EQUAL(model->Apm().ModelIdHex(), TINY_MODEL_ID);
-    BOOST_CHECK_EQUAL(model->Ops().size(), 14U);
-    for (const auto& [text, golden] : TINY_EMBEDDINGS) {
-        const std::vector<int8_t> e = model->Embed(model->TokenizeBytes(text));
-        BOOST_REQUIRE_EQUAL(e.size(), 256U);
-        BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(e.data()), e.size()), golden);
-    }
-}
-
 BOOST_AUTO_TEST_CASE(tiny_decoder_golden)
 {
     // The v1 decoder profile: the decoder head's logits and the greedy decode,
     // bit for bit against the Python reference.
     const auto model = TinyDecoderModel();
-    BOOST_CHECK(model->IsDecoder());
     BOOST_CHECK_EQUAL(model->Apm().WeightsRootHex(), TINY_DECODER_WEIGHTS_ROOT);
     BOOST_CHECK_EQUAL(model->Apm().ModelIdHex(), TINY_DECODER_MODEL_ID);
     for (const auto& [text, golden] : TINY_DECODER_LOGITS) {
@@ -173,17 +139,6 @@ BOOST_AUTO_TEST_CASE(tiny_decoder_backward_golden)
     }
 }
 
-BOOST_AUTO_TEST_CASE(backward_needs_the_decoder_profile)
-{
-    // The v0 profile is forward-only, and a node must not compute a backward
-    // pass with the wrong arithmetic.
-    const auto model = TinyModel();
-    std::vector<intmodel::IntModel::Gradient> grads;
-    std::string error;
-    BOOST_CHECK(!model->Backprop(model->TokenizeBytes("x"), model->TokenizeBytes("x"), grads, error));
-    BOOST_CHECK(!error.empty());
-}
-
 BOOST_AUTO_TEST_CASE(round_panel)
 {
     // The proof of work's panel has to be recomputed from the round's
@@ -213,18 +168,18 @@ BOOST_AUTO_TEST_CASE(round_panel)
     BOOST_REQUIRE(!trace.empty());
 
     // The proof of work's search, over the round's activations.
-    std::vector<matmulpow_v2::OpInput> inputs;
+    std::vector<matmulpow_ticket::OpInput> inputs;
     for (const intmodel::OpTrace& tr : trace) {
-        inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
+        inputs.push_back(matmulpow_ticket::OpInput{tr.op, tr.rows, tr.q.data()});
     }
     unsigned char sigma[32];
     const unsigned char seed_input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+    matmulpow_ticket::Seed(seed_input, sizeof(seed_input), sigma);
     unsigned char target[32];
     std::memset(target, 0xff, 32); // every ticket passes, so the search is quick
-    matmulpow_v2::SearchHit hit;
+    matmulpow_ticket::SearchHit hit;
     uint64_t tickets = 0;
-    BOOST_REQUIRE(matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, model.Ops(), inputs, target, hit, tickets));
+    BOOST_REQUIRE(matmulpow_ticket::SearchNonce(matmulpow_ticket::BestBackend(), sigma, r, model.Ops(), inputs, target, hit, tickets));
     BOOST_REQUIRE(!hit.panel.empty());
 
     // And the panel, recomputed from the round's forward pass, is the same.
@@ -255,7 +210,6 @@ BOOST_AUTO_TEST_CASE(round_reexecution)
     BOOST_REQUIRE(model_ptr->Load(image, error));
     intmodel::IntModel model;
     BOOST_REQUIRE(model.Init(std::move(model_ptr), error));
-    BOOST_REQUIRE(model.IsDecoder());
 
     // A corpus: a few token sequences, in a fixed order.
     intmodel::Corpus corpus;
@@ -679,33 +633,20 @@ BOOST_AUTO_TEST_CASE(round_result_hash)
     BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v1", changed) != h);
 }
 
-BOOST_AUTO_TEST_CASE(profiles_are_separate)
+BOOST_AUTO_TEST_CASE(the_profile_is_the_only_one)
 {
-    // The two profiles are separate, not variants: the decoder profile has
-    // per-tensor activation scales and power-of-two weight scales, so the two
-    // must not be computed with the same arithmetic. A node understands both
-    // and picks the arithmetic by the model's profile.
-    {
-        auto apm_model = std::make_unique<apm::Model>();
-        std::string error;
-        BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyModel(1), error));
-        auto model = std::make_unique<intmodel::IntModel>();
-        BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
-        BOOST_CHECK(!model->IsDecoder());
-        BOOST_CHECK_EQUAL(model->Config().profile, "aperture-int-v0");
-    }
+    // There is one profile: the decoder profile, with per-tensor activation
+    // scales and power-of-two weight scales. A file that names another
+    // profile is refused, rather than computed with the wrong arithmetic.
     {
         auto apm_model = std::make_unique<apm::Model>();
         std::string error;
         BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyDecoderModel(1), error));
         auto model = std::make_unique<intmodel::IntModel>();
         BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
-        BOOST_CHECK(model->IsDecoder());
         BOOST_CHECK_EQUAL(model->Config().profile, "aperture-int-v1");
     }
     {
-        // A model whose profile and arch disagree is refused, rather than
-        // computed with the wrong arithmetic.
         auto apm_model = std::make_unique<apm::Model>();
         std::string error;
         std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
@@ -726,32 +667,33 @@ BOOST_AUTO_TEST_CASE(useful_work_recovery)
     // The noisy product that mining computes decodes to the exact useful
     // product, and every ticket tile verifiable from a header equals the
     // corresponding tile of that noisy product.
-    const auto model = TinyModel();
+    const auto model = TinyDecoderModel();
     std::vector<intmodel::OpTrace> trace;
-    model->Embed(model->TokenizeBytes("proof of useful work"), &trace);
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(model->TrainingTrace(model->TokenizeBytes("proof of useful work"), trace, error), error);
     BOOST_REQUIRE_EQUAL(trace.size(), 14U);
 
     const unsigned int r = 8;
     unsigned char sigma[32];
-    matmulpow_v2::Seed(reinterpret_cast<const unsigned char*>("header"), 6, sigma);
+    matmulpow_ticket::Seed(reinterpret_cast<const unsigned char*>("header"), 6, sigma);
 
     for (const uint16_t opi : {uint16_t{4}, uint16_t{13}}) { // gate_proj (d_in 256), down_proj (d_in 768)
         const intmodel::OpTrace& tr = trace[opi];
-        const matmulpow_v2::Op& od = model->Ops()[opi];
+        const matmulpow_ticket::Op& od = model->Ops()[opi];
         const unsigned int rows = (tr.rows + r - 1) / r * r;
         std::vector<int8_t> a(static_cast<size_t>(rows) * od.d_in, 0);
         std::copy(tr.q.begin(), tr.q.end(), a.begin());
 
         std::vector<int32_t> an, wn;
-        matmulpow_v2::NoisyOperands(sigma, r, opi, od, a.data(), rows, an, wn);
-        for (unsigned int g = 0; g < od.d_in / matmulpow_v2::GROUP; ++g) {
+        matmulpow_ticket::NoisyOperands(sigma, r, opi, od, a.data(), rows, an, wn);
+        for (unsigned int g = 0; g < od.d_in / matmulpow_ticket::GROUP; ++g) {
             std::vector<int32_t> cn(static_cast<size_t>(rows) * od.d_out, 0);
             for (unsigned int x = 0; x < rows; ++x)
                 for (unsigned int c = 0; c < od.d_out; ++c)
                     for (unsigned int k = g * 256; k < (g + 1) * 256; ++k)
                         cn[x * od.d_out + c] += an[static_cast<size_t>(x) * od.d_in + k] * wn[static_cast<size_t>(k) * od.d_out + c];
             std::vector<int32_t> dec;
-            matmulpow_v2::DecodeGroup(sigma, r, opi, od, a.data(), rows, g, wn, cn, dec);
+            matmulpow_ticket::DecodeGroup(sigma, r, opi, od, a.data(), rows, g, wn, cn, dec);
             for (unsigned int x = 0; x < rows; ++x) {
                 for (unsigned int c = 0; c < od.d_out; ++c) {
                     int32_t clean = 0;
@@ -764,7 +706,7 @@ BOOST_AUTO_TEST_CASE(useful_work_recovery)
         // Ticket tiles (K-width r) from the header-verifiable path equal the
         // corresponding r x r x r blocks of the noisy product.
         for (const uint16_t sb : {uint16_t{0}, uint16_t{5}, static_cast<uint16_t>(od.d_in / r - 1)}) {
-            matmulpow_v2::Ticket t;
+            matmulpow_ticket::Ticket t;
             t.op = opi;
             t.i = 0;
             t.j = 1;
@@ -773,7 +715,7 @@ BOOST_AUTO_TEST_CASE(useful_work_recovery)
             for (unsigned int x = 0; x < r; ++x)
                 std::copy(a.begin() + x * od.d_in + sb * r, a.begin() + x * od.d_in + (sb + 1) * r, panel.begin() + x * r);
             std::vector<int32_t> tile(r * r);
-            BOOST_REQUIRE(matmulpow_v2::TicketTile(sigma, r, od, t, panel.data(), tile.data()));
+            BOOST_REQUIRE(matmulpow_ticket::TicketTile(sigma, r, od, t, panel.data(), tile.data()));
             for (unsigned int x = 0; x < r; ++x) {
                 for (unsigned int c = 0; c < r; ++c) {
                     int32_t want = 0;
@@ -788,23 +730,23 @@ BOOST_AUTO_TEST_CASE(useful_work_recovery)
 
 BOOST_AUTO_TEST_CASE(ticket_rejects_bad_input)
 {
-    const auto model = TinyModel();
-    const matmulpow_v2::Op& od = model->Ops()[0];
+    const auto model = TinyDecoderModel();
+    const matmulpow_ticket::Op& od = model->Ops()[0];
     unsigned char sigma[32] = {0};
     std::vector<int8_t> panel(8 * 8, 0);
     std::vector<int32_t> tile(64);
-    matmulpow_v2::Ticket t;
-    BOOST_CHECK(matmulpow_v2::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
+    matmulpow_ticket::Ticket t;
+    BOOST_CHECK(matmulpow_ticket::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
     t.s = od.d_in / 8 - 1;
-    BOOST_CHECK(matmulpow_v2::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
+    BOOST_CHECK(matmulpow_ticket::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
     t.s = od.d_in / 8; // one past the last K-block
-    BOOST_CHECK(!matmulpow_v2::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
+    BOOST_CHECK(!matmulpow_ticket::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
     t.s = 0;
     t.j = od.d_out / 8;
-    BOOST_CHECK(!matmulpow_v2::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
+    BOOST_CHECK(!matmulpow_ticket::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
     t.j = 0;
     panel[5] = 96; // above QMAX
-    BOOST_CHECK(!matmulpow_v2::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
+    BOOST_CHECK(!matmulpow_ticket::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
 }
 
 BOOST_AUTO_TEST_CASE(powv3_spec_golden)
@@ -966,19 +908,19 @@ BOOST_AUTO_TEST_CASE(powv3_panel_is_recomputed)
     BOOST_REQUIRE_EQUAL(trace.size(), model.Ops().size());
 
     // The proof of work's search, over the batch's activations.
-    std::vector<matmulpow_v2::OpInput> inputs;
+    std::vector<matmulpow_ticket::OpInput> inputs;
     for (const intmodel::OpTrace& tr : trace) {
-        inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
+        inputs.push_back(matmulpow_ticket::OpInput{tr.op, tr.rows, tr.q.data()});
     }
     const unsigned int r = 8;
     unsigned char sigma[32];
     const unsigned char seed_input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+    matmulpow_ticket::Seed(seed_input, sizeof(seed_input), sigma);
     unsigned char target[32];
     std::memset(target, 0xff, 32); // every ticket passes, so the search is quick
-    matmulpow_v2::SearchHit hit;
+    matmulpow_ticket::SearchHit hit;
     uint64_t tickets = 0;
-    BOOST_REQUIRE(matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, model.Ops(), inputs, target, hit, tickets));
+    BOOST_REQUIRE(matmulpow_ticket::SearchNonce(matmulpow_ticket::BestBackend(), sigma, r, model.Ops(), inputs, target, hit, tickets));
     BOOST_REQUIRE(!hit.panel.empty());
 
     // And the panel, recomputed from the batch's forward pass, is the same.
@@ -1055,17 +997,6 @@ BOOST_AUTO_TEST_CASE(powv3_panel_is_the_training_forward)
     // The two paths differ: the training's is the one the backward pass
     // differentiates, and it covers fewer rows.
     BOOST_CHECK(training[0].rows < inference[0].rows);
-}
-
-BOOST_AUTO_TEST_CASE(powv3_training_trace_needs_the_decoder_profile)
-{
-    // The training's forward pass needs the backward pass's profile: the
-    // v0 profile is forward-only, so it has no training to speak of.
-    const auto model = TinyModel();
-    std::vector<intmodel::OpTrace> trace;
-    std::string error;
-    BOOST_CHECK(!model->TrainingTrace({1, 2, 3}, trace, error));
-    BOOST_CHECK(!error.empty());
 }
 
 BOOST_AUTO_TEST_CASE(powv3_block_body)
@@ -1250,10 +1181,10 @@ BOOST_AUTO_TEST_CASE(powv3_exact_rows_leaves_the_padding_out)
 
     // An op with d_in = 8 and d_out = 8, and an activation of `rows` rows.
     std::vector<int8_t> w(r * r, 1);
-    std::vector<matmulpow_v2::Op> ops{matmulpow_v2::Op{r, r, w.data()}};
+    std::vector<matmulpow_ticket::Op> ops{matmulpow_ticket::Op{r, r, w.data()}};
     std::vector<int8_t> a(rows * r, 1);
-    std::vector<matmulpow_v2::OpInput> inputs{matmulpow_v2::OpInput{0, rows, a.data(), true}};
-    std::vector<matmulpow_v2::OpInput> padded{matmulpow_v2::OpInput{0, rows, a.data(), false}};
+    std::vector<matmulpow_ticket::OpInput> inputs{matmulpow_ticket::OpInput{0, rows, a.data(), true}};
+    std::vector<matmulpow_ticket::OpInput> padded{matmulpow_ticket::OpInput{0, rows, a.data(), false}};
 
     unsigned char sigma[32];
     std::memset(sigma, 0x5a, sizeof(sigma));
@@ -1263,13 +1194,13 @@ BOOST_AUTO_TEST_CASE(powv3_exact_rows_leaves_the_padding_out)
     // The exact-rows search visits only the tiles inside the activation's
     // rows: one tile (rows / r = 1), where the padding would give two.
     uint64_t exact = 0, all = 0;
-    matmulpow_v2::EnumerateTickets(matmulpow_v2::Backend::SCALAR, sigma, r, ops, inputs,
-                                   [&](const matmulpow_v2::Ticket&, const unsigned char[32]) {
+    matmulpow_ticket::EnumerateTickets(matmulpow_ticket::Backend::SCALAR, sigma, r, ops, inputs,
+                                   [&](const matmulpow_ticket::Ticket&, const unsigned char[32]) {
                                        ++exact;
                                        return true;
                                    });
-    matmulpow_v2::EnumerateTickets(matmulpow_v2::Backend::SCALAR, sigma, r, ops, padded,
-                                   [&](const matmulpow_v2::Ticket&, const unsigned char[32]) {
+    matmulpow_ticket::EnumerateTickets(matmulpow_ticket::Backend::SCALAR, sigma, r, ops, padded,
+                                   [&](const matmulpow_ticket::Ticket&, const unsigned char[32]) {
                                        ++all;
                                        return true;
                                    });
@@ -1286,17 +1217,10 @@ BOOST_AUTO_TEST_CASE(powv3_the_ticket_is_the_round_models)
     // The test checks the two registries are separate and that the round's
     // ops are the round model's.
     const auto round_model = TinyDecoderModel();
-    matmulpow_v2::SetRoundModel(round_model->Ops(), 8);
-    BOOST_REQUIRE(matmulpow_v2::HasRoundModel());
-    BOOST_CHECK_EQUAL(matmulpow_v2::GetRoundOps().size(), round_model->Ops().size());
-    BOOST_CHECK_EQUAL(matmulpow_v2::GetRoundRank(), 8U);
-    // And the round's ops are not the market's: the two models are
-    // different, so the ticket would be over different weights.
-    const auto market_model = TinyModel();
-    matmulpow_v2::SetModel(market_model->Ops(), 8);
-    BOOST_REQUIRE(matmulpow_v2::HasModel());
-    BOOST_CHECK(matmulpow_v2::GetOps().size() != matmulpow_v2::GetRoundOps().size() ||
-               matmulpow_v2::GetOps().data() != matmulpow_v2::GetRoundOps().data());
+    matmulpow_ticket::SetModel(round_model->Ops(), 8);
+    BOOST_REQUIRE(matmulpow_ticket::HasModel());
+    BOOST_CHECK_EQUAL(matmulpow_ticket::GetOps().size(), round_model->Ops().size());
+    BOOST_CHECK_EQUAL(matmulpow_ticket::GetRank(), 8U);
 }
 
 BOOST_AUTO_TEST_CASE(powv3_the_spec_of_the_chain)
@@ -1396,49 +1320,6 @@ BOOST_AUTO_TEST_CASE(powv3_the_round_replays)
     wrong_corpus.corpus_root = std::vector<unsigned char>(32, 0x42);
     BOOST_CHECK(!roundmodel::ReplayRound(wrong_corpus, corpus, replay, error));
     BOOST_CHECK(!error.empty());
-}
-
-BOOST_AUTO_TEST_CASE(fraud_proofs)
-{
-    // One-step fraud proofs over the per-layer state commitments.
-    const auto model = TinyModel();
-    const std::vector<uint32_t> input = model->TokenizeBytes("fraud proof");
-    embed::Result honest;
-    honest.embedding = model->Embed(input, nullptr, &honest.states);
-    BOOST_REQUIRE_EQUAL(honest.states.size(), 3U);
-    embed::FraudProof proof;
-    BOOST_CHECK(!embed::BuildFraudProof(*model, input, honest, 0, proof));
-
-    for (uint8_t step = 0; step <= 3; ++step) {
-        embed::Result cheat = honest;
-        if (step == 3) {
-            cheat.embedding[5] ^= 1;
-        } else {
-            cheat.states[step][0] ^= 1;
-        }
-        BOOST_REQUIRE(embed::BuildFraudProof(*model, input, cheat, 7, proof));
-        BOOST_CHECK_EQUAL(proof.step, step);
-        BOOST_CHECK_EQUAL(proof.result_index, 7);
-        std::string why;
-        BOOST_CHECK(embed::VerifyFraudProof(*model, input, cheat, proof, why));
-        // The same proof does not convict the honest result.
-        BOOST_CHECK(!embed::VerifyFraudProof(*model, input, honest, proof, why));
-        // Round trip through the claim script.
-        embed::FraudProof parsed;
-        BOOST_REQUIRE(embed::ParseFraudProof(embed::MakeFraudProofScript(proof), parsed));
-        BOOST_CHECK(parsed.step == proof.step && parsed.state == proof.state && parsed.result_index == proof.result_index);
-        if (!proof.state.empty()) {
-            // A state that is not the committed input is refused.
-            embed::FraudProof forged = proof;
-            forged.state[0] += 1;
-            BOOST_CHECK(!embed::VerifyFraudProof(*model, input, cheat, forged, why));
-            BOOST_CHECK_EQUAL(why, "state does not match the committed input");
-        }
-    }
-    // Result scripts round trip with their state commitments.
-    embed::Result parsed;
-    BOOST_REQUIRE(embed::ParseResult(embed::MakeResultScript(honest), parsed));
-    BOOST_CHECK(parsed.states == honest.states && parsed.embedding == honest.embedding);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

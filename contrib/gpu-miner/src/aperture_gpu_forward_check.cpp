@@ -24,7 +24,7 @@
 // wrong.
 //
 // The test runs the *whole* forward pass with the device doing the
-// products: the embedding, the norms, the rope, the attention and the head
+// products: the token embedding, the norms, the rope, the attention and the head
 // are the same code on both sides, and the products are the only part
 // where the hardware can differ. The states after each layer and the final
 // logits are compared, because that is what a round's result commits to.

@@ -128,7 +128,6 @@ BITCOIN_CORE_H = \
   compat/sanity.h \
   compressor.h \
   consensus/consensus.h \
-  consensus/fraudclaim.h \
   consensus/tx_check.h \
   consensus/tx_verify.h \
   core_io.h \
@@ -158,7 +157,6 @@ BITCOIN_CORE_H = \
   miner.h \
   model/apm.h \
   model/corpusstore.h \
-  model/embed.h \
   model/intmodel.h \
   model/optim.h \
   model/powv3.h \
@@ -327,7 +325,6 @@ libbitcoin_server_a_SOURCES = \
   pow.cpp \
   rest.cpp \
   rpc/blockchain.cpp \
-  rpc/embed.cpp \
   rpc/mining.cpp \
   rpc/misc.cpp \
   rpc/net.cpp \
@@ -419,10 +416,10 @@ crypto_libbitcoin_crypto_base_a_SOURCES = \
   crypto/hmac_sha512.h \
   crypto/matmulpow.cpp \
   crypto/matmulpow.h \
-  crypto/matmulpow_v2.cpp \
-  crypto/matmulpow_v2.h \
-  crypto/matmulpow_v2_kernel.cpp \
-  crypto/matmulpow_v2_kernel.h \
+  crypto/matmulpow_ticket.cpp \
+  crypto/matmulpow_ticket.h \
+  crypto/matmulpow_ticket_kernel.cpp \
+  crypto/matmulpow_ticket_kernel.h \
   crypto/poly1305.h \
   crypto/poly1305.cpp \
   crypto/ripemd160.cpp \
@@ -506,7 +503,6 @@ libbitcoin_common_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libbitcoin_common_a_SOURCES = \
   model/apm.cpp \
   model/corpusstore.cpp \
-  model/embed.cpp \
   model/intmodel.cpp \
   model/optim.cpp \
   model/powv3.cpp \

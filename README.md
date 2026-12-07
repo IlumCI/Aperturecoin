@@ -16,8 +16,8 @@ Chain parameters
 
 | Parameter          | Value                                                                    |
 |--------------------|--------------------------------------------------------------------------|
-| Proof of work      | ApertureMatMul v2 from block 1: mining runs the protocol embedding model (Qwen3-Embedding-0.6B, integer profile) over paid requests, results checked by every full node ([doc/pouw-v2.md](doc/pouw-v2.md)) |
-| Inference pricing  | at least 100 sat per request token, 1,024 tokens per block; `estimaterequestfee`, `getusefulshare` |
+| Proof of work      | ApertureMatMul v3 from block 1: mining runs the training's forward pass over the epoch's corpus, and every full node recomputes the panel it mines over ([doc/pouw-v3.md](doc/pouw-v3.md)) |
+| Ticket machinery   | KW low-rank noise, one ticket per r x r output tile, [doc/tickets.md](doc/tickets.md) |
 | Block interval     | 120 s                                                                    |
 | Difficulty         | ASERT (aserti3-2d), per block, 2-day half-life, anchored at block 1      |
 | Block subsidy      | 50 SCIENCE, halving every 1,051,200 blocks (~4 years)                    |
@@ -26,7 +26,7 @@ Chain parameters
 | Soft forks         | P2SH, BIP34/65/66, CSV, SegWit, Taproot enforced from genesis            |
 | Native tokens      | fungible + NFT (CashTokens semantics) from genesis, see [doc/tokens.md](doc/tokens.md) |
 | Agent layer        | covenants, mandates, atomic payments, batch auctions: [covenants](doc/covenants.md), [mandates](doc/agent-mandates.md), [payments](doc/agent-payments.md), [auctions](doc/batch-auctions.md) |
-| Roadmap (drafts)   | useful-work PoW v2 (mining runs the protocol embedding model) [doc/pouw-v2.md](doc/pouw-v2.md), [doc/protocol-model.md](doc/protocol-model.md); agent research market [doc/research-market.md](doc/research-market.md) |
+| Roadmap (drafts)   | the research market: the rounds the chain trains, and how they are settled [doc/research-market.md](doc/research-market.md); the integer profile [doc/protocol-model-v3.md](doc/protocol-model-v3.md) |
 | Mining protocol    | Stratum V2 Template Provider + reference miner, see [doc/stratum-v2.md](doc/stratum-v2.md) |
 | MWEB               | removed (Bitcoin transaction, block and undo serialization)              |
 | Addresses          | `sci1...` (bech32/bech32m), `A...` (P2PKH), `a...` (P2SH)                |

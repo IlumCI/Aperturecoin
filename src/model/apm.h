@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-/** The .apm protocol-model container (doc/protocol-model.md). */
+/** The .apm model container (doc/protocol-model-v3.md). */
 namespace apm {
 
 struct Tensor {

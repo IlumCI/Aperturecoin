@@ -12,7 +12,7 @@
 #include <core_io.h>
 #include <key_io.h>
 #include <miner.h>
-#include <model/embed.h>
+#include <model/powv3block.h>
 #include <model/powv3mine.h>
 #include <net.h>
 #include <node/context.h>
@@ -110,7 +110,7 @@ static RPCHelpMan getnetworkhashps()
     };
 }
 
-static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& max_tries, unsigned int& extra_nonce, uint256& block_hash, const std::vector<intmodel::OpTrace>* powv2_trace = nullptr, const intmodel::BatchTrace* powv3_trace = nullptr)
+static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& max_tries, unsigned int& extra_nonce, uint256& block_hash, const intmodel::BatchTrace* powv3_trace = nullptr)
 {
     block_hash.SetNull();
 
@@ -121,16 +121,6 @@ static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& 
 
     CChainParams chainparams(Params());
 
-    if (block.IsPowV2()) {
-        // ApertureMatMul v2: every weight-matmul tile of the block's forward
-        // pass is a ticket; a new nonce gives new noise (doc/pouw-v2.md).
-        if (!powv2_trace) throw JSONRPCError(RPC_INTERNAL_ERROR, "missing ApertureMatMul v2 trace");
-        while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !ShutdownRequested()) {
-            if (SolvePowV2(block, *powv2_trace, chainparams.GetConsensus(), max_tries)) break;
-            ++block.nNonce;
-        }
-        if (max_tries == 0 && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus())) return false;
-    }
     if (block.IsPowV3()) {
         // ApertureMatMul v3: the ticket is over the training's own
         // activation panel, and the node recomputes it (doc/pouw-v3.md).
@@ -141,7 +131,7 @@ static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& 
         }
         if (max_tries == 0 && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus())) return false;
     }
-    while (!block.IsPowV2() && !block.IsPowV3() && max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus()) && !ShutdownRequested()) {
+    while (!block.IsPowV3() && max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus()) && !ShutdownRequested()) {
         ++block.nNonce;
         --max_tries;
     }
@@ -181,7 +171,7 @@ static UniValue generateBlocks(ChainstateManager& chainman, const CTxMemPool& me
         CBlock *pblock = &pblocktemplate->block;
 
         uint256 block_hash;
-        if (!GenerateBlock(chainman, *pblock, nMaxTries, nExtraNonce, block_hash, &pblocktemplate->powv2_trace, &pblocktemplate->powv3_trace)) {
+        if (!GenerateBlock(chainman, *pblock, nMaxTries, nExtraNonce, block_hash, &pblocktemplate->powv3_trace)) {
             break;
         }
 
@@ -399,11 +389,6 @@ static RPCHelpMan generateblock()
 
     // Add transactions
     block.vtx.insert(block.vtx.end(), txs.begin(), txs.end());
-    std::vector<intmodel::OpTrace> powv2_trace;
-    if (block.IsPowV2()) {
-        std::string error;
-        if (!FillPowV2Body(block, powv2_trace, error)) throw JSONRPCError(RPC_VERIFY_ERROR, error);
-    }
     intmodel::BatchTrace powv3_trace;
     if (block.IsPowV3()) {
         std::string error;
@@ -424,7 +409,7 @@ static RPCHelpMan generateblock()
     uint64_t max_tries{DEFAULT_MAX_TRIES};
     unsigned int extra_nonce{0};
 
-    if (!GenerateBlock(EnsureChainman(request.context), block, max_tries, extra_nonce, block_hash, &powv2_trace, &powv3_trace) || block_hash.IsNull()) {
+    if (!GenerateBlock(EnsureChainman(request.context), block, max_tries, extra_nonce, block_hash, &powv3_trace) || block_hash.IsNull()) {
         throw JSONRPCError(RPC_MISC_ERROR, "Failed to make block.");
     }
 
@@ -772,15 +757,12 @@ static RPCHelpMan getblocktemplate()
                             {RPCResult::Type::STR_HEX, "script", "scriptPubKey the coinbase must pay"},
                             {RPCResult::Type::NUM, "amount", "minimum amount in satoshis"},
                         }},
-                        {RPCResult::Type::OBJ, "powv2", /* optional */ true, "ApertureMatMul v2 work (doc/pouw-v2.md, doc/stratum-v2.md)",
+                        {RPCResult::Type::OBJ, "powv3", /* optional */ true, "ApertureMatMul v3 work (doc/pouw-v3.md)",
                         {
-                            {RPCResult::Type::STR_HEX, "batch_root", "header batch_root, raw byte order"},
-                            {RPCResult::Type::STR_HEX, "model_id", "protocol model id"},
+                            {RPCResult::Type::STR_HEX, "spec_root", "the epoch's spec commitment"},
                             {RPCResult::Type::NUM, "rank", "ticket tile size r"},
-                            {RPCResult::Type::ARR, "requests", "token ids of every embedding request, in block order (EOS not included)",
-                                {{RPCResult::Type::ARR, "", "", {{RPCResult::Type::NUM, "", "token id"}}}}},
-                            {RPCResult::Type::ARR, "results", "coinbase result outputs (value 0) the coinbase must contain, in order",
-                                {{RPCResult::Type::STR_HEX, "", "scriptPubKey"}}},
+                            {RPCResult::Type::ARR, "batch", "the corpus sequences the miner trains over, in order",
+                                {{RPCResult::Type::ARR, "", "token ids", {{RPCResult::Type::NUM, "", "token id"}}}}},
                         }},
                         {RPCResult::Type::STR, "longpollid", "an id to include with a request to longpoll on an update to this template"},
                         {RPCResult::Type::STR, "target", "The hash target"},
@@ -1093,26 +1075,24 @@ static RPCHelpMan getblocktemplate()
         devfund.pushKV("amount", (int64_t)nDevFund);
         result.pushKV("devfund", devfund);
     }
-    if (pblock->IsPowV2()) {
-        const intmodel::IntModel* model = embed::GetProtocolModel();
-        UniValue v2(UniValue::VOBJ);
-        v2.pushKV("batch_root", HexStr(pblock->powv2.batch_root));
-        v2.pushKV("model_id", model ? model->Apm().ModelIdHex() : "");
-        v2.pushKV("rank", (int)consensusParams.nPowV2Rank);
-        UniValue requests(UniValue::VARR);
-        for (const embed::Request& r : embed::CollectRequests(*pblock)) {
-            UniValue ids(UniValue::VARR);
-            for (uint32_t id : r.ids) ids.push_back((int64_t)id);
-            requests.push_back(ids);
+    if (pblock->IsPowV3()) {
+        // ApertureMatMul v3 (doc/pouw-v3.md): the epoch's spec, the ticket's
+        // rank and the batch the miner trains over. The batch is the height's
+        // window, so the miner does not choose the data.
+        const std::vector<intmodel::PoWBatch> batches = powv3block::CollectBatches(*pblock);
+        UniValue v3(UniValue::VOBJ);
+        v3.pushKV("spec_root", HexStr(pblock->powv3.spec_root));
+        v3.pushKV("rank", (int)consensusParams.nPowV3Rank);
+        UniValue batch(UniValue::VARR);
+        if (batches.size() == 1) {
+            for (const intmodel::PoWBatchEntry& e : batches[0].entries) {
+                UniValue seq(UniValue::VARR);
+                for (uint32_t id : e.ids) seq.push_back((int64_t)id);
+                batch.push_back(seq);
+            }
         }
-        v2.pushKV("requests", requests);
-        UniValue results(UniValue::VARR);
-        for (const CTxOut& out : pblock->vtx[0]->vout) {
-            embed::Result r;
-            if (embed::ParseResult(out.scriptPubKey, r)) results.push_back(HexStr(out.scriptPubKey));
-        }
-        v2.pushKV("results", results);
-        result.pushKV("powv2", v2);
+        v3.pushKV("batch", batch);
+        result.pushKV("powv3", v3);
     }
     result.pushKV("longpollid", ::ChainActive().Tip()->GetBlockHash().GetHex() + ToString(nTransactionsUpdatedLast));
     result.pushKV("target", hashTarget.GetHex());

@@ -171,7 +171,7 @@ std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Pa
     // of work runs on the round's model, and the panel is an activation of
     // that model. Using the market's rank here would size the panel from
     // the wrong model.
-    const unsigned int r = matmulpow_v2::GetRoundRank();
+    const unsigned int r = matmulpow_ticket::GetRank();
     if (block.powv3.panel.size() != r * r) return "bad-powv3-panel-size";
     std::string why;
     if (!intmodel::PoWPanelMatches(model, batch, block.powv3.op, block.powv3.tile_i, block.powv3.span_s, r,

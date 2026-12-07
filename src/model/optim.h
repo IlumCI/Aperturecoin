@@ -46,7 +46,7 @@
  * This is a line-by-line port of contrib/aperture-model/aperture_model/optim.py
  * and the two must agree bit for bit (the golden vectors in
  * contrib/aperture-model/test/test_optimizer.py and in
- * src/test/protocolmodel_tests.cpp).
+ * src/test/modelprofile_tests.cpp).
  */
 namespace intmodel {
 

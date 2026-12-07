@@ -65,23 +65,23 @@ diff -ruN '--exclude=target' stratum/sv2/channels-sv2/src/aperture.rs sv2-apps/a
 +}
 +
 +/// nVersion bit of an ApertureMatMul v2 (proof of useful work) header.
-+pub const VERSION_POWV2: u32 = 0x100;
++pub const VERSION_POWV3: u32 = 0x100;
 +
 +/// Verifies a v2 share: `(template_id, 80-byte header, ticket TLV value)` to the
 +/// ticket's proof-of-work hash (raw bytes, compared little endian), or the
 +/// SV2 error code to reject it with. Registered by the application, which
 +/// holds the protocol model; this crate has no model.
-+pub type PowV2Verifier = dyn Fn(Option<u64>, &[u8; 80], &[u8]) -> Result<[u8; 32], &'static str> + Send + Sync;
++pub type PowV3Verifier = dyn Fn(Option<u64>, &[u8; 80], &[u8]) -> Result<[u8; 32], &'static str> + Send + Sync;
 +
-+static POWV2_VERIFIER: std::sync::OnceLock<Box<PowV2Verifier>> = std::sync::OnceLock::new();
++static POWV3_VERIFIER: std::sync::OnceLock<Box<PowV3Verifier>> = std::sync::OnceLock::new();
 +
 +/// Install the v2 share verifier (once per process).
-+pub fn set_powv2_verifier(f: Box<PowV2Verifier>) -> bool {
-+    POWV2_VERIFIER.set(f).is_ok()
++pub fn set_powv3_verifier(f: Box<PowV3Verifier>) -> bool {
++    POWV3_VERIFIER.set(f).is_ok()
 +}
 +
 +/// Error code for a v2 job share without a valid ticket.
-+pub const ERROR_CODE_POWV2_TICKET: &str = "invalid-useful-work-ticket";
++pub const ERROR_CODE_POWV3_TICKET: &str = "invalid-useful-work-ticket";
 +
 +/// Proof-of-work hash of a share: ApertureMatMul v1 for v1 jobs; for v2 jobs
 +/// the ticket hash of the attached ticket, checked by the registered verifier.
@@ -91,11 +91,11 @@ diff -ruN '--exclude=target' stratum/sv2/channels-sv2/src/aperture.rs sv2-apps/a
 +    header: &Header,
 +    ticket: Option<&[u8]>,
 +) -> Result<BlockHash, &'static str> {
-+    if job_version & VERSION_POWV2 == 0 {
++    if job_version & VERSION_POWV3 == 0 {
 +        return Ok(pow_block_hash(header));
 +    }
-+    let (Some(ticket), Some(verify)) = (ticket, POWV2_VERIFIER.get()) else {
-+        return Err(ERROR_CODE_POWV2_TICKET);
++    let (Some(ticket), Some(verify)) = (ticket, POWV3_VERIFIER.get()) else {
++        return Err(ERROR_CODE_POWV3_TICKET);
 +    };
 +    let raw = bitcoin::consensus::serialize(header);
 +    let bytes: [u8; 80] = raw.as_slice().try_into().expect("block headers serialize to 80 bytes");
@@ -166,7 +166,7 @@ diff -ruN '--exclude=target' stratum/sv2/channels-sv2/src/aperture.rs sv2-apps/a
 +            bits: bitcoin::CompactTarget::from_consensus(0x207fffff),
 +            nonce: 2,
 +        };
-+        assert!(set_powv2_verifier(Box::new(|template_id, h, t| {
++        assert!(set_powv3_verifier(Box::new(|template_id, h, t| {
 +            assert_eq!(template_id, Some(7));
 +            assert_eq!(h[0..4], 0x2000_0100u32.to_le_bytes());
 +            if t == [1, 2] {
@@ -176,10 +176,10 @@ diff -ruN '--exclude=target' stratum/sv2/channels-sv2/src/aperture.rs sv2-apps/a
 +            }
 +        })));
 +        // v2 job: no ticket, a bad ticket, a good ticket.
-+        assert_eq!(share_pow_hash(VERSION_POWV2, Some(7), &header, None), Err(ERROR_CODE_POWV2_TICKET));
-+        assert_eq!(share_pow_hash(VERSION_POWV2, Some(7), &header, Some(&[3])), Err("bad-ticket"));
++        assert_eq!(share_pow_hash(VERSION_POWV3, Some(7), &header, None), Err(ERROR_CODE_POWV3_TICKET));
++        assert_eq!(share_pow_hash(VERSION_POWV3, Some(7), &header, Some(&[3])), Err("bad-ticket"));
 +        assert_eq!(
-+            share_pow_hash(VERSION_POWV2, Some(7), &header, Some(&[1, 2])).unwrap(),
++            share_pow_hash(VERSION_POWV3, Some(7), &header, Some(&[1, 2])).unwrap(),
 +            BlockHash::from_byte_array([9; 32])
 +        );
 +        // v1 job: the ticket is ignored, the header hash is used.

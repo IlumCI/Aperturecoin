@@ -3,8 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <crypto/blake3/blake3.h>
-#include <crypto/matmulpow_v2.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #include <model/apm.h>
 #include <model/intmodel.h>
 #include <random.h>
@@ -14,9 +14,9 @@
 
 #include <map>
 
-using namespace matmulpow_v2;
+using namespace matmulpow_ticket;
 
-BOOST_FIXTURE_TEST_SUITE(matmulpow_v2_kernel_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(matmulpow_ticket_kernel_tests, BasicTestingSetup)
 
 namespace {
 
@@ -31,7 +31,7 @@ std::unique_ptr<intmodel::IntModel> Tiny()
 {
     auto apm_model = std::make_unique<apm::Model>();
     std::string error;
-    BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyModel(1), error));
+    BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyDecoderModel(1), error));
     auto model = std::make_unique<intmodel::IntModel>();
     BOOST_REQUIRE(model->Init(std::move(apm_model), error));
     return model;

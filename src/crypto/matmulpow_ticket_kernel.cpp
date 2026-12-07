@@ -2,7 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
@@ -20,7 +20,7 @@
 #include <immintrin.h>
 #endif
 
-namespace matmulpow_v2 {
+namespace matmulpow_ticket {
 namespace {
 
 const char NOISE_TAG[] = "ApertureMatMul/v2/noise";
@@ -594,4 +594,4 @@ void Blake3OneBlock16(Backend backend, const unsigned char* const msgs[16], cons
     for (int k = 0; k < 16; ++k) HashOneScalar(msgs[k], lens[k], out[k]);
 }
 
-} // namespace matmulpow_v2
+} // namespace matmulpow_ticket

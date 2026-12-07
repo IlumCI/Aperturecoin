@@ -64,8 +64,6 @@ def matrices(model):
         q_name, s_name = _tensor_names(name)
         q = np.asarray(model.t[q_name], dtype=np.int64)
         exps = np.asarray(model.t[s_name], dtype=np.int64)
-        if not model.exponent_scales:
-            raise ValueError("a round trains the v1 profile's weight scales")
         out.append((name, q.shape[0], q.shape[1], exps, q.reshape(-1)))
     return out
 

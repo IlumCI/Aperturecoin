@@ -14,20 +14,26 @@ testnet soak:
 
 - [ ] **Miners:** at least 5 independent mining operators (not the
       project), with at least one CPU and one GPU miner.
-- [ ] **Demand:** at least 2,000 paid embedding requests served, from at least
-      3 independent payers (wallets the project does not control).
+- [ ] **The epoch's assets:** the corpus and the student are the epoch's, and
+      every node that joins the testnet computes the same spec from the
+      chain's parameters - the same corpus root, the same weights root, the
+      same seed, the same optimizer's constants.
 - [ ] **Verification:** at least 2 independent full nodes have recomputed
-      every served result (`checkblockembeddings` over the whole soak) with
-      zero mismatches.
+      every block's panel over the whole soak with zero mismatches, and every
+      round in the registry replays to the same weights on both of them
+      (`replayround`).
 - [ ] **Security assumption:** the bounty on assumption A1 and Fold
-      (`doc/pouw-v2.md`) has been open for at least 4 weeks without a break.
+      (`doc/tickets.md`) has been open for at least 4 weeks without a break.
 - [ ] **GPU:** `gpu_selftest` passes on at least one NVIDIA and one AMD GPU.
-- [ ] **Transparency:** the useful share (`getusefulshare 2016`) is published
-      weekly from the first testnet week.
+- [ ] **The one published number:** the Value Destruction Ratio
+      (`doc/revenue.md`) is published, because it is the one auditable number
+      that distinguishes this chain from Pearl.
 
-There is deliberately no minimum useful share: it is bounded by paid demand
-per block, not by miner behaviour (`doc/pouw-v2.md`, "Usefulness
-accounting"). It is published, not gated.
+There is deliberately no minimum useful share. The work is produced by the
+chain rather than demanded by it, so there is no demand ceiling to decay
+against - and the improvement rate (the fraction of rounds whose candidate
+was promoted, and the score delta per promoted round) is the operational
+number, not a publication obligation.
 
 With a public testnet running, these gates can be met in about 5 to 6
 weeks; the soak below is the long pole.

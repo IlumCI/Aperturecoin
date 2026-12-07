@@ -288,7 +288,7 @@ bool PoWPanelMatches(const IntModel& model, const PoWBatch& batch, uint16_t op,
                      uint32_t tile_i, uint32_t span_s, unsigned int r,
                      const std::vector<int8_t>& claimed, std::string& why)
 {
-    const std::vector<matmulpow_v2::Op>& ops = model.Ops();
+    const std::vector<matmulpow_ticket::Op>& ops = model.Ops();
     if (op >= ops.size()) {
         why = "the ticket names an op the model does not have";
         return false;

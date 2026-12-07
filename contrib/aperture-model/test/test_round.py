@@ -20,7 +20,7 @@ from aperture_sdk.round import (RoundInputs, RoundCommit, Corpus, result_commitm
                                 hash_round_weights, find_commits)
 
 # The golden values, from the node's implementation
-# (src/test/protocolmodel_tests.cpp). The inputs are written out rather than
+# (src/test/modelprofile_tests.cpp). The inputs are written out rather than
 # generated, so that the two implementations cannot disagree about them.
 CORPUS_ROOT = bytes(range(32))
 SEED = bytes(range(32, 64))

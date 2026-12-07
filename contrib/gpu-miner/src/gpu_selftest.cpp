@@ -14,7 +14,7 @@
 #include <cstring>
 #include <random>
 
-using namespace matmulpow_v2;
+using namespace matmulpow_ticket;
 
 int main()
 {

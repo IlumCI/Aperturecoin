@@ -36,7 +36,7 @@ EPS_Q16 = 1
 REPETITIONS = 1
 MARGIN_Q16 = 1
 
-# The node's own values (src/test/protocolmodel_tests.cpp).
+# The node's own values (src/test/modelprofile_tests.cpp).
 GOLDEN_INPUTS_COMMITMENT = "63bea9988e59ffe2f47f84d2ee25bf2b5feb7b158f40399bbe7790cd4ce566b1"
 GOLDEN_RESULT_ROOT = "f92e488b556936c3c199458b66a8eae6281fb9ca12ec8d9f40c5fa14b065ab31"
 GOLDEN_RESULT_COMMITMENT = "1e7ea8eb52c4a5da739d6f1f0e2b1a20521692873b8e1826f3fc4b51f3607ee5"

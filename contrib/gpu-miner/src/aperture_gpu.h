@@ -5,8 +5,8 @@
 #ifndef APERTURE_GPU_H
 #define APERTURE_GPU_H
 
-#include <crypto/matmulpow_v2.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 
 #include <array>
 #include <memory>
@@ -14,13 +14,13 @@
 #include <vector>
 
 /**
- * GPU backend for ApertureMatMul v2 mining (doc/pouw-v2.md). One nonce runs
+ * GPU backend for ApertureMatMul mining (doc/tickets.md). One nonce runs
  * entirely on the device, per weight matmul:
  *   noise (BLAKE3 XOF) -> A' and W'^T -> every r x r x r ticket tile ->
  *   Fold -> ticket hash -> target check.
  * Tickets are numbered like the CPU kernels (op, then K-block s, column tile
  * j, row tile i), and Search() returns the lowest-numbered winning ticket, so
- * it agrees exactly with matmulpow_v2::SearchNonce.
+ * it agrees exactly with matmulpow_ticket::SearchNonce.
  *
  * CUDA builds have two tile paths: a portable dp4a path for any r <= 32 and a
  * tensor-core (WMMA int8 m16n16k16) path for r == 32. HIP builds use the
@@ -46,17 +46,17 @@ class Miner
 {
 public:
     /** Uploads the weights of every op once. Throws std::runtime_error on failure. */
-    Miner(int device, unsigned int rank, const std::vector<matmulpow_v2::Op>& ops);
+    Miner(int device, unsigned int rank, const std::vector<matmulpow_ticket::Op>& ops);
     ~Miner();
     Miner(const Miner&) = delete;
     Miner& operator=(const Miner&) = delete;
 
     /** Uploads the quantized forward-pass inputs of a template (rows x d_in per op). */
-    void SetInputs(const std::vector<matmulpow_v2::OpInput>& inputs);
+    void SetInputs(const std::vector<matmulpow_ticket::OpInput>& inputs);
 
-    /** Search one nonce; same result as matmulpow_v2::SearchNonce. */
+    /** Search one nonce; same result as matmulpow_ticket::SearchNonce. */
     bool Search(const unsigned char sigma[32], const unsigned char target[32], TilePath path,
-                matmulpow_v2::SearchHit& hit, uint64_t& tickets);
+                matmulpow_ticket::SearchHit& hit, uint64_t& tickets);
 
     /** All ticket hashes of one nonce in CPU order (for tests). */
     std::vector<std::array<unsigned char, 32>> Enumerate(const unsigned char sigma[32], TilePath path);

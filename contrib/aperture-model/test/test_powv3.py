@@ -7,7 +7,7 @@
 The spec and the batch are on-chain formats, so the node and the SDK have to
 agree on them byte for byte: each is one canonical encoding, and each has
 exactly one reading. The golden values come from the node's implementation
-(src/test/protocolmodel_tests.cpp), and the inputs are written out rather
+(src/test/modelprofile_tests.cpp), and the inputs are written out rather
 than generated, so the two implementations cannot disagree about them.
 
 Run: python3 test/test_powv3.py
@@ -30,7 +30,7 @@ from aperture_model.powv3 import batch_trace, panel, panel_matches  # noqa: E402
 from aperture_model.qwen3 import IntModel, tiny_decoder_model  # noqa: E402
 
 # The golden values, from the node's implementation
-# (src/test/protocolmodel_tests.cpp).
+# (src/test/modelprofile_tests.cpp).
 CORPUS_ROOT = bytes(range(32))
 WEIGHTS_ROOT = bytes(range(32, 64))
 SEED = bytes(range(64, 96))
@@ -54,7 +54,7 @@ GOLDEN_BATCH_COMMITMENT = "949ac878455b38dc2185702246f8e9934510cc77efac88265dc5e
 
 # The panel of a fixed tile of the tiny decoder model's forward pass over the
 # batch's two sequences, from the node's implementation
-# (src/test/protocolmodel_tests.cpp). The two implementations have to reach
+# (src/test/modelprofile_tests.cpp). The two implementations have to reach
 # the same bytes, or a node and a miner disagree about what the panel is.
 GOLDEN_PANEL = "754d9f0083809e8bf0f7e4ef0d5ebbe34805903a7782a457b4d86da6ef786f42"
 
@@ -160,7 +160,7 @@ class PoWPanelTest(unittest.TestCase):
     """The panel, recomputed from the model's forward pass over the batch.
 
     The golden values come from the node's implementation
-    (src/test/protocolmodel_tests.cpp), over the tiny decoder model and the
+    (src/test/modelprofile_tests.cpp), over the tiny decoder model and the
     same two corpus sequences. The two implementations have to agree byte for
     byte, or a node and a miner disagree about what the panel is.
     """

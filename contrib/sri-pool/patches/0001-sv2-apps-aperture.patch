@@ -170,7 +170,7 @@ index 00000000..bdafe0a1
 +
 +The template's coinbase outputs are carried into every job unchanged. These
 +are the 1.5% development-fund output, the witness commitment and, once
-+ApertureMatMul v2 is active, the embedding results.
++ApertureMatMul v3 is active, the training's batch.
 +
 +## Layout
 +
@@ -239,14 +239,14 @@ index 00000000..bdafe0a1
 +## ApertureMatMul v2 pooling (proof of useful work)
 +
 +Under v2, a share is a *ticket*: one r×r×r tile of the noisy forward-pass
-+matmuls of the protocol model, run over the template's embedding requests
++matmuls of the training's forward pass, run over the template's batch
 +(ApertureCoin `doc/pouw-v2.md`). Pooling uses the Stratum V2 extension
 +`0x4150`:
 +
 +| Message | Direction | Content |
 +|---|---|---|
-+| UsefulWorkTemplate (0x01) | sv2-tp → pool | template_id, batch_root, model_id, rank, requests |
-+| SetUsefulWork (0x03, channel message) | pool → miner | channel_id, job_id, batch_root, model_id, rank, requests; sent before each v2 NewMiningJob |
+| UsefulWorkTemplate (0x01) | sv2-tp → pool | template_id, spec_root, rank, batch |
++| SetUsefulWork (0x03, channel message) | pool → miner | channel_id, job_id, spec_root, rank, batch; sent before each v3 NewMiningJob |
 +| SubmitSharesStandard + TLV (0x4150, 0x01) | miner → pool | op, tile_i, tile_j, span_s, r×r activation panel |
 +| SubmitUsefulWorkSolution (0x02) | pool → sv2-tp | version, time, nonce, ticket, panel, coinbase |
 +
@@ -273,7 +273,7 @@ index 00000000..bdafe0a1
 +   inference.
 +4. A share that meets the network target goes to sv2-tp as
 +   SubmitUsefulWorkSolution. sv2-tp rebuilds the block with the v2 header
-+   extension, and the embedding results are already in the template's
++   extension, and the batch is already in the template's
 +   coinbase outputs.
 +
 +Code:
@@ -316,7 +316,7 @@ index 00000000..bdafe0a1
 +
 +- the pooled v2 blocks are accepted;
 +- they pay the pool and keep the dev fund;
-+- they serve the embedding requests bit-identically to the node's model;
++- they train over the block's batch bit-identically to the node's model;
 +- their tickets are shares the pool accepted;
 +- a miner submitting panels that are not the forward pass is rejected with
 +  `useful-work-panel-mismatch`.
@@ -370,7 +370,7 @@ index 00000000..770d3c2e
 +//! Stratum V2 pool miner for ApertureCoin.
 +//!
 +//! Mines standard channels of an SRI pool (this fork):
-+//! - **v2 jobs** (nVersion bit 8): the pool sends each job's embedding-request
++//! - **v3 jobs** (nVersion bit 8): the pool sends each job's batch
 +//!   batch with SetUsefulWork (extension 0x4150). The miner runs the protocol
 +//!   model over the batch (the useful work), then for every nonce searches all
 +//!   r×r×r tickets of the noisy forward-pass matmuls. A winning ticket and its
@@ -521,7 +521,7 @@ index 00000000..770d3c2e
 +    nbits: u32,
 +    ntime: u32,
 +    target_le: [u8; 32],
-+    /// v2 jobs: the forward pass and the batch_root.
++    /// v3 jobs: the training's forward pass and the epoch's spec root.
 +    useful: Option<(Arc<Work>, [u8; 32])>,
 +}
 +
@@ -573,8 +573,8 @@ index 00000000..770d3c2e
 +        while !stop.load(Ordering::Relaxed) && generation.load(Ordering::Acquire) == gen {
 +            let header = job.header(nonce);
 +            let hit = match &job.useful {
-+                Some((work, batch_root)) => {
-+                    let sigma = aperture_pouw::seed(&header, batch_root);
++                Some((work, spec_root)) => {
++                    let sigma = aperture_pouw::seed(&header, spec_root);
 +                    let (hit, tickets) = work.search(&sigma, &job.target_le);
 +                    work_done.fetch_add(tickets, Ordering::Relaxed);
 +                    hit.map(|h| {
@@ -764,7 +764,7 @@ index 00000000..770d3c2e
 +            return false;
 +        };
 +        let useful = job_work.get(&job_id).cloned();
-+        if version & aperture_pouw::VERSION_POWV2 != 0 && useful.is_none() {
++        if version & aperture_pouw::VERSION_POWV3 != 0 && useful.is_none() {
 +            println!("v2 job {job_id} without useful work: not mining it");
 +            *current.lock().unwrap() = None;
 +            generation.fetch_add(1, Ordering::Release);
@@ -817,7 +817,7 @@ index 00000000..770d3c2e
 +                    if header.msg_type() == wire::MSG_SET_USEFUL_WORK {
 +                        let (_, job_id, uw) = wire::decode_set_useful_work(frame.payload())?;
 +                        let work = useful_work(&model, &uw, &mut work_cache).await?;
-+                        job_work.insert(job_id, (work, uw.batch_root));
++                        job_work.insert(job_id, (work, uw.spec_root));
 +                    }
 +                    continue;
 +                }
@@ -867,7 +867,7 @@ index 00000000..770d3c2e
 +                            let mut root = [0u8; 32];
 +                            root.copy_from_slice(m.merkle_root.as_ref());
 +                            jobs.insert(m.job_id, (m.version, root, min_ntime));
-+                            let kind = if m.version & aperture_pouw::VERSION_POWV2 != 0 { "v2" } else { "v1" };
++                            let kind = if m.version & aperture_pouw::VERSION_POWV3 != 0 { "v3" } else { "v1" };
 +                            println!("job {} ({kind}{})", m.job_id, if min_ntime.is_none() { ", future" } else { "" });
 +                            if min_ntime.is_some() && activate(m.job_id, &jobs, &job_work, &prev, channel_id, target_le) {
 +                                active_job = Some(m.job_id);
@@ -918,37 +918,31 @@ index 00000000..770d3c2e
 +    Ok(())
 +}
 +
-+/// Forward pass over a job's batch, cached by batch_root and rank.
++/// The training's forward pass over a job's batch, cached by the epoch's spec
++/// and the rank.
 +async fn useful_work(
 +    model: &Arc<Model>,
 +    uw: &UsefulWork,
 +    cache: &mut HashMap<([u8; 32], u8), Arc<Work>>,
 +) -> Result<Arc<Work>, String> {
-+    if uw.model_id != model.model_id() {
-+        return Err(format!(
-+            "the pool's model {} differs from ours {}",
-+            hex(&uw.model_id),
-+            hex(&model.model_id())
-+        ));
-+    }
-+    if let Some(w) = cache.get(&(uw.batch_root, uw.rank)) {
++    if let Some(w) = cache.get(&(uw.spec_root, uw.rank)) {
 +        return Ok(w.clone());
 +    }
-+    let (m, requests, rank) = (model.clone(), uw.requests.clone(), uw.rank as u32);
++    let (m, batch, rank) = (model.clone(), uw.batch.clone(), uw.rank as u32);
 +    let started = Instant::now();
-+    let work = tokio::task::spawn_blocking(move || Work::new(m, &requests, rank))
++    let work = tokio::task::spawn_blocking(move || Work::new(m, &batch, rank))
 +        .await
 +        .map_err(|e| e.to_string())??;
 +    println!(
-+        "useful work: {} embedding requests, forward pass {:.1} ms, rank {}",
-+        uw.requests.len(),
++        "useful work: {} sequences, training forward pass {:.1} ms, rank {}",
++        uw.batch.len(),
 +        started.elapsed().as_secs_f64() * 1e3,
 +        uw.rank
 +    );
 +    if cache.len() > 16 {
 +        cache.clear();
 +    }
-+    cache.insert((uw.batch_root, uw.rank), work.clone());
++    cache.insert((uw.spec_root, uw.rank), work.clone());
 +    Ok(work)
 +}
 diff --git a/aperture/aperture-pouw/Cargo.toml b/aperture/aperture-pouw/Cargo.toml
@@ -1113,7 +1107,7 @@ index 00000000..cd3d6fc1
 +{
 +    auto apm_model = std::make_unique<apm::Model>();
 +    std::string error;
-+    if (!apm_model->Load(intmodel::BuildTinyModel(seed), error)) {
++    if (!apm_model->Load(intmodel::BuildTinyDecoderModel(seed), error)) {
 +        SetError(err, errlen, error);
 +        return nullptr;
 +    }
@@ -1152,12 +1146,15 @@ index 00000000..cd3d6fc1
 +        batch.emplace_back(ids + off, ids + off + lens[k]);
 +        off += lens[k];
 +    }
-+    if (batch.empty()) batch.emplace_back();
++    if (batch.empty()) {
++        SetError(err, errlen, "the template carries no batch");
++        return nullptr;
++    }
 +    for (auto& input : batch) {
-+        input.push_back(m->model.Config().eos_token_id);
 +        std::vector<intmodel::OpTrace> part;
-+        if (m->model.Embed(input, &part).empty()) {
-+            SetError(err, errlen, "request cannot be embedded");
++        std::string error;
++        if (!m->model.TrainingTrace(input, part, error)) {
++            SetError(err, errlen, error.c_str());
 +            return nullptr;
 +        }
 +        if (w->trace.empty()) {
@@ -1229,13 +1226,13 @@ index 00000000..cd3d6fc1
 +    return 1;
 +}
 +
-+/** sigma = BLAKE3("ApertureMatMul/v2/seed" || header80 || batch_root). */
-+void apw_seed(const unsigned char header80[80], const unsigned char batch_root[32], unsigned char sigma[32])
++/** sigma = BLAKE3("ApertureMatMul/v3/seed" || header80 || spec_root). */
++void apw_seed(const unsigned char header80[80], const unsigned char spec_root[32], unsigned char sigma[32])
 +{
 +    unsigned char buf[112];
 +    memcpy(buf, header80, 80);
-+    memcpy(buf + 80, batch_root, 32);
-+    matmulpow_v2::Seed(buf, sizeof(buf), sigma);
++    memcpy(buf + 80, spec_root, 32);
++    matmulpow_v2::SeedV3(buf, sizeof(buf), sigma);
 +}
 +
 +/** Consensus ticket hash (what a node computes from the header). 0 if out of range. */
@@ -1270,7 +1267,7 @@ index 00000000..d7f16842
 +//! verifies and the miner searches exactly what a node checks:
 +//!
 +//! - [`Model`]: the protocol model (`.apm` file, or the regtest tiny model).
-+//! - [`Work`]: one template's forward pass over its embedding requests. It gives
++//! - [`Work`]: one template's training forward pass over its batch. It gives
 +//!   the int8 activations every ticket is taken from.
 +//! - [`seed`], [`Model::ticket_pow`]: the header-level ticket check.
 +//! - [`Work::search`]: all r×r×r tickets of one nonce, vectorized kernels.
@@ -1311,7 +1308,7 @@ index 00000000..d7f16842
 +        pow: *mut u8,
 +        tickets: *mut u64,
 +    ) -> i32;
-+    fn apw_seed(header80: *const u8, batch_root: *const u8, sigma: *mut u8);
++    fn apw_seed(header80: *const u8, spec_root: *const u8, sigma: *mut u8);
 +    fn apw_ticket_pow(
 +        m: *const c_void,
 +        rank: u32,
@@ -1446,10 +1443,10 @@ index 00000000..d7f16842
 +}
 +
 +impl Work {
-+    /// Run the protocol model over `requests` (token ids without EOS).
-+    pub fn new(model: Arc<Model>, requests: &[Vec<u32>], rank: u32) -> Result<Arc<Self>, String> {
-+        let ids: Vec<u32> = requests.iter().flatten().copied().collect();
-+        let lens: Vec<u32> = requests.iter().map(|r| r.len() as u32).collect();
++    /// Run the training's forward pass over the batch (the corpus sequences).
++    pub fn new(model: Arc<Model>, batch: &[Vec<u32>], rank: u32) -> Result<Arc<Self>, String> {
++        let ids: Vec<u32> = batch.iter().flatten().copied().collect();
++        let lens: Vec<u32> = batch.iter().map(|r| r.len() as u32).collect();
 +        let mut err = err_buf();
 +        let ptr = unsafe {
 +            apw_work_new(
@@ -1526,10 +1523,10 @@ index 00000000..d7f16842
 +    }
 +}
 +
-+/// sigma = BLAKE3("ApertureMatMul/v2/seed" || header (80 bytes) || batch_root).
-+pub fn seed(header80: &[u8; 80], batch_root: &[u8; 32]) -> [u8; 32] {
++/// sigma = BLAKE3("ApertureMatMul/v3/seed" || header (80 bytes) || spec_root).
++pub fn seed(header80: &[u8; 80], spec_root: &[u8; 32]) -> [u8; 32] {
 +    let mut sigma = [0u8; 32];
-+    unsafe { apw_seed(header80.as_ptr(), batch_root.as_ptr(), sigma.as_mut_ptr()) };
++    unsafe { apw_seed(header80.as_ptr(), spec_root.as_ptr(), sigma.as_mut_ptr()) };
 +    sigma
 +}
 +
@@ -1541,7 +1538,7 @@ index 00000000..d7f16842
 +}
 +
 +/// nVersion bit announcing the v2 header extension.
-+pub const VERSION_POWV2: u32 = 0x100;
++pub const VERSION_POWV3: u32 = 0x100;
 +
 +#[cfg(test)]
 +mod tests {
@@ -1628,15 +1625,14 @@ index 00000000..296e0e74
 +/// Bit 15 of the frame's extension_type: the message is addressed to a channel.
 +pub const CHANNEL_MSG_BIT: u16 = 0x8000;
 +
-+/// A template's useful work: the embedding request batch and the ticket rank.
++/// A template's useful work: the epoch's spec, the ticket rank and the batch
++/// the miner trains over.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct UsefulWork {
-+    pub batch_root: [u8; 32],
-+    /// Display byte order (as `getblocktemplate` and the node's logs show it).
-+    pub model_id: [u8; 32],
++    pub spec_root: [u8; 32],
 +    pub rank: u8,
-+    /// Token ids of each request, without EOS (u24 on the wire).
-+    pub requests: Vec<Vec<u32>>,
++    /// Token ids of each corpus sequence in the batch (u32 on the wire).
++    pub batch: Vec<Vec<u32>>,
 +}
 +
 +struct Reader<'a> {
@@ -1678,37 +1674,34 @@ index 00000000..296e0e74
 +
 +impl UsefulWork {
 +    fn read(r: &mut Reader) -> Result<Self, String> {
-+        let batch_root = r.arr32()?;
-+        let model_id = r.arr32()?;
++        let spec_root = r.arr32()?;
 +        let rank = r.u8()?;
 +        let count = r.u16()?;
-+        let mut requests = Vec::with_capacity(count as usize);
++        let mut batch = Vec::with_capacity(count as usize);
 +        for _ in 0..count {
 +            let n = r.u16()?;
-+            let raw = r.take(3 * n as usize)?;
-+            requests.push(
-+                raw.chunks(3)
-+                    .map(|c| c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16)
++            let raw = r.take(4 * n as usize)?;
++            batch.push(
++                raw.chunks(4)
++                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
 +                    .collect(),
 +            );
 +        }
 +        Ok(UsefulWork {
-+            batch_root,
-+            model_id,
++            spec_root,
 +            rank,
-+            requests,
++            batch,
 +        })
 +    }
 +
 +    fn write(&self, out: &mut Vec<u8>) {
-+        out.extend_from_slice(&self.batch_root);
-+        out.extend_from_slice(&self.model_id);
++        out.extend_from_slice(&self.spec_root);
 +        out.push(self.rank);
-+        out.extend_from_slice(&(self.requests.len() as u16).to_le_bytes());
-+        for ids in &self.requests {
++        out.extend_from_slice(&(self.batch.len() as u16).to_le_bytes());
++        for ids in &self.batch {
 +            out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
 +            for id in ids {
-+                out.extend_from_slice(&id.to_le_bytes()[..3]);
++                out.extend_from_slice(&id.to_le_bytes());
 +            }
 +        }
 +    }
@@ -1872,10 +1865,9 @@ index 00000000..296e0e74
 +
 +    fn uw() -> UsefulWork {
 +        UsefulWork {
-+            batch_root: [1; 32],
-+            model_id: [2; 32],
++            spec_root: [1; 32],
 +            rank: 8,
-+            requests: vec![vec![1, 0x123456], vec![]],
++            batch: vec![vec![1, 0x123456], vec![]],
 +        }
 +    }
 +
@@ -2829,7 +2821,7 @@ index 00000000..7fcd615f
 @@ -0,0 +1,295 @@
 +//! ApertureMatMul v2 pooling (proof of useful work, ApertureCoin `doc/pouw-v2.md`).
 +//!
-+//! - sv2-tp announces each v2 template's embedding-request batch with
++//! - sv2-tp announces each v3 template's batch with
 +//!   UsefulWorkTemplate (extension 0x4150, msg 0x01). The pool runs the protocol
 +//!   model over the batch once per template, which gives the activations every
 +//!   ticket must be taken from.
@@ -2865,7 +2857,7 @@ index 00000000..7fcd615f
 +};
 +use tracing::{error, info, warn};
 +
-+pub use stratum_apps::stratum_core::channels_sv2::aperture::VERSION_POWV2;
++pub use stratum_apps::stratum_core::channels_sv2::aperture::VERSION_POWV3;
 +
 +/// Templates kept for late shares (sv2-tp keeps a similar window).
 +const MAX_TEMPLATES: usize = 64;
@@ -2924,7 +2916,7 @@ index 00000000..7fcd615f
 +            tp_sender: Mutex::new(None),
 +        })
 +        .map_err(|_| "aperture state already initialized".to_string())?;
-+    channel_pow::set_powv2_verifier(Box::new(verify_share));
++    channel_pow::set_powv3_verifier(Box::new(verify_share));
 +    Ok(())
 +}
 +
@@ -2956,19 +2948,12 @@ index 00000000..7fcd615f
 +    let model = state().model.clone().ok_or_else(|| {
 +        fail("no protocol model configured (aperture_protocol_model / aperture_tiny_model)".into())
 +    })?;
-+    if useful_work.model_id != model.model_id() {
-+        return Err(fail(format!(
-+            "template {template_id} uses model {}, the pool has {}",
-+            hex(&useful_work.model_id),
-+            hex(&model.model_id())
-+        )));
-+    }
 +    let started = std::time::Instant::now();
-+    let work = Work::new(model, &useful_work.requests, useful_work.rank as u32).map_err(fail)?;
++    let work = Work::new(model, &useful_work.batch, useful_work.rank as u32).map_err(fail)?;
 +    info!(
-+        "Useful work for template {}: {} embedding requests, forward pass in {:.1} ms, rank {}",
++        "Useful work for template {}: {} sequences, training forward pass in {:.1} ms, rank {}",
 +        template_id,
-+        useful_work.requests.len(),
++        useful_work.batch.len(),
 +        started.elapsed().as_secs_f64() * 1e3,
 +        useful_work.rank
 +    );
@@ -2991,7 +2976,7 @@ index 00000000..7fcd615f
 +pub fn on_template_distribution(msg: TemplateDistributionOwned) -> Vec<TemplateDistributionOwned> {
 +    let waiting = match &msg {
 +        TemplateDistributionOwned::NewTemplate(t)
-+            if enabled() && t.version & VERSION_POWV2 != 0 =>
++            if enabled() && t.version & VERSION_POWV3 != 0 =>
 +        {
 +            Some(t.template_id)
 +        }
@@ -3063,10 +3048,10 @@ index 00000000..7fcd615f
 +    let tw = template_id
 +        .and_then(template_work)
 +        .ok_or("useful-work-unknown-template")?;
-+    let share = ShareTicket::decode(ticket).map_err(|_| channel_pow::ERROR_CODE_POWV2_TICKET)?;
++    let share = ShareTicket::decode(ticket).map_err(|_| channel_pow::ERROR_CODE_POWV3_TICKET)?;
 +    let rank = tw.work.rank();
 +    if share.panel.len() != (rank * rank) as usize {
-+        return Err(channel_pow::ERROR_CODE_POWV2_TICKET);
++        return Err(channel_pow::ERROR_CODE_POWV3_TICKET);
 +    }
 +    if st.verify_panels {
 +        let t = share.ticket;
@@ -3075,10 +3060,10 @@ index 00000000..7fcd615f
 +            _ => return Err("useful-work-panel-mismatch"),
 +        }
 +    }
-+    let sigma = aperture_pouw::seed(header, &tw.useful_work.batch_root);
++    let sigma = aperture_pouw::seed(header, &tw.useful_work.spec_root);
 +    model
 +        .ticket_pow(rank, &sigma, share.ticket, &share.panel)
-+        .ok_or(channel_pow::ERROR_CODE_POWV2_TICKET)
++        .ok_or(channel_pow::ERROR_CODE_POWV3_TICKET)
 +}
 +
 +/// Forward a v2 block found by a pooled share to sv2-tp.
@@ -3151,7 +3136,7 @@ index 8e243dfe..9f01b530 100644
                                          // if we have a template id (i.e.: this was not a custom job)
                                          // we can propagate the solution to the TP
 -                                        if let Some(template_id) = template_id {
-+                                        if let (Some(template_id), Some(ticket)) = (template_id, aperture_ticket.filter(|_| msg.version & crate::aperture::VERSION_POWV2 != 0)) {
++                                        if let (Some(template_id), Some(ticket)) = (template_id, aperture_ticket.filter(|_| msg.version & crate::aperture::VERSION_POWV3 != 0)) {
 +                                            // ApertureCoin v2: sv2-tp rebuilds the block with the ticket and panel.
 +                                            crate::aperture::submit_solution(template_id, msg.version, msg.ntime, msg.nonce, ticket, coinbase.clone());
 +                                        } else if let Some(template_id) = template_id {
@@ -3174,7 +3159,7 @@ index 8e243dfe..9f01b530 100644
                                      )) => {
                                          info!("SubmitSharesExtended: 💰 Block Found!!! 💰{share_hash}");
 -                                        if let Some(template_id) = template_id {
-+                                        if let (Some(template_id), Some(ticket)) = (template_id, aperture_ticket.filter(|_| msg.version & crate::aperture::VERSION_POWV2 != 0)) {
++                                        if let (Some(template_id), Some(ticket)) = (template_id, aperture_ticket.filter(|_| msg.version & crate::aperture::VERSION_POWV3 != 0)) {
 +                                            // ApertureCoin v2: sv2-tp rebuilds the block with the ticket and panel.
 +                                            crate::aperture::submit_solution(template_id, msg.version, msg.ntime, msg.nonce, ticket, coinbase.clone());
 +                                        } else if let Some(template_id) = template_id {
@@ -3303,7 +3288,7 @@ index b6c658c7..4ce42335 100644
 +            MiningOwned::NewExtendedMiningJob(m) => (m.channel_id, m.job_id, m.version),
 +            _ => return None,
 +        };
-+        if version & crate::aperture::VERSION_POWV2 == 0 {
++        if version & crate::aperture::VERSION_POWV3 == 0 {
 +            return None;
 +        }
 +        let template_id = self

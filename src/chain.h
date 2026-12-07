@@ -179,11 +179,6 @@ public:
     uint32_t nTime{0};
     uint32_t nBits{0};
     uint32_t nNonce{0};
-    //! ApertureMatMul v2 header extension (empty unless nVersion has VERSION_POWV2).
-    //! The r x r activation panel (1 KiB at r = 32) is dropped from memory once
-    //! the entry is in the block index database, and read back on demand by
-    //! GetPowV2() / GetBlockHeader(). Use those instead of reading powv2.panel.
-    PowV2Proof powv2;
     //! ApertureMatMul v3 header extension (empty unless nVersion has
     //! VERSION_POWV3). The r x r panel is dropped from memory once the entry
     //! is in the block index database, and read back on demand by
@@ -206,7 +201,6 @@ public:
           nTime{block.nTime},
           nBits{block.nBits},
           nNonce{block.nNonce},
-          powv2{block.powv2},
           powv3{block.powv3}
     {
     }
@@ -229,15 +223,6 @@ public:
         return ret;
     }
 
-    //! Whether the v2 panel has been dropped from memory (see powv2).
-    bool IsPowV2PanelTrimmed() const;
-
-    //! Drop the v2 panel from memory. Only valid once the entry is on disk.
-    void TrimPowV2Panel();
-
-    //! The complete v2 header extension, read from the block index database if trimmed.
-    PowV2Proof GetPowV2() const;
-
     //! Whether the v3 panel has been dropped from memory (see powv3).
     bool IsPowV3PanelTrimmed() const;
 
@@ -257,7 +242,6 @@ public:
         block.nTime          = nTime;
         block.nBits          = nBits;
         block.nNonce         = nNonce;
-        block.powv2          = GetPowV2();
         block.powv3          = GetPowV3();
         return block;
     }
@@ -349,12 +333,6 @@ public:
 arith_uint256 GetBlockProof(const CBlockIndex& block);
 /** Return the time it would take to redo the work difference between from and to, assuming the current hashrate corresponds to the difficulty at tip, in seconds. */
 int64_t GetBlockProofEquivalentTime(const CBlockIndex& to, const CBlockIndex& from, const CBlockIndex& tip, const Consensus::Params&);
-/**
- * Reads the stored v2 header extension of a block index entry (set by
- * validation to read the block index database). Returns false if missing.
- */
-using PowV2Loader = bool (*)(const uint256& hash, PowV2Proof& out);
-extern PowV2Loader g_powv2_loader;
 //! The v3 proof's panel is dropped from memory and read back on demand, so
 //! the block index database has to be able to serve it.
 using PowV3Loader = bool (*)(const uint256& hash, PowV3Proof& out);
@@ -377,7 +355,6 @@ public:
     explicit CDiskBlockIndex(const CBlockIndex* pindex) : CBlockIndex(*pindex) {
         hashPrev = (pprev ? pprev->GetBlockHash() : uint256());
         // A trimmed entry must be written back with its panel.
-        if (pindex->IsPowV2PanelTrimmed()) powv2 = pindex->GetPowV2();
         if (pindex->IsPowV3PanelTrimmed()) powv3 = pindex->GetPowV3();
     }
 
@@ -400,7 +377,6 @@ public:
         READWRITE(obj.nTime);
         READWRITE(obj.nBits);
         READWRITE(obj.nNonce);
-        if (obj.nVersion & CBlockHeader::VERSION_POWV2) READWRITE(obj.powv2);
         if (obj.nVersion & CBlockHeader::VERSION_POWV3) READWRITE(obj.powv3);
     }
 
@@ -413,7 +389,6 @@ public:
         block.nTime           = nTime;
         block.nBits           = nBits;
         block.nNonce          = nNonce;
-        block.powv2           = powv2;
         block.powv3           = powv3;
         return block.GetHash();
     }

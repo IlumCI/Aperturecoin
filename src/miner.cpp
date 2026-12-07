@@ -5,11 +5,10 @@
 
 #include <miner.h>
 
-#include <crypto/matmulpow_v2.h>
-#include <crypto/matmulpow_v2_kernel.h>
+#include <crypto/matmulpow_ticket.h>
+#include <crypto/matmulpow_ticket_kernel.h>
 #include <arith_uint256.h>
 
-#include <model/embed.h>
 #include <model/powv3block.h>
 #include <model/powv3mine.h>
 #include <model/roundmodel.h>
@@ -59,53 +58,6 @@ void RegenerateCommitments(CBlock& block)
     block.hashMerkleRoot = BlockMerkleRoot(block);
 }
 
-bool FillPowV2Body(CBlock& block, std::vector<intmodel::OpTrace>& trace, std::string& error)
-{
-    const intmodel::IntModel* model = embed::GetProtocolModel();
-    if (!model) {
-        error = "no protocol model loaded";
-        return false;
-    }
-    CMutableTransaction cb{*block.vtx.at(0)};
-    embed::Result tmp;
-    cb.vout.erase(std::remove_if(cb.vout.begin(), cb.vout.end(), [&](const CTxOut& o) { return embed::ParseResult(o.scriptPubKey, tmp); }), cb.vout.end());
-
-    const std::vector<embed::Request> requests = embed::CollectRequests(block);
-    trace.clear();
-    auto merge = [&](std::vector<intmodel::OpTrace>& part) {
-        if (trace.empty()) {
-            trace = std::move(part);
-            return;
-        }
-        for (size_t k = 0; k < trace.size(); ++k) {
-            trace[k].q.insert(trace[k].q.end(), part[k].q.begin(), part[k].q.end());
-            trace[k].rows += part[k].rows;
-        }
-    };
-    for (const embed::Request& r : requests) {
-        const std::vector<uint32_t> input = embed::ModelInput(*model, r.ids);
-        if (input.empty()) {
-            error = "unservable request " + r.outpoint.ToString();
-            return false;
-        }
-        std::vector<intmodel::OpTrace> part;
-        embed::Result res;
-        res.outpoint = r.outpoint;
-        res.embedding = embed::Embed(*model, input, &part, &res.states);
-        cb.vout.emplace_back(0, embed::MakeResultScript(res));
-        merge(part);
-    }
-    if (requests.empty()) {
-        // No paid work: the miner still runs the real model (EOS-only input).
-        std::vector<intmodel::OpTrace> part;
-        embed::Embed(*model, embed::ModelInput(*model, {}), &part);
-        merge(part);
-    }
-    block.vtx[0] = MakeTransactionRef(std::move(cb));
-    block.powv2.batch_root = embed::BatchRoot(requests);
-    return true;
-}
-
 /**
  * ApertureMatMul v3: the block's body is the batch and its ticket, and
  * the panel is the training's own activation panel (doc/pouw-v3.md).
@@ -140,34 +92,6 @@ bool FillPowV3Body(CBlock& block, int height, intmodel::BatchTrace& trace, std::
     cb.vout.emplace_back(0, powv3block::MakeBatchScript(batch));
     block.vtx[0] = MakeTransactionRef(std::move(cb));
     block.powv3.spec_root = uint256(powv3block::SpecCommitment(params));
-    return true;
-}
-
-bool SolvePowV2(CBlock& block, const std::vector<intmodel::OpTrace>& trace, const Consensus::Params& params, uint64_t& max_tries)
-{
-    const unsigned int r = matmulpow_v2::GetRank();
-    const std::vector<matmulpow_v2::Op>& ops = matmulpow_v2::GetOps();
-    if (r == 0 || ops.empty() || max_tries == 0) return false;
-    unsigned char seed_input[112], sigma[32];
-    block.SerializeSeedInput(seed_input);
-    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
-    std::vector<matmulpow_v2::OpInput> inputs;
-    for (const intmodel::OpTrace& tr : trace) inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
-    bool negative, overflow;
-    arith_uint256 target;
-    target.SetCompact(block.nBits, &negative, &overflow);
-    if (negative || overflow || target == 0) return false;
-    const uint256 target_le = ArithToUint256(target);
-    matmulpow_v2::SearchHit hit;
-    uint64_t tickets = 0;
-    const bool found = matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, ops, inputs, target_le.begin(), hit, tickets);
-    max_tries = tickets >= max_tries ? 0 : max_tries - tickets;
-    if (!found || !CheckProofOfWork(uint256(std::vector<unsigned char>(hit.pow, hit.pow + 32)), block.nBits, params)) return false;
-    block.powv2.op = hit.ticket.op;
-    block.powv2.tile_i = hit.ticket.i;
-    block.powv2.tile_j = hit.ticket.j;
-    block.powv2.span_s = hit.ticket.s;
-    block.powv2.panel = hit.panel;
     return true;
 }
 
@@ -210,9 +134,6 @@ void BlockAssembler::resetBlock()
     // Reserve space for coinbase tx
     nBlockWeight = 4000;
     nBlockSigOpsCost = 400;
-    nBlockRequests = 0;
-    nBlockRequestTokens = 0;
-    fPowV2 = false;
     fPowV3 = false;
     fIncludeWitness = false;
 
@@ -271,7 +192,6 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // transaction (which in most cases can be a no-op).
     fIncludeWitness = IsWitnessEnabled(pindexPrev, chainparams.GetConsensus());
 
-    fPowV2 = nHeight >= chainparams.GetConsensus().nPowV2Height && nHeight < chainparams.GetConsensus().nPowV3Height;
     fPowV3 = nHeight >= chainparams.GetConsensus().nPowV3Height;
 
     int nPackagesSelected = 0;
@@ -298,12 +218,6 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     }
     coinbaseTx.vin[0].scriptSig = CScript() << nHeight << OP_0;
     pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
-    if (fPowV2) {
-        std::string error;
-        if (!FillPowV2Body(*pblock, pblocktemplate->powv2_trace, error)) {
-            throw std::runtime_error(strprintf("%s: ApertureMatMul v2 body: %s", __func__, error));
-        }
-    }
     if (fPowV3) {
         // The proof of work is the training: the miner runs the training's
         // forward pass over the block's batch and the ticket is one of its
@@ -371,39 +285,11 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         if (!fIncludeWitness && it->GetTx().HasWitness())
             return false;
     }
-    if (fPowV2) {
-        unsigned int requests = 0;
-        uint64_t tokens = 0;
-        for (CTxMemPool::txiter it : package) {
-            for (const CTxOut& out : it->GetTx().vout) {
-                std::vector<uint32_t> ids;
-                if (embed::ParseRequest(out.scriptPubKey, ids)) {
-                    ++requests;
-                    tokens += ids.size() + 1;
-                }
-            }
-        }
-        if (nBlockRequests + requests > chainparams.GetConsensus().nMaxEmbedRequests) return false;
-        if (nBlockRequestTokens + tokens > chainparams.GetConsensus().nMaxEmbedTokens) return false;
-    }
     return true;
 }
 
 void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
 {
-    if (fPowV2) {
-        // Each request adds a coinbase result (embedding + framing).
-        const intmodel::IntModel* model = embed::GetProtocolModel();
-        const uint64_t result_weight = model ? WITNESS_SCALE_FACTOR * (model->Config().hidden_size + 32 * (model->Config().num_hidden_layers + 1) + 100) : 0;
-        for (const CTxOut& out : iter->GetTx().vout) {
-            std::vector<uint32_t> ids;
-            if (embed::ParseRequest(out.scriptPubKey, ids)) {
-                ++nBlockRequests;
-                nBlockRequestTokens += ids.size() + 1;
-                nBlockWeight += result_weight;
-            }
-        }
-    }
     pblocktemplate->block.vtx.emplace_back(iter->GetSharedTx());
     pblocktemplate->vTxFees.push_back(iter->GetFee());
     pblocktemplate->vTxSigOpsCost.push_back(iter->GetSigOpCost());

@@ -5,7 +5,7 @@
 // The BLAKE3 reference implementation (src/crypto/blake3), compiled as one
 // unit with the portable backend. Used by ApertureMatMul (v1 and v2) and the
 // protocol model; the hot ticket hashing has its own 16-way kernels
-// (crypto/matmulpow_v2_kernel.cpp).
+// (crypto/matmulpow_ticket_kernel.cpp).
 #define BLAKE3_NO_AVX512 1
 #define BLAKE3_NO_AVX2 1
 #define BLAKE3_NO_SSE41 1

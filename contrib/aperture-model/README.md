@@ -1,39 +1,33 @@
 aperture-model
 ==============
 
-Tooling for the protocol model that ApertureCoin mining runs
-(`doc/pouw-v2.md`, `doc/protocol-model.md`).
+Tooling for the model that ApertureCoin's rounds train
+(`doc/pouw-v3.md`, `doc/protocol-model-v3.md`).
 
-- `aperture_model/intops.py`: the integer inference profile `aperture-int-v0`
+- `aperture_model/intops.py`: the integer decoder profile `aperture-int-v1`
   (normative).
-- `aperture_model/qwen3.py`: the float32 reference, the .apm converter, the
-  normative integer forward pass, and the deterministic tiny test model.
+- `aperture_model/qwen3.py`: the normative integer forward and backward pass,
+  the .apm writer, and the deterministic tiny test model.
 - `aperture_model/apm.py`: the .apm container, weights_root and model_id.
-- `convert_qwen3.py`: converts a Hugging Face Qwen3-Embedding checkpoint to
-  .apm.
-- `quality_report.py`: compares the integer model with the float reference.
+- `aperture_model/optim.py`: the fixed-point optimizer.
+- `aperture_model/round.py`: the round: the corpus, the inputs' canonical
+  encoding and the training loop.
+- `aperture_model/powv3.py`: the epoch's spec, the batch and the panel.
 - `test/test_intprofile.py`: golden vectors that every implementation must
   reproduce.
+- `test/test_round.py`, `test/test_roundrun.py`: the round's golden values.
 
-Install the placeholder model for a testnet node (pinned Hugging Face
-revision, SHA-256 checked, converted, model_id checked, installed as
-`<datadir>/models/<model_id>.apm`, where the node looks by default):
+The model's own conversion is not here yet: the epoch's student is a
+distilled model, and the conversion that turns it into the integer profile
+is written when the student exists (`doc/distillation.md`).
 
-```
-pip install -r requirements.txt
-python3 fetch_protocol_model.py [--datadir=~/.aperture]
-```
-
-Manual conversion of the placeholder model:
+The golden vectors:
 
 ```
 pip install -r requirements.txt
-mkdir qwen && cd qwen
-for f in config.json tokenizer.json model.safetensors; do
-  curl -LO https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/resolve/main/$f
-done
-cd ..
-python3 convert_qwen3.py qwen qwen3-embed-0.6b.apm   # expect model_id 036e18a4...
-python3 quality_report.py qwen qwen3-embed-0.6b.apm
 python3 test/test_intprofile.py
+python3 test/test_optimizer.py
+python3 test/test_powv3.py
+python3 test/test_round.py
+python3 test/test_roundrun.py
 ```

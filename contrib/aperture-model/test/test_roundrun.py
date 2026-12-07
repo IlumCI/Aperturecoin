@@ -41,7 +41,7 @@ BETA2_Q16 = 58982
 EPS_Q16 = 1
 REPETITIONS = 2
 
-# The C++'s hash of the same round (src/test/protocolmodel_tests.cpp).
+# The C++'s hash of the same round (src/test/modelprofile_tests.cpp).
 GOLDEN_ROOT = "750c6c8981e779a5b254cc92c9a9ed0ddbb1df362ee0565b61a0c30b914cf48c"
 
 
@@ -75,7 +75,7 @@ def margin(model, sequences):
         for i in range(c["num_hidden_layers"]):
             x, _ = model._layer_fwd(x, i)
         hn, _ = I.rmsnorm_fwd(x, model.t["norm"])
-        q, m = I.quantize_groups(hn, per_tensor=model.exponent_scales)
+        q, m = I.quantize_groups(hn)
         wq, ws = model.head_weights()
         logits = I.weight_matmul(q, m, wq, ws)
         for t in range(P):
@@ -108,7 +108,7 @@ class ReplayedRoundTest(unittest.TestCase):
         root = hash_round_weights(model.c["profile"], after)
         commitment = result_commitment(inputs.commitment(), root)
 
-        # The node's own values (src/test/protocolmodel_tests.cpp).
+        # The node's own values (src/test/modelprofile_tests.cpp).
         self.assertEqual(inputs.commitment().hex(),
                          "63bea9988e59ffe2f47f84d2ee25bf2b5feb7b158f40399bbe7790cd4ce566b1")
         self.assertEqual(root.hex(),

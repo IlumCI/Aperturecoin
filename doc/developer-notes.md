@@ -552,7 +552,7 @@ implementation that has to agree with it on the golden vectors, and a change to
 the profile has to change both and keep them agreeing. Two implementations that
 disagree when one of them is wrong is the point; a reference that the
 implementation is measured against proves only that one author got it right
-twice. See `doc/protocol-model.md`.
+twice. See `doc/protocol-model-v3.md`.
 
 The compiler as a reviewer
 -------------------------
@@ -588,7 +588,7 @@ containers, which is exactly why the flag is applied per file and not to the
 build.
 
 **The checks the compiler cannot do.** The integer profile
-(`doc/protocol-model.md`) is the arithmetic every node, miner and GPU kernel
+(`doc/protocol-model-v3.md`) is the arithmetic every node, miner and GPU kernel
 has to agree on bit for bit. A mistake in it is a consensus split rather than a
 wrong answer on one machine, and the compiler is silent about most of the ways
 it can happen. The check that matters most is that the profile contains no
