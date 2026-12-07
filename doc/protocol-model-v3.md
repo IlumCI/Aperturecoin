@@ -262,96 +262,112 @@ Fixed-point optimizer
 ---------------------
 
 The optimizer's state and its update rule are part of the profile, so a
-re-execution from the same spec reaches the same weights. Two rules, and no
-others:
+re-execution from the same spec reaches the same weights. One rule, and no
+others.
 
-**The update.** Adafactor's update, without momentum:
+**The update is relative.** A step moves a row's weights by a fraction of
+the row's own magnitude, not by an absolute amount:
 
 ```
-m_t = b1 * m_{t-1} + (1 - b1) * mean(g_t^2)     second moment, per row
-v_t = b2 * v_{t-1} + (1 - b2) * (g_t^2 / m_t)     per row
-w   = w_t - lr * g_t * v_t^(1/3) / (m_t^(1/6) + eps)
+  d_k = lr * rms(w_row) * g_k / (sqrt(m) * sqrt(max(v, 1)) * (1 + eps))
+  w_new = w_old - d
 ```
 
-**The gradient is in the update.** The factor `v^(1/3) / (m^(1/6) + eps)` is
-a *preconditioner*: it is the same for every element of a row, and it scales
-the element's own gradient. Leaving the gradient out would make the row's
-whole gradient one number, and the update would be the preconditioner alone -
-which is not a step towards the minimum, and does not even have the right
-sign in general.
+where, for each row r of the weight matrix - one output channel:
 
-The moments are per row - one row of the weight matrix, one output channel -
-and the preconditioner is the same for every element of a row, which is what
-makes Adafactor's memory saving possible.
+- `m` is the row's second moment: an exponential moving average of the row's
+  mean squared gradient value.
+- `v` is the row's ratio moment: an exponential moving average of the
+  current energy over the moment, so it is about 1 in the steady state.
+- `rms(w_row)` is the row's root mean square of the weights.
+- `g_k` is the element's gradient value.
 
-**The representation.** Every quantity is an integer. A moment is a pair
-`(mantissa, exponent)` and its value is `mantissa * 2^exponent`, with the
-mantissa a plain int64 and the exponent carrying the magnitude. The
+**Why the step is relative.** The learning rate is the fraction of the row's
+own scale that one step moves, so `lr` means the same thing for a row whose
+weights are large and for a row whose weights are tiny. An absolute step
+cannot do that: the rows of a weight matrix differ by orders of magnitude
+in scale, and a step that is right for one row is either invisible or
+destructive for the next. The step is also *representation-independent*,
+which is a separate property, and the next paragraph is about how that is
+achieved.
+
+The damping `1 / sqrt(max(v, 1))` bounds what a gradient spike can do: a
+row whose gradient is hotter than its own history is damped, so the step
+cannot move the row by more than its own size. When the gradient is cooler
+than the history, nothing is damped - the moment catches up instead.
+
+**The representation.** Every quantity is an integer. The row's weights are
+int8 counts with a per-row power-of-two exponent, and the weight's value is
+`count * 2^exponent` - the weights are absolute, and there is no factor of
+95 in them; the factor of 95 belongs to the *activation* convention, and to
+the gradient's.
+
+The row is *canonicalised* before the update: the counts are shifted left
+until the row's largest count is in (47.5, 95], which is the finest grid on
+which the row's values are exactly representable in int8. The shift is a
+left shift, so it is exact - the values do not change, only the grid they
+sit on.
+
+That is what makes the update representation-independent. The same row of
+values, stored as `(10, exp 0)` and as `(5, exp 1)`, canonicalises to the
+same counts on the same exponent, so it takes the same step and comes out
+the same. Without the canonicalisation the step's magnitude would depend on
+how the values happened to be stored, which is not a property any weight
+vector has.
+
+The moments are per row, and the second moment is tracked as a pair
+`(mantissa, exponent)` whose value is `mantissa * 2^(exponent - 16)`, with
+the mantissa a plain int64 and the exponent carrying the magnitude. The
 exponent is the per-row exponent tracking of arXiv:2610.16298: a row whose
 gradient is many orders of magnitude away from its neighbours gets its own
 scale, and does not lose its low bits to a shared one.
 
-The moments' exponents are *not* the gradient's exponent. They are stable:
-the moment keeps the exponent it has, and the gradient's contribution is
+The moment's exponent is *not* the gradient's exponent. It is stable: the
+moment keeps the exponent it has, and the gradient's contribution is
 shifted into it. A row whose gradient suddenly becomes a thousand times
 smaller therefore keeps its history, and a row whose gradient suddenly
 becomes a thousand times larger keeps its history too (its low bits are
 truncated, which is the right way round: the new gradient dominates).
 
-**The gradient's contribution.** The gradient arrives as the backward pass
-returns it: int8 values `q` with a per-row exponent `e`, so the gradient's
-value is `q * 2^e`. The factor of 95 that the backward's quantization
-introduces is the same for every row and is absorbed into the learning rate.
+The exponent is kept 4 (mod 6) and the mantissa is kept in
+`[2^14, 2^20)`, moving the exponent by 6 when the mantissa leaves the
+range. The step of 6 keeps the exponent even, which is what the square
+root below needs.
 
-The row's mean of `q^2` is computed in fixed point as
-`rdiv(sum(q^2) * 2^16, n)`, which is Q16 with a truncation of less than one
-part in 2^16 of the mean.
+**The gradient's contribution.** The gradient arrives as the backward's
+quantization left it: int8 values `q` with a per-row power-of-two exponent
+`e`, so the gradient's value is `q * 2^e / 95`. The row's mean square of
+the counts is taken in Q16 and shifted into the moment's exponent, so the
+moment's value is the mean squared gradient *value*, in the row's own
+scale.
 
-**The moment's update**, with `E` the moment's exponent and `s` the
-gradient's contribution shifted into `E`:
+On the first step there is no running average to blend with: the moment's
+exponent is set from the gradient's exponent, the moment is the
+contribution itself, and the ratio moment is 1.
 
-```
-m_mant_t = rdiv(b1 * m_mant + (1 - b1) * s, 2^16)      then renormalized
-v_mant_t = rdiv(b2 * v_mant + (1 - b2) * rdiv(s * 2^16, m_mant_t), 2^16)
-```
+**The normaliser.** The second moment's root is the row's gradient RMS, and
+it is an exact shift: the exponent is even, so the root is the root of the
+mantissa times a power of two. The root of the mantissa is taken with ten
+extra bits, so its relative error is about 2^-10.
 
-The renormalization keeps the mantissa inside `[2^28, 2^30)`: a mantissa
-that leaves the range is shifted and the exponent adjusted, which is exact.
-The exponent is otherwise left alone, which is what keeps the row's history.
+**The epsilon is relative.** It damps the step by `1 / (1 + eps)`, so it
+means the same thing however large the row's gradient is.
 
-**The fractional powers.** `v^(1/3)` and `m^(1/6)` are integer roots of
-scaled integers, because a float is not available and a fractional exponent
-is not an integer shift:
+**The requantization.** After the update the row's values go back on the
+finest power-of-two grid on which they fit in int8: the smallest exponent
+whose counts are all within +-95. The counts are `rdiv(value, scale)` -
+the weight's value is the count times the scale, and there is no factor of
+95 in it. The scale is recomputed from the update's own magnitude - through
+the new weights - so it does not depend on the order the updates were
+applied in.
 
-- `v^(1/3)` is `icbrt(v_mant << 3p)` shifted right by `p`, times the
-  constant `2^(v_exp mod 3 / 3)`.
-- `m^(1/6)` is `icbrt(isqrt(m_mant << 6q))` shifted right by `q`, times the
-  constant `2^(m_exp mod 6 / 6)`.
-
-The six constants are fixed points in the profile, so the two
-implementations use the same ones. The shift `p` (or `q`) is chosen so that
-the integer root has enough precision: the relative error of an integer root
-of an `N` is about `1/N`, and the shift buys `p` bits of it.
-
-**The update to the weights.** The weights are int8 with a per-row power-of-two
-scale, as the profile stores them. The update is computed in the row's
-weight scale:
-
-```
-delta_row = lr * v13 / (m16 + eps)        the row's preconditioner
-w_new[r][k] = w_old[r][k] - delta_row * g[r][k]
-```
-
-The row's preconditioner is computed once per row and the element's own
-gradient multiplies it. In the weight's int8 units, the element's update is
-`delta_row * q[k] * 2^(e - w_exp)`, where `q` and `e` are the gradient's
-values and exponent.
-
-and the row is requantized: the new scale is the smallest power of two with
-`max |w_new| <= 95 * scale`, and the new int8 values are
-`rdiv(w_new * 95, scale)`. The scale is recomputed from the update's own
-magnitude - through the new weights - so it does not depend on the order the
-updates were applied in.
+**The learning rate has a window.** The weights are int8, so a step smaller
+than half a count is rounded away: the update is quantised to the row's
+grid at every step. A learning rate below that floor makes no progress at
+all, and one above it overshoots. The floor is about 1/95 of the row's
+largest weight, so a round's learning rate has to be chosen with the
+grid in mind. This is a property of the weight format, not of the
+optimizer: any optimizer that updates int8 weights directly has it.
 
 **No stochastic rounding.** Stochastic rounding would remove the need for
 external randomness, but it is incompatible with bitwise reproducibility

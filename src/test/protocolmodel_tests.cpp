@@ -179,6 +179,35 @@ BOOST_AUTO_TEST_CASE(backward_needs_the_decoder_profile)
     BOOST_CHECK(!error.empty());
 }
 
+BOOST_AUTO_TEST_CASE(optimizer_representation_invariant)
+{
+    // The optimizer's update must not depend on how the row's values are
+    // stored: the same values on two grids have to take the same step and
+    // come out the same (doc/protocol-model-v3.md).
+    //
+    // The values 10, 6, -8, 4, stored on two grids.
+    const std::vector<int8_t> w_a{10, 6, -8, 4};
+    const std::vector<int8_t> w_b{5, 3, -4, 2};
+    const std::vector<int64_t> e_a{0}, e_b{1};
+    const std::vector<int8_t> g_q{40, -20, 10, 5};
+    const std::vector<int64_t> g_exp{30};
+
+    intmodel::FixedPointOptimizer opt(1024, 58982, 58982, 1);
+    std::vector<int8_t> q_a, q_b;
+    std::vector<int64_t> x_a, x_b;
+    intmodel::OptimizerState s_a, s_b;
+    opt.Step(opt.NewState(1), w_a, e_a, g_q, g_exp, q_a, x_a, s_a);
+    opt.Step(opt.NewState(1), w_b, e_b, g_q, g_exp, q_b, x_b, s_b);
+
+    BOOST_CHECK_EQUAL(x_a[0], x_b[0]);
+    // the values, on a common scale: the exponent may be negative.
+    const int64_t shift = x_a[0] < 0 ? -x_a[0] : 0;
+    for (size_t k = 0; k < 4; ++k) {
+        BOOST_CHECK_EQUAL(static_cast<int64_t>(q_a[k]) * (int64_t{1} << (x_a[0] + shift)),
+                         static_cast<int64_t>(q_b[k]) * (int64_t{1} << (x_b[0] + shift)));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(optimizer_golden)
 {
     // The fixed-point optimizer (doc/protocol-model-v3.md): the golden
@@ -188,33 +217,39 @@ BOOST_AUTO_TEST_CASE(optimizer_golden)
     // The corpus is written out rather than generated, so that the two
     // implementations cannot disagree about it.
     const std::vector<int64_t> x{4, 1, 2, 4, 1, 2, 3, -2, -4, -2, -2, 3, 4, -4, 0, 3};
+    // The optimum: the row's weights.
     const std::vector<std::vector<int64_t>> w_true{
-        {-15, 12, -16, -1, 13, -8, -6, -9, 9, -10, 20, -2, -1, 0, 3, 2},
-        {0, 20, 13, 12, 8, 5, -7, 20, -1, -12, 14, -14, 15, 5, -16, -19},
-        {-2, -19, -15, 1, 19, -1, 13, 17, 13, 5, -2, 1, -10, 0, -5, -10},
-        {20, -20, -17, -13, 19, 8, 16, -12, 9, -5, 0, -20, 5, 14, 7, -14}};
-    const std::vector<int64_t> y{-147, -8, -156, -83};
+        {-77, 61, -84, -53, 68, -41, -31, -46, 47, -52, 82, -10, -5, 0, 15, 10},
+        {0, 82, 68, 61, 41, 26, -36, 82, -5, -61, 72, -72, 77, 26, -82, -77},
+        {-10, -77, -61, 5, 77, -5, 67, 87, 67, 26, -10, 5, -51, 0, -26, -51},
+        {82, -82, -87, -67, 77, 41, 67, -61, 47, -26, 0, -82, 26, 72, 36, -57}};
+    // The start: the optimum plus a fixed perturbation, so the loss is not
+    // zero and the optimizer has something to do.
+    const std::vector<std::vector<int64_t>> delta{
+        {7, -9, 5, -8, 6, 9, -4, 7, -6, 8, -9, 6, 5, -4, 7, -6},
+        {-6, 8, -7, 5, -8, 6, 9, -5, 8, -7, 6, -9, 4, -8, 5, -7},
+        {8, -5, 7, -6, 4, -8, 5, -7, 6, -9, 4, -5, 8, -7, 5, -6},
+        {-7, 6, -8, 5, -7, 6, -9, 4, -7, 8, -6, 5, -7, 6, -8, 5}};
     const size_t rows = w_true.size(), cols = x.size();
 
-    // The initial weights: the true ones, quantized to int8 with a per-row
-    // power-of-two scale, which is how the profile stores them.
-    std::vector<int8_t> w_q(rows * cols);
-    std::vector<int64_t> w_exp(rows);
+    // The target: the optimum's dot product.
+    std::vector<int64_t> y(rows, 0);
     for (size_t r = 0; r < rows; ++r) {
-        int64_t mx = 0;
-        for (size_t k = 0; k < cols; ++k) mx = std::max(mx, std::abs(w_true[r][k]));
-        int64_t e = 0;
-        while (mx > 95 * (int64_t{1} << e)) ++e;
-        w_exp[r] = e;
+        for (size_t k = 0; k < cols; ++k) y[r] += w_true[r][k] * x[k];
+    }
+
+    // The initial weights: the optimum plus the perturbation, on a scale of
+    // one. The row's largest count is in (47.5, 95], which is where the
+    // profile's requantization puts it.
+    std::vector<int8_t> w_q(rows * cols);
+    std::vector<int64_t> w_exp(rows, 0);
+    for (size_t r = 0; r < rows; ++r) {
         for (size_t k = 0; k < cols; ++k) {
-            int64_t q = intmodel::RDiv(w_true[r][k] * 95, int64_t{1} << e);
-            q = std::max<int64_t>(q, -95);
-            q = std::min<int64_t>(q, 95);
-            w_q[r * cols + k] = static_cast<int8_t>(q);
+            w_q[r * cols + k] = static_cast<int8_t>(w_true[r][k] + delta[r][k]);
         }
     }
 
-    intmodel::FixedPointOptimizer opt(4096, 58982, 58982, 1);
+    intmodel::FixedPointOptimizer opt(1024, 58982, 58982, 1);
     intmodel::OptimizerState state = opt.NewState(rows);
     for (int step = 0; step < 200; ++step) {
         // The gradient of the quadratic, in the profile's form: int8 with a
@@ -256,17 +291,17 @@ BOOST_AUTO_TEST_CASE(optimizer_golden)
 
     // The golden weights.
     const std::pair<const char*, const char*> GOLDEN[] = {
-        {"ee37dfee37dfe6ca1eca29e6eeef3045", "row 0"},
-        {"fe2f2f2e2f2fcf32d9d332cf2e38d1cf", "row 1"},
-        {"e1d5d94034d93b2e282ecf3be1f8d1dc", "row 2"},
-        {"32d1d2d3303132d02ed0ffd3322e30d3", "row 3"},
+        {"b834b0c14adfdcda2bd54afbfefe1603", "row 0"},
+        {"f95b3d412220e44c04bb4dae5013b3ab", "row 1"},
+        {"fcaec8fd51f147524b13fcffd3fbebc6", "row 2"},
+        {"4cb4a4c346323cc427ebf7b5144d1cce", "row 3"},
     };
     for (size_t r = 0; r < rows; ++r) {
         std::vector<unsigned char> bytes(cols);
         for (size_t k = 0; k < cols; ++k) bytes[k] = static_cast<unsigned char>(w_q[r * cols + k]);
         BOOST_CHECK_EQUAL(HexStr(bytes), std::string(GOLDEN[r].first));
     }
-    const std::vector<int64_t> exp_golden{1, 1, 1, 1};
+    const std::vector<int64_t> exp_golden{0, 0, 0, 0};
     BOOST_CHECK(w_exp == exp_golden);
 }
 

@@ -18,11 +18,26 @@
  * integers, and every rounding is `rdiv` - round half up,
  * floor((2a + b) / 2b) - or an arithmetic shift.
  *
- * The update is Adafactor's, without momentum:
+ * The update is *relative*: a step moves a row's weights by a fraction of
+ * the row's own magnitude, so a row whose weights are tiny does not get a
+ * step that dwarfs it, and the learning rate means "a fraction of the row's
+ * scale" rather than an absolute amount.
  *
- *     m_t = b1 * m_{t-1} + (1 - b1) * mean(g_t^2)     second moment, per row
- *     v_t = b2 * v_{t-1} + (1 - b2) * (g_t^2 / m_t)     per row
- *     w   = w_t - lr * g_t * v_t^(1/3) / (m_t^(1/6) + eps)
+ * For each row r:
+ *
+ *     the row is canonicalised: the counts are shifted left until the
+ *       largest is in (47.5, 95], which is the finest grid on which the
+ *       values are exactly representable in int8
+ *     m: the row's second moment, an exponential moving average of the
+ *       row's mean squared gradient value, tracked as a mantissa and an
+ *       exponent so that a row whose gradient is many orders of magnitude
+ *       away from its neighbours keeps its own scale
+ *     v: the ratio moment, an exponential moving average of the current
+ *       energy over the moment, so the ratio is about 1 in the steady state
+ *     the normaliser is sqrt(m) and the damping is 1/sqrt(max(v, 1))
+ *     the step is lr * rms(w_row) * g / (normaliser * damping * (1 + eps))
+ *     the row is requantized: the new values go on the finest power-of-two
+ *       grid on which they fit in int8
  *
  * The learning rate, the betas and the epsilon are the *round's*
  * hyperparameters, not the profile's: the profile fixes the rule, and the
@@ -39,7 +54,7 @@ namespace intmodel {
 struct OptimizerState {
     std::vector<int64_t> m_mant; //!< the second moment's mantissa
     std::vector<int64_t> m_exp;  //!< the second moment's exponent
-    std::vector<int64_t> v_mant; //!< the first moment's mantissa
+    std::vector<int64_t> v;       //!< the ratio moment, Q16
 };
 
 class FixedPointOptimizer {
@@ -54,15 +69,15 @@ public:
      *
      * w_q and g_q are the int8 values, [rows, cols]; w_exp and g_exp are the
      * per-row exponents. The weights are int8 with a power-of-two scale, so
-     * the row is requantized after the update: the scale is the smallest
-     * power of two with max |w_new| <= 95 * scale, recomputed from the
-     * update's own magnitude, so it does not depend on the order the updates
-     * were applied in.
+     * the row is requantized after the update: the new values go on the
+     * finest power-of-two grid on which they fit in int8, so the scale is
+     * recomputed from the update's own magnitude - through the new weights -
+     * and it does not depend on the order the updates were applied in.
      *
-     * The gradient arrives as the backward's quantization left it: int8 with
-     * a per-row power-of-two exponent, where the value is q * 2^e / 95. The
-     * factor of 95 is divided out here, so that the learning rate means what
-     * it says.
+     * The gradient arrives as the backward's quantization left it: int8
+     * with a per-row power-of-two exponent, the value being q * 2^e / 95.
+     * The factor of 95 cancels between the step and the normaliser, so the
+     * update never sees it.
      */
     void Step(const OptimizerState& in,
               const std::vector<int8_t>& w_q, const std::vector<int64_t>& w_exp,
