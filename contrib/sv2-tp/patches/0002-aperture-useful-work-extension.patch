@@ -7,8 +7,8 @@ index 4acbddf..157c068 100644
      aperture/blake3_unit.cpp
      ${APERTURE_SRC}/src/crypto/matmulpow.cpp
 +    # ApertureMatMul v2: tickets and the integer protocol model (bit-exact with the node).
-+    ${APERTURE_SRC}/src/crypto/matmulpow_v2.cpp
-+    ${APERTURE_SRC}/src/crypto/matmulpow_v2_kernel.cpp
++    ${APERTURE_SRC}/src/crypto/matmulpow_ticket.cpp
++    ${APERTURE_SRC}/src/crypto/matmulpow_ticket_kernel.cpp
 +    ${APERTURE_SRC}/src/model/apm.cpp
 +    ${APERTURE_SRC}/src/model/intmodel.cpp
    )

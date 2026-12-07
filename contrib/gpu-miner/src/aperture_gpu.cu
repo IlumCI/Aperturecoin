@@ -3,7 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 // ApertureMatMul v2 GPU mining kernels (CUDA; HIP through the compat macros).
-// Definitions follow src/crypto/matmulpow_v2.cpp exactly; gpu_selftest checks
+// Definitions follow src/crypto/matmulpow_ticket.cpp exactly; gpu_selftest checks
 // every ticket against the CPU kernels.
 
 #include "aperture_gpu.h"
@@ -294,9 +294,9 @@ void LoadWords(const unsigned char* bytes, size_t n, uint32_t* words)
     }
 }
 
-NoiseMsg MakeNoiseMsg(const unsigned char sigma[32], uint16_t op, matmulpow_v2::Factor f)
+NoiseMsg MakeNoiseMsg(const unsigned char sigma[32], uint16_t op, matmulpow_ticket::Factor f)
 {
-    static const char TAG[] = "ApertureMatMul/v2/noise";
+    static const char TAG[] = "ApertureMatMul/v3/noise";
     unsigned char msg[64] = {0};
     const size_t tag = sizeof(TAG) - 1;
     memcpy(msg, TAG, tag);
@@ -346,14 +346,14 @@ bool HostCheck(std::string& report)
         const unsigned r = trial % 2 ? 32 : 8;
         std::vector<int32_t> p(r * r);
         for (auto& v : p) v = static_cast<int32_t>(rnd());
-        matmulpow_v2::Ticket t;
+        matmulpow_ticket::Ticket t;
         t.op = rnd() & 0xffff;
         t.i = rnd() & 0xffff;
         t.j = rnd() & 0xffff;
         t.s = rnd() & 0xffff;
         unsigned char digest[16], want[32];
-        matmulpow_v2::Fold(p.data(), p.size(), digest);
-        matmulpow_v2::TicketHash(sigma, t, digest, want);
+        matmulpow_ticket::Fold(p.data(), p.size(), digest);
+        matmulpow_ticket::TicketHash(sigma, t, digest, want);
         uint32_t lane_part[32] = {0};
         for (unsigned e = 0; e < r * r; ++e) lane_part[e % 32] += FoldTerm(p[e], e);
         for (int off : {4, 8, 16}) {
@@ -369,10 +369,10 @@ bool HostCheck(std::string& report)
             for (int b = 0; b < 4; ++b) got[4 * w + b] = (h[w] >> (8 * b)) & 0xff;
         bad += memcmp(got, want, 32) != 0;
         // Noise stream block: Compress-based XOF against the reference Noise().
-        const auto f = static_cast<matmulpow_v2::Factor>(trial % 4);
+        const auto f = static_cast<matmulpow_ticket::Factor>(trial % 4);
         const uint64_t offset = 64 * (rnd() % 1000);
         std::vector<int8_t> ref(64);
-        matmulpow_v2::Noise(sigma, t.op, f, offset, 64, ref.data());
+        matmulpow_ticket::Noise(sigma, t.op, f, offset, 64, ref.data());
         const NoiseMsg msg = MakeNoiseMsg(sigma, t.op, f);
         uint32_t o[16];
         Compress(msg.w, static_cast<uint32_t>(offset / 64), msg.len, FLAGS_ROOT_BLOCK, o);
@@ -404,9 +404,9 @@ std::vector<DeviceInfo> Devices(std::string* error)
 
 struct Miner::Impl {
     unsigned int r;
-    std::vector<matmulpow_v2::Op> ops;
+    std::vector<matmulpow_ticket::Op> ops;
     std::vector<DeviceBuffer<int8_t>> weights;
-    std::vector<matmulpow_v2::OpInput> inputs;
+    std::vector<matmulpow_ticket::OpInput> inputs;
     std::vector<DeviceBuffer<int8_t>> acts;
     DeviceBuffer<int8_t> el, er, fl, fr, ap, wt;
     DeviceBuffer<uint32_t> pow_out;
@@ -415,8 +415,8 @@ struct Miner::Impl {
     /** Run noise, operand construction and tiles for input k. */
     void RunOp(size_t k, const unsigned char sigma[32], TilePath path, const uint32_t target[8], bool enumerate, uint64_t& count)
     {
-        const matmulpow_v2::OpInput& in = inputs[k];
-        const matmulpow_v2::Op& od = ops.at(in.op);
+        const matmulpow_ticket::OpInput& in = inputs[k];
+        const matmulpow_ticket::Op& od = ops.at(in.op);
         const unsigned din = od.d_in, dout = od.d_out, rows_p = (in.rows + r - 1) / r * r;
         const uint64_t n_el = uint64_t{rows_p} * r, n_er = uint64_t{r} * din, n_fl = uint64_t{din} * r, n_fr = uint64_t{r} * dout;
         el.Reserve(n_el);
@@ -425,9 +425,9 @@ struct Miner::Impl {
         fr.Reserve(n_fr);
         ap.Reserve(uint64_t{rows_p} * din);
         wt.Reserve(uint64_t{dout} * din);
-        const struct { matmulpow_v2::Factor f; int8_t* p; uint64_t n; } streams[4] = {
-            {matmulpow_v2::Factor::EL, el.ptr, n_el}, {matmulpow_v2::Factor::ER, er.ptr, n_er},
-            {matmulpow_v2::Factor::FL, fl.ptr, n_fl}, {matmulpow_v2::Factor::FR, fr.ptr, n_fr}};
+        const struct { matmulpow_ticket::Factor f; int8_t* p; uint64_t n; } streams[4] = {
+            {matmulpow_ticket::Factor::EL, el.ptr, n_el}, {matmulpow_ticket::Factor::ER, er.ptr, n_er},
+            {matmulpow_ticket::Factor::FL, fl.ptr, n_fl}, {matmulpow_ticket::Factor::FR, fr.ptr, n_fr}};
         for (const auto& st : streams) {
             KNoise<<<Blocks((st.n + 63) / 64, 256), 256>>>(MakeNoiseMsg(sigma, in.op, st.f), st.p, st.n);
         }
@@ -468,9 +468,9 @@ struct Miner::Impl {
     }
 };
 
-Miner::Miner(int device, unsigned int rank, const std::vector<matmulpow_v2::Op>& ops) : m_impl(new Impl)
+Miner::Miner(int device, unsigned int rank, const std::vector<matmulpow_ticket::Op>& ops) : m_impl(new Impl)
 {
-    if (rank == 0 || rank > matmulpow_v2::MAX_RANK || rank % 4 != 0) throw std::runtime_error("unsupported rank");
+    if (rank == 0 || rank > matmulpow_ticket::MAX_RANK || rank % 4 != 0) throw std::runtime_error("unsupported rank");
     GPU_CHECK(gpuSetDevice(device));
     m_impl->r = rank;
     m_impl->ops = ops;
@@ -485,7 +485,7 @@ Miner::Miner(int device, unsigned int rank, const std::vector<matmulpow_v2::Op>&
 
 Miner::~Miner() = default;
 
-void Miner::SetInputs(const std::vector<matmulpow_v2::OpInput>& inputs)
+void Miner::SetInputs(const std::vector<matmulpow_ticket::OpInput>& inputs)
 {
     m_impl->inputs = inputs;
     m_impl->acts.clear();
@@ -498,7 +498,7 @@ void Miner::SetInputs(const std::vector<matmulpow_v2::OpInput>& inputs)
 }
 
 bool Miner::Search(const unsigned char sigma[32], const unsigned char target[32], TilePath path,
-                   matmulpow_v2::SearchHit& hit, uint64_t& tickets)
+                   matmulpow_ticket::SearchHit& hit, uint64_t& tickets)
 {
     uint32_t tw[8];
     LoadWords(target, 32, tw);
@@ -513,8 +513,8 @@ bool Miner::Search(const unsigned char sigma[32], const unsigned char target[32]
             continue;
         }
         tickets += found + 1;
-        const matmulpow_v2::OpInput& in = m_impl->inputs[k];
-        const matmulpow_v2::Op& od = m_impl->ops.at(in.op);
+        const matmulpow_ticket::OpInput& in = m_impl->inputs[k];
+        const matmulpow_ticket::Op& od = m_impl->ops.at(in.op);
         const unsigned r = m_impl->r, ni = (in.rows + r - 1) / r, nj = od.d_out / r;
         hit.ticket.op = in.op;
         hit.ticket.i = static_cast<uint16_t>(found % ni);
@@ -526,7 +526,7 @@ bool Miner::Search(const unsigned char sigma[32], const unsigned char target[32]
             if (row < in.rows) memcpy(hit.panel.data() + x * r, in.a + size_t{row} * od.d_in + hit.ticket.s * r, r);
         }
         // The hit is re-verified with the consensus reference before it is reported.
-        if (!matmulpow_v2::TicketPoW(sigma, r, od, hit.ticket, hit.panel.data(), hit.pow)) {
+        if (!matmulpow_ticket::TicketPoW(sigma, r, od, hit.ticket, hit.panel.data(), hit.pow)) {
             throw std::runtime_error("GPU ticket failed reference verification");
         }
         for (int b = 31; b >= 0; --b) {

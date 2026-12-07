@@ -97,7 +97,7 @@ class RoundResultTest(unittest.TestCase):
                             hash_round_weights("aperture-int-v1", ROUND_MATRICES))
 
     def test_profile_matters(self):
-        self.assertNotEqual(hash_round_weights("aperture-int-v0", ROUND_MATRICES),
+        self.assertNotEqual(hash_round_weights("aperture-int-v9", ROUND_MATRICES),
                             hash_round_weights("aperture-int-v1", ROUND_MATRICES))
 
 

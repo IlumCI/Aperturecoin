@@ -23,7 +23,7 @@
 namespace matmulpow_ticket {
 namespace {
 
-const char NOISE_TAG[] = "ApertureMatMul/v2/noise";
+const char NOISE_TAG[] = "ApertureMatMul/v3/noise";
 constexpr uint32_t IV[8] = {0x6A09E667UL, 0xBB67AE85UL, 0x3C6EF372UL, 0xA54FF53AUL,
                             0x510E527FUL, 0x9B05688CUL, 0x1F83D9ABUL, 0x5BE0CD19UL};
 constexpr uint8_t MSG_SCHEDULE[7][16] = {

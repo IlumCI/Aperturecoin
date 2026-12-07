@@ -174,7 +174,7 @@ BOOST_AUTO_TEST_CASE(round_panel)
     }
     unsigned char sigma[32];
     const unsigned char seed_input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    matmulpow_ticket::Seed(seed_input, sizeof(seed_input), sigma);
+    matmulpow_ticket::SeedV3(seed_input, sizeof(seed_input), sigma);
     unsigned char target[32];
     std::memset(target, 0xff, 32); // every ticket passes, so the search is quick
     matmulpow_ticket::SearchHit hit;
@@ -626,7 +626,7 @@ BOOST_AUTO_TEST_CASE(round_result_hash)
     std::vector<intmodel::RoundMatrix> swapped = {mats[1], mats[0]};
     BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v1", swapped) != h);
     // And so does the profile.
-    BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v0", mats) != h);
+    BOOST_CHECK(intmodel::HashRoundWeights("aperture-int-v9", mats) != h);
     // And one value.
     std::vector<intmodel::RoundMatrix> changed = mats;
     changed[0].q[0] = 2;
@@ -650,9 +650,9 @@ BOOST_AUTO_TEST_CASE(the_profile_is_the_only_one)
         auto apm_model = std::make_unique<apm::Model>();
         std::string error;
         std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
-        // Rewrite the profile in the header: "aperture-int-v1" -> "aperture-int-v0".
+        // Rewrite the profile in the header: "aperture-int-v1" -> another one.
         const std::string from = "\"profile\":\"aperture-int-v1\"";
-        const std::string to = "\"profile\":\"aperture-int-v0\"";
+        const std::string to = "\"profile\":\"aperture-int-v9\"";
         const size_t at = std::search(image.begin(), image.end(), from.begin(), from.end()) - image.begin();
         BOOST_REQUIRE(at + from.size() <= image.size());
         std::copy(to.begin(), to.end(), image.begin() + at);
@@ -675,7 +675,7 @@ BOOST_AUTO_TEST_CASE(useful_work_recovery)
 
     const unsigned int r = 8;
     unsigned char sigma[32];
-    matmulpow_ticket::Seed(reinterpret_cast<const unsigned char*>("header"), 6, sigma);
+    matmulpow_ticket::SeedV3(reinterpret_cast<const unsigned char*>("header"), 6, sigma);
 
     for (const uint16_t opi : {uint16_t{4}, uint16_t{13}}) { // gate_proj (d_in 256), down_proj (d_in 768)
         const intmodel::OpTrace& tr = trace[opi];
@@ -915,7 +915,7 @@ BOOST_AUTO_TEST_CASE(powv3_panel_is_recomputed)
     const unsigned int r = 8;
     unsigned char sigma[32];
     const unsigned char seed_input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-    matmulpow_ticket::Seed(seed_input, sizeof(seed_input), sigma);
+    matmulpow_ticket::SeedV3(seed_input, sizeof(seed_input), sigma);
     unsigned char target[32];
     std::memset(target, 0xff, 32); // every ticket passes, so the search is quick
     matmulpow_ticket::SearchHit hit;

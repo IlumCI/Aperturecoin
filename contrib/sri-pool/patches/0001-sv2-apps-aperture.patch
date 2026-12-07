@@ -240,7 +240,7 @@ index 00000000..bdafe0a1
 +
 +Under v2, a share is a *ticket*: one r×r×r tile of the noisy forward-pass
 +matmuls of the training's forward pass, run over the template's batch
-+(ApertureCoin `doc/pouw-v2.md`). Pooling uses the Stratum V2 extension
++(ApertureCoin `doc/tickets.md`). Pooling uses the Stratum V2 extension
 +`0x4150`:
 +
 +| Message | Direction | Content |
@@ -979,17 +979,17 @@ index 00000000..5f4f4882
 +    println!("cargo:rerun-if-env-changed=APERTURE_SRC");
 +    println!("cargo:rerun-if-changed=cpp/shim.cpp");
 +    let src = std::env::var("APERTURE_SRC").map(PathBuf::from).unwrap_or_else(|_| {
-+        panic!("set APERTURE_SRC to the ApertureCoin source tree (the directory containing src/crypto/matmulpow_v2.cpp)")
++        panic!("set APERTURE_SRC to the ApertureCoin source tree (the directory containing src/crypto/matmulpow_ticket.cpp)")
 +    });
 +    let s = src.join("src");
 +    assert!(
-+        s.join("crypto/matmulpow_v2.cpp").exists(),
++        s.join("crypto/matmulpow_ticket.cpp").exists(),
 +        "APERTURE_SRC={} is not an ApertureCoin source tree with ApertureMatMul v2",
 +        src.display()
 +    );
 +    for f in [
-+        "crypto/matmulpow_v2.cpp",
-+        "crypto/matmulpow_v2_kernel.cpp",
++        "crypto/matmulpow_ticket.cpp",
++        "crypto/matmulpow_ticket_kernel.cpp",
 +        "model/apm.cpp",
 +        "model/intmodel.cpp",
 +    ] {
@@ -1001,8 +1001,8 @@ index 00000000..5f4f4882
 +        .cpp(true)
 +        .std("c++17")
 +        .files([
-+            s.join("crypto/matmulpow_v2.cpp"),
-+            s.join("crypto/matmulpow_v2_kernel.cpp"),
++            s.join("crypto/matmulpow_ticket.cpp"),
++            s.join("crypto/matmulpow_ticket_kernel.cpp"),
 +            s.join("model/apm.cpp"),
 +            s.join("model/intmodel.cpp"),
 +            s.join("univalue/lib/univalue.cpp"),
@@ -1046,8 +1046,8 @@ index 00000000..cd3d6fc1
 +// aperture-sv2-miner uses (contrib/sv2-tp), so pool and miner agree on every
 +// activation row.
 +
-+#include <crypto/matmulpow_v2.h>
-+#include <crypto/matmulpow_v2_kernel.h>
++#include <crypto/matmulpow_ticket.h>
++#include <crypto/matmulpow_ticket_kernel.h>
 +#include <model/apm.h>
 +#include <model/intmodel.h>
 +
@@ -1074,7 +1074,7 @@ index 00000000..cd3d6fc1
 +    const Model* model{nullptr};
 +    unsigned int rank{0};
 +    std::vector<intmodel::OpTrace> trace;
-+    std::vector<matmulpow_v2::OpInput> inputs;
++    std::vector<matmulpow_ticket::OpInput> inputs;
 +};
 +
 +Model* Init(std::unique_ptr<apm::Model> apm_model, char* err, size_t errlen)
@@ -1166,7 +1166,7 @@ index 00000000..cd3d6fc1
 +            w->trace[k].rows += part[k].rows;
 +        }
 +    }
-+    for (const auto& tr : w->trace) w->inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
++    for (const auto& tr : w->trace) w->inputs.push_back(matmulpow_ticket::OpInput{tr.op, tr.rows, tr.q.data()});
 +    return w.release();
 +}
 +
@@ -1212,9 +1212,9 @@ index 00000000..cd3d6fc1
 +                    int8_t* panel_out, unsigned char pow_out[32], uint64_t* tickets)
 +{
 +    const Work* w = static_cast<const Work*>(wp);
-+    matmulpow_v2::SearchHit hit;
++    matmulpow_ticket::SearchHit hit;
 +    uint64_t n{0};
-+    const bool found = matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, w->rank, w->model->model.Ops(), w->inputs, target_le, hit, n);
++    const bool found = matmulpow_ticket::SearchNonce(matmulpow_ticket::BestBackend(), sigma, w->rank, w->model->model.Ops(), w->inputs, target_le, hit, n);
 +    if (tickets) *tickets = n;
 +    if (!found) return 0;
 +    ticket_out[0] = hit.ticket.op;
@@ -1232,7 +1232,7 @@ index 00000000..cd3d6fc1
 +    unsigned char buf[112];
 +    memcpy(buf, header80, 80);
 +    memcpy(buf + 80, spec_root, 32);
-+    matmulpow_v2::SeedV3(buf, sizeof(buf), sigma);
++    matmulpow_ticket::SeedV3(buf, sizeof(buf), sigma);
 +}
 +
 +/** Consensus ticket hash (what a node computes from the header). 0 if out of range. */
@@ -1242,15 +1242,15 @@ index 00000000..cd3d6fc1
 +    const Model* m = static_cast<const Model*>(mp);
 +    const auto& ops = m->model.Ops();
 +    if (rank == 0 || panel_len != static_cast<size_t>(rank) * rank || ticket[0] >= ops.size()) return 0;
-+    matmulpow_v2::Ticket t;
++    matmulpow_ticket::Ticket t;
 +    t.op = ticket[0];
 +    t.i = ticket[1];
 +    t.j = ticket[2];
 +    t.s = ticket[3];
-+    return matmulpow_v2::TicketPoW(sigma, rank, ops[t.op], t, panel, pow_out) ? 1 : 0;
++    return matmulpow_ticket::TicketPoW(sigma, rank, ops[t.op], t, panel, pow_out) ? 1 : 0;
 +}
 +
-+const char* apw_backend_name() { return matmulpow_v2::BackendName(matmulpow_v2::BestBackend()); }
++const char* apw_backend_name() { return matmulpow_ticket::BackendName(matmulpow_ticket::BestBackend()); }
 +
 +} // extern "C"
 diff --git a/aperture/aperture-pouw/src/lib.rs b/aperture/aperture-pouw/src/lib.rs
@@ -1259,10 +1259,10 @@ index 00000000..d7f16842
 --- /dev/null
 +++ b/aperture/aperture-pouw/src/lib.rs
 @@ -0,0 +1,326 @@
-+//! ApertureMatMul v2 (proof of useful work, ApertureCoin `doc/pouw-v2.md`) for
++//! ApertureMatMul v3 (proof of useful work, ApertureCoin `doc/tickets.md`) for
 +//! the SRI stack.
 +//!
-+//! These are bindings to the node's own consensus C++ (`src/crypto/matmulpow_v2*`,
++//! These are bindings to the node's own consensus C++ (`src/crypto/matmulpow_ticket*`,
 +//! `src/model/{apm,intmodel}.cpp`), compiled from `APERTURE_SRC`, so the pool
 +//! verifies and the miner searches exactly what a node checks:
 +//!
@@ -1549,7 +1549,7 @@ index 00000000..d7f16842
 +        // ApertureCoin src/chainparams.cpp regtest protocol model (tiny model, seed 1).
 +        let m = Model::tiny(1).unwrap();
 +        let hex: String = m.model_id().iter().map(|b| format!("{b:02x}")).collect();
-+        assert!(hex.starts_with("f4cb7bf6"), "{hex}");
++        assert!(hex.starts_with("162ccb39"), "{hex}");
 +    }
 +
 +    #[test]
@@ -2819,7 +2819,7 @@ index 00000000..7fcd615f
 --- /dev/null
 +++ b/pool-apps/pool/src/lib/aperture.rs
 @@ -0,0 +1,295 @@
-+//! ApertureMatMul v2 pooling (proof of useful work, ApertureCoin `doc/pouw-v2.md`).
++//! ApertureMatMul v3 pooling (proof of useful work, ApertureCoin `doc/tickets.md`).
 +//!
 +//! - sv2-tp announces each v3 template's batch with
 +//!   UsefulWorkTemplate (extension 0x4150, msg 0x01). The pool runs the protocol

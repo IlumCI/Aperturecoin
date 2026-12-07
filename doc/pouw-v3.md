@@ -193,7 +193,7 @@ The pinned model
 ----------------
 
 The chain has one **protocol model** M, a decoder-only language model in the
-integer profile `aperture-int-v0`, committed in consensus as `weights_root`.
+integer profile, committed in consensus as `weights_root`.
 Its size is at most about 0.5B parameters, at most about 500 MB in int8.
 Every full node stores it and checks it against `weights_root` at startup.
 

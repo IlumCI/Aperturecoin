@@ -1,8 +1,8 @@
 The ApertureMatMul ticket machinery
 ===================================
 
-Status: implemented (`src/crypto/matmulpow_v2.{h,cpp}`,
-`src/crypto/matmulpow_v2_kernel.h`), and the reference implementation is in
+Status: implemented (`src/crypto/matmulpow_ticket.{h,cpp}`,
+`src/crypto/matmulpow_ticket_kernel.h`), and the reference implementation is in
 Python (`contrib/aperture-model/aperture_model/powv3.py`) with the two
 agreeing bit for bit.
 
@@ -63,7 +63,7 @@ panel      (compact size + r*r int8)    activation panel of the ticket, |a| <= 9
 ### Noise, per op
 
 ```
-X_op,f = BLAKE3-XOF("ApertureMatMul/v2/noise" || σ || op (u16 LE) || f)   f = 0 E_L, 1 E_R, 2 F_L, 3 F_R
+X_op,f = BLAKE3-XOF("ApertureMatMul/v3/noise" || σ || op (u16 LE) || f)   f = 0 E_L, 1 E_R, 2 F_L, 3 F_R
 entry  = (byte mod 3) - 1                                  one byte per entry, row-major, seekable
 E_L (rows×r), E_R (r×d_in), F_L (d_in×r), F_R (r×d_out)
 A'     = A_op + E_L·E_R          (activations entering op)

@@ -8,7 +8,7 @@
 # compiler cannot catch on its own.
 #
 # The profile is the arithmetic every node, miner and GPU kernel has to agree
-# on bit for bit (doc/protocol-model.md). A mistake in it is a consensus
+# on bit for bit (doc/protocol-model-v3.md). A mistake in it is a consensus
 # split, and the ordinary compiler is silent about all of the ways it can
 # happen:
 #
@@ -40,8 +40,8 @@ PROFILE_FILES=(
     "src/model/apm.cpp"
     "src/model/embed.cpp"
     "src/crypto/matmulpow.cpp"
-    "src/crypto/matmulpow_v2.cpp"
-    "src/crypto/matmulpow_v2_kernel.cpp"
+    "src/crypto/matmulpow_ticket.cpp"
+    "src/crypto/matmulpow_ticket_kernel.cpp"
     "src/consensus/tx_verify.cpp"
 )
 

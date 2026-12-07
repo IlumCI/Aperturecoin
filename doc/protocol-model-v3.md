@@ -135,12 +135,11 @@ logit per vocabulary entry, in Q16.
 
 **Sampling.** Greedy: the next token is the vocabulary entry with the largest
 logit, ties broken by the smaller index. Seeded sampling is a later step
-(`doc/pouw-v2.md` leaves the sampling rules open) and is not in this profile.
+and is not in this profile.
 
-The decoder head's weight matmul is **not** ticket-eligible in v3's first
-cut: the ticket geometry was fixed against the model's
-matmuls, and the head's `[vocab_size, hidden_size]` shape puts it outside
-that geometry. Adding it is a ticket-geometry change and belongs with the
+The decoder head's weight matmul is **not** ticket-eligible: the ticket
+geometry is fixed against the model's other matmuls, and the head's
+`[vocab_size, hidden_size]` shape puts it outside that geometry. Adding it is a ticket-geometry change and belongs with the
 consensus wiring, not with the profile.
 
 Backward pass

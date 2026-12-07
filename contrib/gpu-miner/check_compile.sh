@@ -27,6 +27,6 @@ done
 clang++ -x cuda --cuda-path="${CUDA}" --cuda-gpu-arch=sm_80 -c "${FLAGS[@]}" "${HERE}/src/aperture_gpu.cu" -o "${OUT}/aperture_gpu.o"
 gcc -O2 -I"${SRC}" -c "${HERE}/src/blake3_unit.c" -o "${OUT}/blake3_unit.o"
 g++ -std=c++17 -O2 -I"${HERE}/src" -I"${SRC}" "${HERE}/src/gpu_selftest.cpp" "${OUT}/aperture_gpu.o" "${OUT}/blake3_unit.o" \
-  "${SRC}/crypto/matmulpow_v2.cpp" "${SRC}/crypto/matmulpow_v2_kernel.cpp" \
+  "${SRC}/crypto/matmulpow_ticket.cpp" "${SRC}/crypto/matmulpow_ticket_kernel.cpp" \
   -L"${CUDA}/lib64" -Wl,-rpath,"${CUDA}/lib64" -lcudart -lpthread -ldl -lrt -o "${OUT}/gpu_selftest"
 echo "linked ${OUT}/gpu_selftest"

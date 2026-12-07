@@ -79,7 +79,7 @@ What stayed
 | Component | Why |
 |---|---|
 | `src/crypto/matmulpow.cpp` (v1) and `matmulpow.h` | The v1 proof of work. Honest tier (c): no useful-work claim attached to it at all. It is the fallback and the comparison point. |
-| The ticket machinery (`src/crypto/matmulpow_v2*`, `doc/tickets.md`) | The KW ticket construction, the noise derivation, the fold, the CPU kernels and their VNNI dispatch. The proof of useful work is built on it. |
+| The ticket machinery (`src/crypto/matmulpow_ticket*`, `doc/tickets.md`) | The KW ticket construction, the noise derivation, the fold, the CPU kernels and their VNNI dispatch. The proof of useful work is built on it. |
 | `src/model/apm.{h,cpp}` | The `.apm` container format. The profile is a decoder-only model in a new profile version, not a new format. |
 | `src/model/intmodel.{h,cpp}` | The integer profile. It has the backward pass and the fixed-point optimizer the rounds need. |
 | `src/model/optim.{h,cpp}` | The optimizer. |

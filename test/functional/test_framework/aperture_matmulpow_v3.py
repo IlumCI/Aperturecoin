@@ -24,7 +24,7 @@ from .blake3 import blake3
 GROUP = 256
 QMAX = 95
 SEED_TAG = b"ApertureMatMul/v3/seed"
-NOISE_TAG = b"ApertureMatMul/v2/noise"
+NOISE_TAG = b"ApertureMatMul/v3/noise"
 SPEC_TAG = b"AperturePoWSpec/v1"
 BATCH_TAG = b"AperturePoWBatch/v1"
 EL, ER, FL, FR = 0, 1, 2, 3
