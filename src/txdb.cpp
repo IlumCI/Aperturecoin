@@ -21,6 +21,7 @@ static const char DB_COIN = 'C';
 static const char DB_COINS = 'c';
 static const char DB_BLOCK_FILES = 'f';
 static const char DB_BLOCK_INDEX = 'b';
+static const char DB_RESEARCH = 'R';
 
 static const char DB_BEST_BLOCK = 'B';
 static const char DB_HEAD_BLOCKS = 'H';
@@ -241,6 +242,16 @@ bool CBlockTreeDB::ReadFlag(const std::string &name, bool &fValue) {
         return false;
     fValue = ch == '1';
     return true;
+}
+
+bool CBlockTreeDB::WriteResearchDelta(const uint256& hash, const research::Delta& delta)
+{
+    return Write(std::make_pair(DB_RESEARCH, hash), delta);
+}
+
+bool CBlockTreeDB::ReadResearchDelta(const uint256& hash, research::Delta& out)
+{
+    return Read(std::make_pair(DB_RESEARCH, hash), out);
 }
 
 bool CBlockTreeDB::ReadPowV3(const uint256& hash, PowV3Proof& out)

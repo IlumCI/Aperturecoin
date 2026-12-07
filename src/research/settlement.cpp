@@ -6,6 +6,7 @@
 
 #include <crypto/common.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -20,6 +21,17 @@ CScript MakeSettlementScript(const Settlement& settlement)
     WriteLE32(family.data(), settlement.family);
     return CScript() << OP_RETURN << std::vector<unsigned char>(SETTLEMENT_TAG, SETTLEMENT_TAG + std::strlen(SETTLEMENT_TAG))
                      << family << att;
+}
+
+bool IsSettlementScript(const CScript& script)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    return script.GetOp(pc, opcode, data) && opcode == data.size() &&
+           data.size() == std::strlen(SETTLEMENT_TAG) &&
+           std::memcmp(data.data(), SETTLEMENT_TAG, data.size()) == 0;
 }
 
 bool ParseSettlementScript(const CScript& script, Settlement& out)
@@ -65,6 +77,24 @@ bool BeatsRecord(const Record& record, int64_t score_q16, Metric metric, int64_t
         ? record.score_q16 - score_q16
         : score_q16 - record.score_q16;
     return improvement >= margin_q16;
+}
+
+std::vector<MemberKey> AbsentMembers(const std::vector<MemberKey>& committee,
+                                     const std::vector<SignedAttestation>& sigs)
+{
+    std::vector<MemberKey> absent;
+    for (const MemberKey& member : committee) {
+        const bool attested = std::any_of(sigs.begin(), sigs.end(), [&](const SignedAttestation& s) {
+            return s.key == member;
+        });
+        if (!attested) absent.push_back(member);
+    }
+    return absent;
+}
+
+int64_t DiligenceSlash(uint64_t stake, int64_t bps)
+{
+    return static_cast<int64_t>((__uint128_t{stake} * static_cast<uint64_t>(bps)) / 10000);
 }
 
 bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,

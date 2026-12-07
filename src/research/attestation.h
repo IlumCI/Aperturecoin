@@ -44,6 +44,11 @@ struct Attestation {
     int64_t score_q16{0};
     /** The held-out set the score was measured on. */
     uint256 heldout_hash;
+
+    SERIALIZE_METHODS(Attestation, obj)
+    {
+        READWRITE(obj.round_id, obj.result_root, obj.score_q16, obj.heldout_hash);
+    }
 };
 
 /** The canonical encoding: the tag, then every field, fixed width. */

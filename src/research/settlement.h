@@ -62,6 +62,8 @@ struct Record {
 struct Settlement {
     FamilyId family{0};
     Attestation att;
+
+    SERIALIZE_METHODS(Settlement, obj) { READWRITE(obj.family, obj.att); }
 };
 
 /**
@@ -71,6 +73,16 @@ struct Settlement {
  * unspendable.
  */
 CScript MakeSettlementScript(const Settlement& settlement);
+
+/**
+ * Whether the script is a settlement marker, by its prefix alone. The policy
+ * uses it to exempt the marker from the data-carrier limit: a settlement is
+ * the market's statement, and it has to be relayable.
+ */
+bool IsSettlementScript(const CScript& script);
+
+/** The largest settlement marker the policy relays. */
+static constexpr unsigned int MAX_STANDARD_SETTLEMENT_SIZE = 256;
 
 /** Read the marker. Returns false if the script is not exactly one of ours. */
 bool ParseSettlementScript(const CScript& script, Settlement& out);
@@ -84,6 +96,23 @@ bool ParseSettlementScript(const CScript& script, Settlement& out);
  * the evaluators' repeat variance.
  */
 bool BeatsRecord(const Record& record, int64_t score_q16, Metric metric, int64_t margin_q16);
+
+/**
+ * The members of `committee` that did not attest.
+ *
+ * A sampled member is *designated*: it is the one the chain expects to do the
+ * work, and the verifier's dilemma is exactly that a designated checker who
+ * can stay silent has no reason to check (doc/autoresearch.md, "The bond").
+ * So silence is not free: it is a fault with a price.
+ */
+std::vector<MemberKey> AbsentMembers(const std::vector<MemberKey>& committee,
+                                     const std::vector<SignedAttestation>& sigs);
+
+/** The fraction of a stake a missed attestation costs, in basis points. */
+static constexpr int64_t DILIGENCE_SLASH_BPS = 1000;
+
+/** The diligence penalty on a stake: `bps` of it, rounded down. */
+int64_t DiligenceSlash(uint64_t stake, int64_t bps = DILIGENCE_SLASH_BPS);
 
 /**
  * The whole rule, composed: the committee's threshold over the attestation,

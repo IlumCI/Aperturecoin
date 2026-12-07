@@ -392,6 +392,60 @@ def parse_settlement(script):
     return family, att
 
 
+#: The tag of an evaluator's registration marker.
+EVALUATOR_TAG = b"APEV"
+
+
+def evaluator_registration_script(key, classes, bond_vout):
+    """An evaluator's registration: `OP_RETURN "APEV" <key> <classes> <bond vout>`.
+
+    Provably unspendable. The bond is the registration transaction's output at
+    `bond_vout`, and it is the evaluator's stake in the committee. The C++ is
+    `research::MakeRegistrationScript` (src/research/evaluator.cpp).
+    """
+    return (bytes([OP_RETURN]) + _push(EVALUATOR_TAG)
+            + _push(bytes(key))
+            + _push(struct.pack("<H", int(classes)))
+            + _push(struct.pack("<H", int(bond_vout))))
+
+
+def parse_evaluator_registration(script):
+    """Read a registration marker. Returns (key, classes, bond_vout), or None."""
+    script = bytes(script)
+    if not script or script[0] != OP_RETURN:
+        return None
+    off = 1
+
+    def read_push():
+        nonlocal off
+        if off >= len(script):
+            raise ValueError("truncated")
+        n = script[off]
+        off += 1
+        if n == 0x4c:
+            n = script[off]
+            off += 1
+        elif n > 0x4c:
+            raise ValueError("bad push")
+        data = script[off:off + n]
+        if len(data) != n:
+            raise ValueError("truncated")
+        off += n
+        return data
+
+    try:
+        if read_push() != EVALUATOR_TAG:
+            return None
+        key = read_push()
+        classes = struct.unpack("<H", read_push())[0]
+        bond_vout = struct.unpack("<H", read_push())[0]
+    except (ValueError, struct.error):
+        return None
+    if off != len(script) or len(key) != 32:
+        return None
+    return key, classes, bond_vout
+
+
 def find_commits(output_scripts):
     """The round's commits in one transaction.
 

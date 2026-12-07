@@ -188,4 +188,29 @@ BOOST_AUTO_TEST_CASE(the_settlement_composes_the_rules)
     BOOST_CHECK_EQUAL(why, "the committee's threshold is not met");
 }
 
+BOOST_AUTO_TEST_CASE(silence_is_priced)
+{
+    // A designated checker that can stay silent for free has no reason to
+    // check (the verifier's dilemma), so a missed attestation is a fault.
+    const research::MemberKey a = Key();
+    research::MemberKey b = a;
+    b.begin()[0] ^= 1;
+    research::MemberKey c = a;
+    c.begin()[1] ^= 1;
+    const std::vector<research::MemberKey> committee{a, b, c};
+    const std::vector<research::SignedAttestation> sigs{Signed()}; // a attested
+
+    const std::vector<research::MemberKey> absent = research::AbsentMembers(committee, sigs);
+    BOOST_REQUIRE_EQUAL(absent.size(), 2U);
+    BOOST_CHECK(absent[0] == b);
+    BOOST_CHECK(absent[1] == c);
+    BOOST_CHECK(research::AbsentMembers(committee, {}).size() == 3U);
+
+    // The penalty is a fixed fraction of the stake, and it never rounds up.
+    BOOST_CHECK_EQUAL(research::DiligenceSlash(1000), 100);
+    BOOST_CHECK_EQUAL(research::DiligenceSlash(999), 99);
+    BOOST_CHECK_EQUAL(research::DiligenceSlash(1000, 0), 0);
+    BOOST_CHECK_EQUAL(research::DiligenceSlash(1000, 10000), 1000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

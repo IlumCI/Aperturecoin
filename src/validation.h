@@ -986,4 +986,11 @@ inline bool IsBlockPruned(const CBlockIndex* pblockindex)
     return (fHavePruned && !(pblockindex->nStatus & BLOCK_HAVE_DATA) && pblockindex->nTx > 0);
 }
 
+/**
+ * The research registry at a block: the fold over the chain's per-block
+ * deltas, cached at the tip (src/research/registry.h, doc/autoresearch.md).
+ */
+namespace research { class Registry; }
+research::Registry GetResearchRegistry(const CBlockIndex* tip);
+
 #endif // BITCOIN_VALIDATION_H

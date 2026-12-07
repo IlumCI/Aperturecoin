@@ -48,6 +48,7 @@ BOOST_AUTO_TEST_CASE(the_registration_round_trips)
     BOOST_REQUIRE(research::ParseRegistrationScript(script, parsed));
     BOOST_CHECK(parsed.key == evaluator.key);
     BOOST_CHECK_EQUAL(parsed.classes, evaluator.classes);
+    BOOST_CHECK_EQUAL(parsed.bond_vout, evaluator.bond_vout);
 
     // A trailing byte is a second reading, so it is refused.
     CScript trailing = script;

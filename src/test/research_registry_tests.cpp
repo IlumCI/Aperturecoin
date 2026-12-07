@@ -1,0 +1,104 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <research/registry.h>
+
+#include <test/util/setup_common.h>
+#include <util/strencodings.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <map>
+#include <vector>
+
+BOOST_FIXTURE_TEST_SUITE(research_registry_tests, BasicTestingSetup)
+
+namespace {
+
+uint256 Hash(uint8_t n)
+{
+    uint256 h;
+    h.begin()[0] = n;
+    return h;
+}
+
+research::Entry EntryAt(const COutPoint& bond, uint64_t value, int height)
+{
+    research::Entry entry;
+    entry.bond = bond;
+    entry.bond_value = value;
+    entry.height = height;
+    entry.evaluator.classes = 1;
+    return entry;
+}
+
+research::Settlement SettlementAt(uint64_t round_id, const uint256& result, int64_t score)
+{
+    research::Settlement st;
+    st.family = 0;
+    st.att.round_id = round_id;
+    st.att.result_root = result;
+    st.att.score_q16 = score;
+    return st;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(the_fold_applies_in_order)
+{
+    const COutPoint bond{Hash(1), 0};
+    std::map<uint256, research::Delta> deltas;
+
+    research::Delta add;
+    add.added.push_back(EntryAt(bond, 1000, 10));
+    deltas[Hash(10)] = add;
+
+    research::Delta settle;
+    settle.settled.push_back(SettlementAt(7, Hash(42), -5));
+    deltas[Hash(11)] = settle;
+
+    research::Delta spend;
+    spend.removed.push_back(bond);
+    deltas[Hash(12)] = spend;
+
+    const std::vector<uint256> chain{Hash(10), Hash(11), Hash(12)};
+    research::Registry registry;
+    BOOST_REQUIRE(research::Replay(chain, [&](const uint256& h, research::Delta& d) {
+        const auto it = deltas.find(h);
+        if (it == deltas.end()) return false;
+        d = it->second;
+        return true;
+    }, registry));
+
+    // The evaluator was registered, then its bond was spent: it is gone.
+    BOOST_CHECK(registry.Evaluators().empty());
+    // The round settled to its result, and the family kept the settlement.
+    BOOST_REQUIRE(registry.RoundResult(7));
+    BOOST_CHECK(*registry.RoundResult(7) == Hash(42));
+    BOOST_REQUIRE(registry.Settlements(0));
+    BOOST_CHECK_EQUAL(registry.Settlements(0)->size(), 1U);
+    BOOST_CHECK(registry.Settlements(1) == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(the_first_settlement_of_a_round_is_its_result)
+{
+    research::Delta d;
+    d.settled.push_back(SettlementAt(3, Hash(1), 0));
+    d.settled.push_back(SettlementAt(3, Hash(2), 0)); // a conflict the rule refuses upstream
+    research::Registry registry;
+    registry.Apply(d);
+    BOOST_REQUIRE(registry.RoundResult(3));
+    BOOST_CHECK(*registry.RoundResult(3) == Hash(1));
+    BOOST_CHECK_EQUAL(registry.RoundsSettled(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_missing_delta_is_a_failure)
+{
+    // A registry that silently skipped a block would record the wrong result
+    // for a round, so a missing delta fails the fold.
+    research::Registry registry;
+    BOOST_CHECK(!research::Replay({Hash(1)}, [](const uint256&, research::Delta&) { return false; }, registry));
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -34,14 +34,17 @@ struct Evaluator {
     MemberKey key;
     /** The hardware classes it declares, one bit each. */
     uint16_t classes{0};
+    /** The output of the registration transaction that holds the bond. */
+    uint16_t bond_vout{0};
 };
 
 /**
- * The marker: `OP_RETURN "APEV" <key 32> <classes u16 LE>`.
+ * The marker: `OP_RETURN "APEV" <key 32> <classes u16 LE> <bond vout u16 LE>`.
  *
  * Provably unspendable, so the declaration cannot be spent back into the
- * chain's data. The bond is the transaction's other output, and the registry
- * ties the two by the transaction.
+ * chain's data. The bond is the registration transaction's output at
+ * `bond_vout` - named rather than guessed, so there is exactly one reading of
+ * which output is the bond.
  */
 CScript MakeRegistrationScript(const Evaluator& evaluator);
 
@@ -62,6 +65,12 @@ struct Entry {
     SERIALIZE_METHODS(Entry, obj)
     {
         READWRITE(obj.evaluator.key, obj.evaluator.classes, obj.bond, obj.height, obj.bond_value);
+    }
+
+    bool operator==(const Entry& other) const
+    {
+        return evaluator.key == other.evaluator.key && evaluator.classes == other.evaluator.classes &&
+               bond == other.bond && height == other.height && bond_value == other.bond_value;
     }
 };
 

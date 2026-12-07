@@ -454,6 +454,87 @@ static int64_t IntArg(const UniValue& value, const std::string& name)
     return out;
 }
 
+static RPCHelpMan getresearchstate()
+{
+    return RPCHelpMan{"getresearchstate",
+        "\nThe research registry at the tip (doc/autoresearch.md): the registered evaluators, the rounds\n"
+        "that have settled, and each family's settlements. The registry is a fold over the chain's\n"
+        "per-block deltas, so it is reproduced from the chain rather than trusted from a database.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::ARR, "rounds", "settled rounds",
+                    {{RPCResult::Type::OBJ, "", "",
+                        {{RPCResult::Type::NUM, "round", "the round id"},
+                         {RPCResult::Type::STR_HEX, "result", "the result root it settled to"}}}}},
+                {RPCResult::Type::ARR, "families", "settlements per family",
+                    {{RPCResult::Type::OBJ, "", "",
+                        {{RPCResult::Type::NUM, "family", "the family id"},
+                         {RPCResult::Type::ARR, "settlements", "",
+                            {{RPCResult::Type::OBJ, "", "",
+                                {{RPCResult::Type::NUM, "round", "the round id"},
+                                 {RPCResult::Type::STR_HEX, "result", "the result root"},
+                                 {RPCResult::Type::NUM, "score_q16", "the measured score"},
+                                 {RPCResult::Type::STR_HEX, "heldout", "the held-out set"}}}}}}}}},
+                {RPCResult::Type::ARR, "evaluators", "registered evaluators",
+                    {{RPCResult::Type::OBJ, "", "",
+                        {{RPCResult::Type::STR_HEX, "key", "the x-only key"},
+                         {RPCResult::Type::NUM, "classes", "the declared hardware classes"},
+                         {RPCResult::Type::STR, "bond", "the bond's outpoint"},
+                         {RPCResult::Type::NUM, "value", "the bond's value, in satoshis"},
+                         {RPCResult::Type::NUM, "height", "the registration's height"}}}}},
+            }},
+        RPCExamples{HelpExampleCli("getresearchstate", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    LOCK(cs_main);
+    const research::Registry registry = GetResearchRegistry(::ChainActive().Tip());
+    UniValue result(UniValue::VOBJ);
+
+    // Every collection is reported in key order, so the output is canonical.
+    UniValue rounds(UniValue::VARR);
+    for (const auto& [id, root] : registry.Rounds()) {
+        UniValue r(UniValue::VOBJ);
+        r.pushKV("round", (int64_t)id);
+        r.pushKV("result", root.GetHex());
+        rounds.push_back(r);
+    }
+    result.pushKV("rounds", rounds);
+
+    UniValue families(UniValue::VARR);
+    for (const auto& [family, settlements] : registry.Families()) {
+        UniValue f(UniValue::VOBJ);
+        f.pushKV("family", (int64_t)family);
+        UniValue list(UniValue::VARR);
+        for (const research::Settlement& st : settlements) {
+            UniValue o(UniValue::VOBJ);
+            o.pushKV("round", (int64_t)st.att.round_id);
+            o.pushKV("result", st.att.result_root.GetHex());
+            o.pushKV("score_q16", st.att.score_q16);
+            o.pushKV("heldout", st.att.heldout_hash.GetHex());
+            list.push_back(o);
+        }
+        f.pushKV("settlements", list);
+        families.push_back(f);
+    }
+    result.pushKV("families", families);
+
+    UniValue evaluators(UniValue::VARR);
+    for (const auto& [bond, entry] : registry.Evaluators()) {
+        UniValue e(UniValue::VOBJ);
+        e.pushKV("key", HexStr(Span<const unsigned char>(entry.evaluator.key.begin(), entry.evaluator.key.end())));
+        e.pushKV("classes", (int64_t)entry.evaluator.classes);
+        e.pushKV("bond", strprintf("%s:%u", bond.hash.GetHex(), bond.n));
+        e.pushKV("value", (int64_t)entry.bond_value);
+        e.pushKV("height", entry.height);
+        evaluators.push_back(e);
+    }
+    result.pushKV("evaluators", evaluators);
+    return result;
+},
+    };
+}
+
 static RPCHelpMan getrevenueshare()
 {
     return RPCHelpMan{"getrevenueshare",
@@ -1444,6 +1525,7 @@ static const CRPCCommand commands[] =
     { "mining",             "submitblock",            &submitblock,            {"hexdata","dummy"} },
     { "mining",             "submitheader",           &submitheader,           {"hexdata"} },
     { "mining",             "getrevenueshare",        &getrevenueshare,        {"category","treasury","rate","nblocks","blockhash"} },
+    { "mining",             "getresearchstate",       &getresearchstate,       {} },
 
 
     { "generating",         "generatetoaddress",      &generatetoaddress,      {"nblocks","address","maxtries"} },

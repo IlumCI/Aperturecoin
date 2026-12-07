@@ -10,6 +10,7 @@
 #include <dbwrapper.h>
 #include <chain.h>
 #include <primitives/block.h>
+#include <research/registry.h>
 
 #include <memory>
 #include <string>
@@ -107,6 +108,13 @@ public:
     bool ReadFlag(const std::string &name, bool &fValue);
     //! The stored v2 header extension of a block index entry.
     bool ReadPowV3(const uint256& hash, PowV3Proof& out);
+    /**
+     * The research registry's per-block delta. It is a pure function of the
+     * block (and of the registry before it), keyed by the block's hash, so a
+     * reorg changes which deltas the fold reads and nothing else.
+     */
+    bool WriteResearchDelta(const uint256& hash, const research::Delta& delta);
+    bool ReadResearchDelta(const uint256& hash, research::Delta& out);
     bool LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&)> insertBlockIndex);
 };
 

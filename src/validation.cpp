@@ -5,6 +5,8 @@
 
 #include <validation.h>
 
+#include <research/registry.h>
+
 #include <model/powv3block.h>
 #include <model/roundmodel.h>
 
@@ -212,6 +214,79 @@ struct PowV3LoaderRegistration {
     }
 } g_powv3_loader_registration;
 } // namespace
+
+namespace {
+
+// The research registry at the tip, and the tip it is for. It is a cache of a
+// fold over the chain (src/research/registry.h), so it can always be rebuilt
+// and never has to be trusted: a reorg changes the tip and the fold is redone.
+std::mutex g_research_mutex;
+research::Registry g_research_registry;
+const CBlockIndex* g_research_tip{nullptr};
+
+/** One block's contribution to the registry, against the registry before it. */
+research::Delta ResearchDeltaOf(const CBlock& block, const research::Registry& parent, int height)
+{
+    research::Delta delta;
+    for (const auto& ptx : block.vtx) {
+        const CTransaction& tx = *ptx;
+        if (!tx.IsCoinBase()) {
+            for (const CTxIn& in : tx.vin) {
+                if (parent.Evaluators().count(in.prevout)) delta.removed.push_back(in.prevout);
+            }
+        }
+        for (uint32_t vout = 0; vout < tx.vout.size(); ++vout) {
+            const CScript& script = tx.vout[vout].scriptPubKey;
+            research::Evaluator evaluator;
+            if (research::ParseRegistrationScript(script, evaluator)) {
+                research::Entry entry;
+                entry.evaluator = evaluator;
+                entry.bond = COutPoint(tx.GetHash(), evaluator.bond_vout);
+                entry.height = height;
+                if (entry.bond.n < tx.vout.size()) entry.bond_value = tx.vout[entry.bond.n].nValue;
+                delta.added.push_back(entry);
+                continue;
+            }
+            research::Settlement settlement;
+            if (research::ParseSettlementScript(script, settlement)) delta.settled.push_back(settlement);
+        }
+    }
+    return delta;
+}
+
+} // namespace
+
+research::Registry GetResearchRegistry(const CBlockIndex* tip)
+{
+    std::lock_guard<std::mutex> lock(g_research_mutex);
+    if (tip && g_research_tip == tip) return g_research_registry;
+    // One block ahead of the cache is the common case; anything else (a reorg,
+    // a restart) is a full replay, which is always correct.
+    if (tip && tip->pprev && g_research_tip == tip->pprev && pblocktree) {
+        research::Delta delta;
+        if (pblocktree->ReadResearchDelta(tip->GetBlockHash(), delta)) {
+            g_research_registry.Apply(delta);
+            g_research_tip = tip;
+            return g_research_registry;
+        }
+    }
+    // The genesis is the registry's empty base: it is never connected, so it has
+    // no delta, and the fold starts after it.
+    std::vector<uint256> hashes;
+    for (const CBlockIndex* p = tip; p && p->pprev; p = p->pprev) hashes.push_back(p->GetBlockHash());
+    std::reverse(hashes.begin(), hashes.end());
+    research::Registry registry;
+    if (!research::Replay(hashes, [](const uint256& hash, research::Delta& delta) {
+            return pblocktree && pblocktree->ReadResearchDelta(hash, delta);
+        }, registry)) {
+        // A block without a delta is a failure, not an empty block: a registry
+        // that skipped one would record the wrong result for a round.
+        throw std::runtime_error("the research registry cannot be rebuilt: a block's delta is missing");
+    }
+    g_research_registry = std::move(registry);
+    g_research_tip = tip;
+    return g_research_registry;
+}
 
 static FILE* OpenUndoFile(const FlatFilePos &pos, bool fReadOnly = false);
 static FlatFileSeq BlockFileSeq();
@@ -2657,6 +2732,15 @@ bool CChainState::ConnectTip(BlockValidationState& state, const CChainParams& ch
         LogPrint(BCLog::BENCH, "  - Connect total: %.2fms [%.2fs (%.2fms/blk)]\n", (nTime3 - nTime2) * MILLI, nTimeConnectTotal * MICRO, nTimeConnectTotal * MILLI / nBlocksTotal);
         bool flushed = view.Flush();
         assert(flushed);
+    }
+    // The research registry's delta for this block, computed against the
+    // registry before it (the parent's) and stored by the block's hash.
+    {
+        const research::Registry parent = GetResearchRegistry(pindexNew->pprev);
+        const research::Delta delta = ResearchDeltaOf(blockConnecting, parent, pindexNew->nHeight);
+        if (!pblocktree->WriteResearchDelta(pindexNew->GetBlockHash(), delta)) {
+            return AbortNode(state, "Failed to write the research registry's delta");
+        }
     }
     int64_t nTime4 = GetTimeMicros(); nTimeFlush += nTime4 - nTime3;
     LogPrint(BCLog::BENCH, "  - Flush: %.2fms [%.2fs (%.2fms/blk)]\n", (nTime4 - nTime3) * MILLI, nTimeFlush * MICRO, nTimeFlush * MILLI / nBlocksTotal);

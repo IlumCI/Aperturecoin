@@ -16,11 +16,12 @@ const char* const EVALUATOR_TAG = "APEV";
 CScript MakeRegistrationScript(const Evaluator& evaluator)
 {
     std::vector<unsigned char> key(evaluator.key.begin(), evaluator.key.end());
-    std::vector<unsigned char> classes(2);
+    std::vector<unsigned char> classes(2), bond(2);
     WriteLE16(classes.data(), evaluator.classes);
+    WriteLE16(bond.data(), evaluator.bond_vout);
     return CScript() << OP_RETURN
                      << std::vector<unsigned char>(EVALUATOR_TAG, EVALUATOR_TAG + std::strlen(EVALUATOR_TAG))
-                     << key << classes;
+                     << key << classes << bond;
 }
 
 bool ParseRegistrationScript(const CScript& script, Evaluator& out)
@@ -37,6 +38,8 @@ bool ParseRegistrationScript(const CScript& script, Evaluator& out)
     std::copy(data.begin(), data.end(), out.key.begin());
     if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 2) return false;
     out.classes = ReadLE16(data.data());
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 2) return false;
+    out.bond_vout = ReadLE16(data.data());
     // Exactly one reading: nothing after the declaration.
     return pc == script.end();
 }
