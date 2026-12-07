@@ -4,8 +4,6 @@
 
 #include <model/powv3block.h>
 
-#include <model/roundmodel.h>
-
 #include <consensus/params.h>
 
 #include <crypto/common.h>

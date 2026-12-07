@@ -163,15 +163,6 @@ struct Params {
     int64_t powV3Beta2Q16{0};
     int64_t powV3EpsQ16{0};
     /**
-     * The epoch's round: the round whose result the epoch's student is.
-     *
-     * The student is not a declaration: it is the result of the round the
-     * chain accepted. The chain's record of the accepted rounds is the
-     * registry, and the epoch names the round it runs on, so a node can
-     * check that the epoch's weights root is the accepted round's result.
-     */
-    uint64_t powV3RoundId{0};
-    /**
      * Development fund: every coinbase below nDevFundEndHeight must pay at
      * least nDevFundBasisPoints / 10000 of the block subsidy (fees excluded) to
      * devFundScript.
