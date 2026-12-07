@@ -25,13 +25,16 @@ from aperture_sdk.round import (RoundInputs, RoundCommit, Corpus, result_commitm
 CORPUS_ROOT = bytes(range(32))
 SEED = bytes(range(32, 64))
 INCUMBENT_ROOT = bytes(range(64, 96))
+# The incumbent's provenance: the result commitment of the round that
+# produced the incumbent.
+INCUMBENT_RESULT = bytes(range(96, 128))
 LR_Q16 = 4096
 BETA1_Q16 = 58982
 BETA2_Q16 = 58982
 EPS_Q16 = 1
 REPETITIONS = 200
 MARGIN_Q16 = 65536
-GOLDEN_COMMITMENT = "5a0881e069f18b91b7836ab4bffbc3723b060a070574bc81fec4d984b9626c30"
+GOLDEN_COMMITMENT = "2016d6b915a0bd932aff0ed125c02a9fdc94dee2484ac3f7afe4033b77aee902"
 
 # The commit's marker: OP_RETURN || push("APSC") || push(round id) || push(commitment).
 GOLDEN_MARKER = (
@@ -40,16 +43,16 @@ GOLDEN_MARKER = (
     "08"
     "0700000000000000"
     "20"
-    "5a0881e069f18b91b7836ab4bffbc3723b060a070574bc81fec4d984b9626c30"
+    "2016d6b915a0bd932aff0ed125c02a9fdc94dee2484ac3f7afe4033b77aee902"
 )
 
 # The result's commitment: the weights' root, bound to the round's inputs.
 GOLDEN_RESULT_ROOT = bytes(range(200, 232))
-GOLDEN_RESULT_COMMITMENT = "88fa7253f1ac8640284cfee61258b4c7906d5af83df7edaece41987c701ed8c2"
+GOLDEN_RESULT_COMMITMENT = "aba5e2950b573900fa465bd51f283a186f3f839d0e15a6c59794dcf0048cb75c"
 
 
 def inputs():
-    return RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, LR_Q16, BETA1_Q16, BETA2_Q16,
+    return RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, INCUMBENT_RESULT, LR_Q16, BETA1_Q16, BETA2_Q16,
                        EPS_Q16, REPETITIONS, MARGIN_Q16)
 
 
@@ -59,18 +62,18 @@ class RoundInputsTest(unittest.TestCase):
 
     def test_encoding_is_one_reading(self):
         """Every field is fixed width, so the encoding's length is fixed."""
-        self.assertEqual(len(inputs().encode()), 16 + 32 * 3 + 8 * 4 + 4 + 8)
+        self.assertEqual(len(inputs().encode()), 16 + 32 * 4 + 8 * 4 + 4 + 8)
 
     def test_rejects_malformed(self):
         with self.assertRaises(ValueError):
-            RoundInputs(b"\x00" * 31, SEED, INCUMBENT_ROOT, LR_Q16, BETA1_Q16, BETA2_Q16,
+            RoundInputs(b"\x00" * 31, SEED, INCUMBENT_ROOT, INCUMBENT_RESULT, LR_Q16, BETA1_Q16, BETA2_Q16,
                         EPS_Q16, REPETITIONS, MARGIN_Q16).encode()
         with self.assertRaises(ValueError):
-            RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, LR_Q16, BETA1_Q16, BETA2_Q16,
+            RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, INCUMBENT_RESULT, LR_Q16, BETA1_Q16, BETA2_Q16,
                         EPS_Q16, 0, MARGIN_Q16).encode()
 
     def test_different_inputs_different_commitment(self):
-        other = RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, LR_Q16 + 1, BETA1_Q16, BETA2_Q16,
+        other = RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, INCUMBENT_RESULT, LR_Q16 + 1, BETA1_Q16, BETA2_Q16,
                             EPS_Q16, REPETITIONS, MARGIN_Q16)
         self.assertNotEqual(inputs().commitment(), other.commitment())
 
@@ -151,7 +154,7 @@ class RoundCommitTest(unittest.TestCase):
 
     def test_result_is_bound_to_the_inputs(self):
         """A result from another round is a different commitment."""
-        other = RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, LR_Q16 + 1, BETA1_Q16, BETA2_Q16,
+        other = RoundInputs(CORPUS_ROOT, SEED, INCUMBENT_ROOT, INCUMBENT_RESULT, LR_Q16 + 1, BETA1_Q16, BETA2_Q16,
                             EPS_Q16, REPETITIONS, MARGIN_Q16).commitment()
         self.assertNotEqual(result_commitment(inputs().commitment(), GOLDEN_RESULT_ROOT),
                             result_commitment(other, GOLDEN_RESULT_ROOT))

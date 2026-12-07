@@ -210,6 +210,26 @@ binding says which ones.
 recomputes the gradients; committing them would put on chain data that
 nobody needs and everybody would have to download.
 
+**The incumbent's provenance is pinned.** A round's inputs commit two
+things about the model it starts from: its root, which says which weights
+the round trains, and the *result commitment* of the round that produced
+it, which says where those weights came from. The chain's first model has
+no producing round, and its provenance is all zeroes.
+
+The two together are the difference between a model the chain trained and a
+model somebody uploaded. A weight file has a hash and nothing else, and a
+hash says nothing about how the weights came to be - which is the half of
+Pearl that a hash cannot cover. A result commitment does: it names the
+round whose inputs produced the weights, and the round's inputs name the
+corpus the round trained on and the incumbent it started from, so the
+provenance is a chain rather than an assertion. A verifier that walks it
+back reaches the chain's first model, and every link was a round the
+committee re-executed.
+
+The chain's record of the rounds it accepted is the other half: the
+result commitment names the round, and the chain's record says which rounds
+it accepted and what their inputs were.
+
 **The round's steps are pinned.** The re-execution is only a byte
 comparison if the steps themselves are fixed, so they are:
 

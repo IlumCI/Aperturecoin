@@ -52,17 +52,22 @@ class RoundInputs:
     seed: the round's seed, 32 bytes.
     incumbent_root: the model the round starts from, 32 bytes. Its profile is
         the round's profile, so the verifier runs the right arithmetic.
+    incumbent_result: the incumbent's provenance, 32 bytes: the result
+        commitment of the round that produced the incumbent, or all zeroes
+        for the chain's first model, which no round produced. The root says
+        which weights the round starts from; this says where they came from.
     lr_q16, beta1_q16, beta2_q16, eps_q16: the optimizer's constants, fixed
         point.
     repetitions: how many times the round's steps are repeated.
     margin_q16: the significance margin, fixed point.
     """
 
-    def __init__(self, corpus_root, seed, incumbent_root,
+    def __init__(self, corpus_root, seed, incumbent_root, incumbent_result,
                  lr_q16, beta1_q16, beta2_q16, eps_q16, repetitions, margin_q16):
         self.corpus_root = bytes(corpus_root)
         self.seed = bytes(seed)
         self.incumbent_root = bytes(incumbent_root)
+        self.incumbent_result = bytes(incumbent_result)
         self.lr_q16 = int(lr_q16)
         self.beta1_q16 = int(beta1_q16)
         self.beta2_q16 = int(beta2_q16)
@@ -75,7 +80,7 @@ class RoundInputs:
 
         Every field is fixed width, so the encoding has exactly one reading.
         """
-        for name in ("corpus_root", "seed", "incumbent_root"):
+        for name in ("corpus_root", "seed", "incumbent_root", "incumbent_result"):
             value = getattr(self, name)
             if len(value) != HASH_LEN:
                 raise ValueError("%s must be %d bytes" % (name, HASH_LEN))
@@ -85,6 +90,7 @@ class RoundInputs:
                 + self.corpus_root
                 + self.seed
                 + self.incumbent_root
+                + self.incumbent_result
                 + struct.pack("<qqqq", self.lr_q16, self.beta1_q16, self.beta2_q16, self.eps_q16)
                 + struct.pack("<I", self.repetitions)
                 + struct.pack("<q", self.margin_q16))
@@ -105,8 +111,10 @@ class RoundInputs:
 
     def __repr__(self):
         return ("RoundInputs(corpus_root=%s..., seed=%s..., incumbent_root=%s..., "
-                "lr_q16=%d, beta1_q16=%d, beta2_q16=%d, eps_q16=%d, repetitions=%d, margin_q16=%d)" % (
+                "incumbent_result=%s..., lr_q16=%d, beta1_q16=%d, beta2_q16=%d, eps_q16=%d, "
+                "repetitions=%d, margin_q16=%d)" % (
                     self.corpus_root[:8].hex(), self.seed[:8].hex(), self.incumbent_root[:8].hex(),
+                    self.incumbent_result[:8].hex(),
                     self.lr_q16, self.beta1_q16, self.beta2_q16, self.eps_q16,
                     self.repetitions, self.margin_q16))
 

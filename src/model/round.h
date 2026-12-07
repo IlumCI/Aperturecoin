@@ -43,6 +43,19 @@ struct RoundInputs {
     std::vector<unsigned char> corpus_root;    //!< 32 bytes: the corpus's commitment
     std::vector<unsigned char> seed;           //!< 32 bytes: the round's seed
     std::vector<unsigned char> incumbent_root; //!< 32 bytes: the model the round starts from
+    /**
+     * The incumbent's provenance: the result commitment of the round that
+     * produced the incumbent, 32 bytes, or all zeroes for the chain's
+     * first model, which no round produced.
+     *
+     * The root says which weights the round starts from; this says where
+     * those weights came from. A model that was merely published has no
+     * such commitment, and a round that starts from one says so - which is
+     * the provenance half of the difference between Pearl and this: the
+     * chain's model is a public good that a committee re-executed, not a
+     * file somebody uploaded.
+     */
+    std::vector<unsigned char> incumbent_result;
     RoundKnobs knobs;
     uint32_t repetitions{0};   //!< how many times the round's steps are repeated
     int64_t margin_q16{0};      //!< the significance margin, fixed point

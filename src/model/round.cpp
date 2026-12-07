@@ -45,6 +45,7 @@ std::vector<unsigned char> RoundInputs::Encode() const
     out.insert(out.end(), corpus_root.begin(), corpus_root.end());
     out.insert(out.end(), seed.begin(), seed.end());
     out.insert(out.end(), incumbent_root.begin(), incumbent_root.end());
+    out.insert(out.end(), incumbent_result.begin(), incumbent_result.end());
     PushU64(out, static_cast<uint64_t>(knobs.lr_q16));
     PushU64(out, static_cast<uint64_t>(knobs.beta1_q16));
     PushU64(out, static_cast<uint64_t>(knobs.beta2_q16));
@@ -68,6 +69,7 @@ std::vector<unsigned char> RoundInputs::Commitment() const
 bool RoundInputs::Valid() const
 {
     return corpus_root.size() == 32 && seed.size() == 32 && incumbent_root.size() == 32 &&
+           incumbent_result.size() == 32 &&
            repetitions > 0 && knobs.lr_q16 > 0 && knobs.beta1_q16 > 0 && knobs.beta2_q16 > 0 &&
            knobs.eps_q16 >= 0 && margin_q16 > 0;
 }

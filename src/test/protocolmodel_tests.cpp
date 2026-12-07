@@ -393,10 +393,12 @@ BOOST_AUTO_TEST_CASE(round_inputs_golden)
     in.corpus_root.resize(32);
     in.seed.resize(32);
     in.incumbent_root.resize(32);
+    in.incumbent_result.resize(32);
     for (size_t i = 0; i < 32; ++i) {
         in.corpus_root[i] = static_cast<unsigned char>(i);
         in.seed[i] = static_cast<unsigned char>(32 + i);
         in.incumbent_root[i] = static_cast<unsigned char>(64 + i);
+        in.incumbent_result[i] = static_cast<unsigned char>(96 + i);
     }
     in.knobs.lr_q16 = 4096;
     in.knobs.beta1_q16 = 58982;
@@ -405,12 +407,12 @@ BOOST_AUTO_TEST_CASE(round_inputs_golden)
     in.repetitions = 200;
     in.margin_q16 = 65536;
     BOOST_CHECK(in.Valid());
-    BOOST_CHECK_EQUAL(in.Encode().size(), 16U + 32U * 3U + 8U * 4U + 4U + 8U);
+    BOOST_CHECK_EQUAL(in.Encode().size(), 16U + 32U * 4U + 8U * 4U + 4U + 8U);
     // The commitment is the *hex of the digest* - not the hex of a re-hash
     // of the digest, which is a different value and looks like a broken hash.
     const std::vector<unsigned char> commitment = in.Commitment();
     BOOST_CHECK_EQUAL(HexStr(commitment),
-                      "5a0881e069f18b91b7836ab4bffbc3723b060a070574bc81fec4d984b9626c30");
+                      "2016d6b915a0bd932aff0ed125c02a9fdc94dee2484ac3f7afe4033b77aee902");
     // And the commitment is the hash of the canonical encoding, nothing else.
     BOOST_CHECK_EQUAL(apm::Blake3Hex(in.Encode().data(), in.Encode().size()),
                       HexStr(commitment));
@@ -455,10 +457,12 @@ BOOST_AUTO_TEST_CASE(round_commit_marker)
     in.corpus_root.resize(32);
     in.seed.resize(32);
     in.incumbent_root.resize(32);
+    in.incumbent_result.resize(32);
     for (size_t i = 0; i < 32; ++i) {
         in.corpus_root[i] = static_cast<unsigned char>(i);
         in.seed[i] = static_cast<unsigned char>(32 + i);
         in.incumbent_root[i] = static_cast<unsigned char>(64 + i);
+        in.incumbent_result[i] = static_cast<unsigned char>(96 + i);
     }
     in.knobs.lr_q16 = 4096;
     in.knobs.beta1_q16 = 58982;
@@ -519,7 +523,7 @@ BOOST_AUTO_TEST_CASE(round_commit_marker)
     for (size_t i = 0; i < 32; ++i) root[i] = static_cast<unsigned char>(200 + i);
     const std::vector<unsigned char> res = intmodel::ResultCommitment(commit.inputs_commitment, root);
     BOOST_CHECK_EQUAL(HexStr(res),
-                      "88fa7253f1ac8640284cfee61258b4c7906d5af83df7edaece41987c701ed8c2");
+                      "aba5e2950b573900fa465bd51f283a186f3f839d0e15a6c59794dcf0048cb75c");
     // A result bound to different inputs is a different commitment.
     std::vector<unsigned char> other_root = root;
     other_root[0] ^= 1;
