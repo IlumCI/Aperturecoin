@@ -55,6 +55,39 @@ std::vector<unsigned char> RoundInputs::Encode() const
     return out;
 }
 
+bool RoundInputs::Decode(const std::vector<unsigned char>& encoding, RoundInputs& out)
+{
+    const size_t tag_len = std::char_traits<char>::length(ROUND_TAG);
+    if (encoding.size() < tag_len) return false;
+    if (memcmp(encoding.data(), ROUND_TAG, tag_len) != 0) return false;
+    // Every field is fixed width, so the encoding has exactly one reading:
+    // the tag, the four roots, the four constants, the repetitions and the
+    // margin.
+    const size_t fixed = tag_len + 32 * 4 + 8 * 4 + 4 + 8;
+    if (encoding.size() != fixed) return false;
+    size_t off = tag_len;
+    auto read_root = [&](std::vector<unsigned char>& dst) {
+        dst.assign(encoding.begin() + off, encoding.begin() + off + 32);
+        off += 32;
+    };
+    auto read_u64 = [&](int64_t& dst) {
+        dst = static_cast<int64_t>(ReadLE64(encoding.data() + off));
+        off += 8;
+    };
+    read_root(out.corpus_root);
+    read_root(out.seed);
+    read_root(out.incumbent_root);
+    read_root(out.incumbent_result);
+    read_u64(out.knobs.lr_q16);
+    read_u64(out.knobs.beta1_q16);
+    read_u64(out.knobs.beta2_q16);
+    read_u64(out.knobs.eps_q16);
+    out.repetitions = ReadLE32(encoding.data() + off);
+    off += 4;
+    read_u64(out.margin_q16);
+    return out.Valid();
+}
+
 std::vector<unsigned char> RoundInputs::Commitment() const
 {
     const std::vector<unsigned char> bytes = Encode();

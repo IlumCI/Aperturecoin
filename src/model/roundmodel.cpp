@@ -6,6 +6,8 @@
 
 #include <crypto/matmulpow_v2.h>
 
+#include <util/strencodings.h>
+
 #include <memory>
 #include <mutex>
 
@@ -63,6 +65,50 @@ std::string RoundModelWeightsRoot()
     const intmodel::IntModel* model = GetRoundModel();
     if (!model) return {};
     return model->Apm().WeightsRootHex();
+}
+
+bool ReplayRound(const intmodel::RoundInputs& inputs, const intmodel::Corpus& corpus, RoundReplay& out,
+                 std::string& error)
+{
+    if (!inputs.Valid()) {
+        error = "the round's inputs are not well formed";
+        return false;
+    }
+    const intmodel::IntModel* incumbent = GetRoundModel();
+    if (!incumbent) {
+        error = "no round model is loaded";
+        return false;
+    }
+    // The round starts from the model the inputs name. Running it against
+    // different weights would produce a different result, and a result that
+    // is not the round's is worse than no result.
+    if (HexStr(inputs.incumbent_root) != incumbent->Apm().WeightsRootHex()) {
+        error = "the round's incumbent is not the model this node holds";
+        return false;
+    }
+    if (HexStr(inputs.corpus_root) != HexStr(corpus.Commitment())) {
+        error = "the corpus is not the one the round's inputs name";
+        return false;
+    }
+    // The round trains the model in place, so it runs against a copy of the
+    // incumbent rather than the node's own.
+    auto model_ptr = std::make_unique<apm::Model>();
+    if (!model_ptr->Load(incumbent->Apm().Bytes(), error)) return false;
+    auto model = std::make_unique<intmodel::IntModel>();
+    if (!model->Init(std::move(model_ptr), error)) return false;
+
+    std::vector<intmodel::RoundMatrix> after;
+    if (!intmodel::RunRound(*model, corpus, inputs.knobs, inputs.repetitions, after, error)) return false;
+    if (after.empty()) {
+        error = "the round trained nothing";
+        return false;
+    }
+
+    out.inputs_commitment = inputs.Commitment();
+    out.result_root = intmodel::HashRoundWeights(model->Config().profile, after);
+    out.result_commitment = intmodel::ResultCommitment(out.inputs_commitment, out.result_root);
+    out.steps = static_cast<uint64_t>(corpus.sequences.size()) * inputs.repetitions;
+    return true;
 }
 
 } // namespace roundmodel

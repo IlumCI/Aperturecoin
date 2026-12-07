@@ -12,6 +12,7 @@
 #include <model/powv3.h>
 #include <consensus/params.h>
 #include <model/powv3block.h>
+#include <model/roundmodel.h>
 #include <model/round.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
@@ -1332,6 +1333,69 @@ BOOST_AUTO_TEST_CASE(powv3_the_spec_of_the_chain)
                       "66e6000000000000"
                       "66e6000000000000"
                       "0100000000000000");
+}
+
+BOOST_AUTO_TEST_CASE(powv3_the_round_replays)
+{
+    // The committee does not trust a submitter's numbers: it re-executes the
+    // round and compares the weights it gets with the ones the submitter
+    // claims. The re-execution is a byte comparison because the round is
+    // integer-only arithmetic, and the inputs pin everything it depends on.
+    //
+    // The test replays a round through the node's own path and checks the
+    // result against the values the Python reference produces
+    // (contrib/aperture-model/test/test_roundrun.py).
+    std::string error;
+    roundmodel::LoadRoundModel("", TINY_DECODER_WEIGHTS_ROOT, 8, true, error);
+    BOOST_REQUIRE_MESSAGE(roundmodel::GetRoundModel() != nullptr, error);
+
+    const intmodel::Corpus corpus = intmodel::BuildTinyCorpus();
+    intmodel::RoundInputs inputs;
+    inputs.corpus_root = corpus.Commitment();
+    inputs.seed = std::vector<unsigned char>(32, 0);
+    inputs.incumbent_root = ParseHex(roundmodel::GetRoundModel()->Apm().WeightsRootHex());
+    inputs.incumbent_result = std::vector<unsigned char>(32, 0);
+    inputs.knobs.lr_q16 = 4096;
+    inputs.knobs.beta1_q16 = 58982;
+    inputs.knobs.beta2_q16 = 58982;
+    inputs.knobs.eps_q16 = 1;
+    inputs.repetitions = 1;
+    inputs.margin_q16 = 1;
+    BOOST_REQUIRE(inputs.Valid());
+
+    // The inputs' canonical encoding round-trips, and it has exactly one
+    // reading: trailing bytes are refused.
+    const std::vector<unsigned char> encoding = inputs.Encode();
+    intmodel::RoundInputs decoded;
+    BOOST_REQUIRE(intmodel::RoundInputs::Decode(encoding, decoded));
+    BOOST_CHECK(decoded.Commitment() == inputs.Commitment());
+    std::vector<unsigned char> trailing = encoding;
+    trailing.push_back(0);
+    intmodel::RoundInputs bad;
+    BOOST_CHECK(!intmodel::RoundInputs::Decode(trailing, bad));
+
+    // The replay: the node's own path, against the round model's weights.
+    roundmodel::RoundReplay replay;
+    BOOST_REQUIRE_MESSAGE(roundmodel::ReplayRound(inputs, corpus, replay, error), error);
+    BOOST_CHECK_EQUAL(HexStr(replay.inputs_commitment),
+                      "63bea9988e59ffe2f47f84d2ee25bf2b5feb7b158f40399bbe7790cd4ce566b1");
+    BOOST_CHECK_EQUAL(HexStr(replay.result_root),
+                      "f92e488b556936c3c199458b66a8eae6281fb9ca12ec8d9f40c5fa14b065ab31");
+    BOOST_CHECK_EQUAL(HexStr(replay.result_commitment),
+                      "1e7ea8eb52c4a5da739d6f1f0e2b1a20521692873b8e1826f3fc4b51f3607ee5");
+    BOOST_CHECK_EQUAL(replay.steps, 8U);
+
+    // A round that names a different incumbent is refused rather than run
+    // against the wrong weights.
+    intmodel::RoundInputs other = inputs;
+    other.incumbent_root = std::vector<unsigned char>(32, 0x42);
+    BOOST_CHECK(!roundmodel::ReplayRound(other, corpus, replay, error));
+    BOOST_CHECK(!error.empty());
+    // And a round whose corpus is not the one the inputs name.
+    intmodel::RoundInputs wrong_corpus = inputs;
+    wrong_corpus.corpus_root = std::vector<unsigned char>(32, 0x42);
+    BOOST_CHECK(!roundmodel::ReplayRound(wrong_corpus, corpus, replay, error));
+    BOOST_CHECK(!error.empty());
 }
 
 BOOST_AUTO_TEST_CASE(fraud_proofs)

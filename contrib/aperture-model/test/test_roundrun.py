@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "aperture-sdk"))
 
 from aperture_model import qwen3  # noqa: E402
-from aperture_model.round import matrices, run_round  # noqa: E402
+from aperture_model.round import matrices, run_round, tiny_corpus  # noqa: E402
 from aperture_sdk.round import hash_round_weights  # noqa: E402
 
 # The corpus: a few token sequences, in a fixed order. The order is pinned
@@ -83,6 +83,52 @@ def margin(model, sequences):
             total += float(np.max(row)) - float(row[ids[t + 1]])
             count += 1
     return total / max(count, 1)
+
+class ReplayedRoundTest(unittest.TestCase):
+    """The round the node replays (the `replayround` RPC).
+
+    The committee re-executes a round rather than trusting the submitter's
+    numbers, and the node does the same re-execution: the round's inputs are
+    given as bytes, and the node runs the round and reports the result. The
+    two implementations have to reach the same result, byte for byte.
+    """
+
+    def test_the_replayed_round_matches(self):
+        from aperture_sdk.round import Corpus, RoundInputs, result_commitment
+
+        # The corpus: the built-in one, which the node's regtest epoch
+        # pins (src/model/round.cpp).
+        corpus = Corpus(tiny_corpus())
+        incumbent = bytes.fromhex("7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6")
+        inputs = RoundInputs(corpus.commitment(), bytes(32), incumbent, bytes(32),
+                             4096, 58982, 58982, 1, 1, 1)
+
+        model = build()
+        after = run_round(model, corpus.sequences, 4096, 58982, 58982, 1, 1)
+        root = hash_round_weights(model.c["profile"], after)
+        commitment = result_commitment(inputs.commitment(), root)
+
+        # The node's own values (src/test/protocolmodel_tests.cpp).
+        self.assertEqual(inputs.commitment().hex(),
+                         "63bea9988e59ffe2f47f84d2ee25bf2b5feb7b158f40399bbe7790cd4ce566b1")
+        self.assertEqual(root.hex(),
+                         "f92e488b556936c3c199458b66a8eae6281fb9ca12ec8d9f40c5fa14b065ab31")
+        self.assertEqual(commitment.hex(),
+                         "1e7ea8eb52c4a5da739d6f1f0e2b1a20521692873b8e1826f3fc4b51f3607ee5")
+
+    def test_the_inputs_encode_once(self):
+        from aperture_sdk.round import RoundInputs
+
+        corpus_root = bytes(range(32))
+        seed = bytes(range(32, 64))
+        incumbent = bytes(range(64, 96))
+        result = bytes(range(96, 128))
+        inputs = RoundInputs(corpus_root, seed, incumbent, result, 1024, 58982, 58982, 1, 2, 3)
+        encoded = inputs.encode()
+        # The tag, the four roots, the four constants, the repetitions and the
+        # margin: every field is fixed width, so the encoding has one length.
+        self.assertEqual(len(encoded), len(b"ApertureRound/v1") + 32 * 4 + 8 * 4 + 4 + 8)
+
 
 class RoundRunTest(unittest.TestCase):
     def test_matches_the_cpp(self):

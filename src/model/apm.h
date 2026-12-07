@@ -54,6 +54,9 @@ public:
      */
     unsigned char* MutableData(const Tensor& t);
 
+    /** The image's bytes, so a caller can load the model again. */
+    const std::vector<unsigned char>& Bytes() const { return m_bytes; }
+
     /** BLAKE3 of the file, in the byte order of the hex string (RPC display). */
     const std::string& WeightsRootHex() const { return m_weights_root_hex; }
     const std::string& ModelIdHex() const { return m_model_id_hex; }

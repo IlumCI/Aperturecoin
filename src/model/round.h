@@ -63,6 +63,15 @@ struct RoundInputs {
     /** The canonical encoding: the bytes the commitment is a hash of. */
     std::vector<unsigned char> Encode() const;
 
+    /**
+     * Read a canonical encoding.
+     *
+     * The inputs are off chain - the chain holds only their commitment - so a
+     * verifier is given them as bytes, and the encoding has exactly one
+     * reading: every field is fixed width, and trailing bytes are refused.
+     */
+    static bool Decode(const std::vector<unsigned char>& encoding, RoundInputs& out);
+
     /** The commitment: BLAKE3("ApertureRound/v1" || the canonical encoding). */
     std::vector<unsigned char> Commitment() const;
 

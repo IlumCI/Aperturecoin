@@ -5,6 +5,9 @@
 
 #include <rpc/blockchain.h>
 
+#include <model/corpusstore.h>
+#include <model/roundmodel.h>
+
 #include <amount.h>
 #include <blockfilter.h>
 #include <chain.h>
@@ -2498,6 +2501,87 @@ static RPCHelpMan dumptxoutset()
     };
 }
 
+/**
+ * Re-execute a research round and report what it produces.
+ *
+ * The committee does not trust a submitter's numbers: it re-executes the
+ * round and compares the weights it gets with the ones the submitter claims.
+ * The re-execution is exact because the round is integer-only arithmetic,
+ * and because the inputs pin the corpus, the incumbent, the knobs, the seed
+ * and the number of repetitions - so two nodes that replay the same round
+ * get the same result, and the comparison is a byte comparison.
+ *
+ * The round's inputs are off chain: the chain holds only their commitment.
+ * So they are given here as bytes, and the corpus is given as a file, which
+ * the node checks against the root the inputs name.
+ */
+static RPCHelpMan replayround()
+{
+    return RPCHelpMan{"replayround",
+                "Re-executes a research round and reports the result it produces.\n"
+                "The round's inputs are off chain - the chain holds only their commitment - so\n"
+                "they are given as bytes, and the corpus is given as bytes too, which the node\n"
+                "checks against the root the inputs name. The round runs against the round model\n"
+                "the node holds, so a round that names a different incumbent is refused rather\n"
+                "than run against the wrong weights.\n",
+                {
+                    {"inputs", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The round's inputs, in their canonical encoding."},
+                    {"corpus", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The round's corpus, in its canonical encoding. The epoch's own corpus is used when this is omitted."},
+                },
+                {
+                    {RPCResult::Type::STR_HEX, "inputs_commitment", "The inputs' commitment: what the round was committed to."},
+                    {RPCResult::Type::STR_HEX, "result_root", "The result's root: the hash of the trained matrices."},
+                    {RPCResult::Type::STR_HEX, "result_commitment", "The result's commitment: the inputs' commitment bound to the result."},
+                    {RPCResult::Type::NUM, "steps", "How many optimizer steps the round ran."},
+                },
+                RPCExamples{
+                    HelpExampleCli("replayround", "hex")
+            + HelpExampleRpc("replayround", "hex")
+                },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::vector<unsigned char> encoding = ParseHexV(request.params[0], "inputs");
+    if (encoding.empty()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "the round's inputs are not hex");
+    }
+    intmodel::RoundInputs inputs;
+    if (!intmodel::RoundInputs::Decode(encoding, inputs)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "the round's inputs are not a canonical encoding");
+    }
+    // The corpus: fetched by the root the inputs name, and checked against
+    // it. The epoch's own corpus is used when none is given.
+    const intmodel::Corpus* corpus = corpusstore::Get();
+    std::vector<intmodel::Corpus> owned;
+    if (!request.params[1].isNull()) {
+        std::vector<unsigned char> bytes = ParseHexV(request.params[1], "corpus");
+        if (bytes.empty()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "the corpus is not hex");
+        }
+        owned.emplace_back();
+        if (!intmodel::Corpus::Decode(bytes, owned.back())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "the corpus is not a canonical encoding");
+        }
+        corpus = &owned.back();
+    }
+    if (!corpus) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "no corpus is loaded; pass the corpus as hex");
+    }
+
+    roundmodel::RoundReplay replay;
+    std::string error;
+    if (!roundmodel::ReplayRound(inputs, *corpus, replay, error)) {
+        throw JSONRPCError(RPC_VERIFY_ERROR, error);
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("inputs_commitment", HexStr(replay.inputs_commitment));
+    result.pushKV("result_root", HexStr(replay.result_root));
+    result.pushKV("result_commitment", HexStr(replay.result_commitment));
+    result.pushKV("steps", (uint64_t)replay.steps);
+    return result;
+}
+    };
+}
+
 void RegisterBlockchainRPCCommands(CRPCTable &t)
 {
 // clang-format off
@@ -2505,6 +2589,7 @@ static const CRPCCommand commands[] =
 { //  category              name                      actor (function)         argNames
   //  --------------------- ------------------------  -----------------------  ----------
     { "blockchain",         "getblockchaininfo",      &getblockchaininfo,      {} },
+    { "blockchain",         "replayround",            &replayround,            {"inputs","corpus"} },
     { "blockchain",         "getchaintxstats",        &getchaintxstats,        {"nblocks", "blockhash"} },
     { "blockchain",         "getblockstats",          &getblockstats,          {"hash_or_height", "stats"} },
     { "blockchain",         "getbestblockhash",       &getbestblockhash,       {} },
