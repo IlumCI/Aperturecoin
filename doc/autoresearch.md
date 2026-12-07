@@ -94,6 +94,95 @@ The guard rails that remain, and they are not human:
    earlier accepted round to name, so its weights root is a fixed parameter.
    Automatic promotion applies from the second epoch on.
 
+The bond
+--------
+
+The bond is the committee's collateral, and the literature is unusually clear
+about what a bond has to do - and about what goes wrong when it is only a
+deposit.
+
+**What the research says.**
+
+- **The verifier's dilemma.** Checkers have no dominant strategy to check:
+  the game's only equilibrium is mixed, so a rational submitter cheats at
+  random and a rational checker checks at random (Luu et al. 2015; opML,
+  arXiv:2401.17555). The fix is not a bigger bond. It is a *designated*
+  checker who must respond or be penalised - opML's attention challenge,
+  Proof of Diligence's VRF-based proof that a watchtower actually executed
+  the work (Sheng et al., AFT 2024), and the Randomized Attention Test
+  (arXiv:2505.24393). A sampled committee member is already designated;
+  what is missing is the penalty for not answering.
+- **The optimal committee is the minimal feasible one.** The failure
+  probability falls with stake and with the value at risk, but the optimal
+  number of validators is the *smallest* that is feasible, not the largest
+  (arXiv:2308.02880). Oversizing a committee buys cost, not safety.
+- **The slash must cover the committee's cost.** In an optimistic-ML
+  settlement the deposit has to be at least the committee's fee, which has
+  to be at least its compute cost, or a lying submitter profits
+  (OVIG, arXiv:2606.21045: `L >= F_K >= C_K`).
+- **Delegated capital is efficient, if the stake is unique.** Restaking's
+  savings over separate staked systems can grow like the square root of the
+  number of positions, but reused collateral makes correlated slashes
+  quadratic in breadth; unique stake keeps risk additive, and
+  over-collateralisation bounds cascades (arXiv:2611.31700; Robust
+  Restaking, ITCS 2025; arXiv:2505.24440).
+- **Challenge periods are sized by censorship, not by the honest delay**
+  (BoLD, arXiv:2404.10491) - on this chain the censorship analogue is a
+  mining majority, so 144 blocks is an assumption to state, not a given.
+- **Dispute rewards can be gamed** - the "hollow victory": the winner may
+  not profit, so escrowed rewards and commit-reveal are needed
+  (arXiv:2504.05094).
+
+**What the chain can prove.** The seizure mechanism is not a free choice.
+A tapscript cannot verify a signature over an attestation (OP_CHECKSIG is
+over the transaction's sighash; there is no OP_CHECKSIGFROMSTACK and no
+BLAKE3 opcode), so a script cannot prove equivocation. What the chain can
+prove, it proves in consensus: equivocation is two conflicting signed
+attestations in the chain's data, and a dispute's loss is the settlement's
+own record. So seizure is a consensus rule, and the design choice is not
+*whether* but *over what capital and with what fault rules*.
+
+**The option adopted: the stacked bond.** Four layers, each covering a
+different part of the risk, and each with a reason:
+
+| Layer | What | Why |
+|---|---|---|
+| **Diligence** | a sampled member must attest by the deadline or lose a fraction of its stake | the verifier's dilemma: without it the 7-member committee is 1-2 members in practice |
+| **Self-bond** | a small, chain-tracked bond, seized for faults consensus proves (equivocation now, a dispute loss later) | the only seizure that is a check on everyone, and small keeps evaluating open to anyone |
+| **Underwriting** | delegated capital, *unique* stake per commitment, earning a share of the evaluator's fees | prices the risk instead of assuming it; gives SCI holders a yield; bounds correlation |
+| **Holdback** | the evaluator's unvested payouts are forfeitable | security that grows with the market's success without more capital |
+
+**The sizing rule** follows from the literature rather than from taste: the
+slash covers the committee's fee (`>= C_K`), the per-epoch settled value is
+at most a third of the vested bond, and the committee is the smallest
+feasible size. The bond's absolute number is therefore set *after* the
+payout rule and the pool limit.
+
+**The counterfactuals** (a design is only as good as what happens when it
+fails):
+
+| Scenario | Promise bond (A) | Committee-seizable (B') | Chain-tracked (C) | Stacked bond |
+|---|---|---|---|---|
+| A member lies, no challenger | nothing happens | nothing unless the committee acts | nothing unless a dispute | the member's diligence stake and holdback are at risk; the result still needs a challenger |
+| A member lies, challenged | bond not at risk | committee may seize | dispute may seize | dispute may seize |
+| The committee itself is captured | bond stolen | bond stolen (self-defeating) | the record is wrong; the bond is a chain fact | the record is wrong; the bond is a chain fact; the underwriters lose too, so the pools police the operators |
+| A sybil floods the registry | cheap | priced | priced | priced, and an underwriter has to back each one |
+| The token collapses | no security | security collapses with it | same | same, plus the holdback is worthless |
+| A fault rule has a bug | no harm | bonds lost at the committee's will | bonds lost by consensus | bonds lost by consensus |
+| A holder wants in | no product | no product | no product | underwriting is the product |
+
+The one thing the stacked bond does not fix is the last row's mirror: if
+the token is worthless, no one underwrites, and the security is the small
+self-bond again. That is a property of any bond denominated in the chain's
+own asset, and the honest statement of it is that the security scales with
+the chain's success - which is also the reason it is credible: an
+underwriter is buying the thing it is securing.
+
+**Legal.** Underwriting is the most securities-like arrangement of the
+options: passive holders earning yield from a protocol's activity. That is
+a consideration for the owner's counsel, not a technical fact, and it is
+named here so it is not discovered later.
+
 The objects
 -----------
 
@@ -201,7 +290,8 @@ Open, and the owner's to settle:
    evaluators, which delays it.
 3. **The numbers:** bond size, the payout split, the dispute bond, the
    per-epoch pool limit, the family margins. Each follows from the
-   economic-security bound, and the bound follows from the bond.
+   economic-security bound, and the bound follows from the bond. The
+   design they plug into is "The bond" above.
 
 The build order
 ---------------
