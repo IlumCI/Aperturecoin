@@ -157,11 +157,15 @@ BITCOIN_CORE_H = \
   merkleblock.h \
   miner.h \
   model/apm.h \
+  model/corpusstore.h \
   model/embed.h \
   model/intmodel.h \
   model/optim.h \
   model/powv3.h \
+  model/powv3block.h \
+  model/powv3mine.h \
   model/round.h \
+  model/roundmodel.h \
   net.h \
   net_permissions.h \
   net_processing.h \
@@ -501,11 +505,15 @@ libbitcoin_common_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 libbitcoin_common_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libbitcoin_common_a_SOURCES = \
   model/apm.cpp \
+  model/corpusstore.cpp \
   model/embed.cpp \
   model/intmodel.cpp \
   model/optim.cpp \
   model/powv3.cpp \
+  model/powv3block.cpp \
+  model/powv3mine.cpp \
   model/round.cpp \
+  model/roundmodel.cpp \
   base58.cpp \
   bech32.cpp \
   bloom.cpp \

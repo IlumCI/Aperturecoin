@@ -39,10 +39,39 @@ struct PowV2Proof {
     }
 };
 
+/**
+ * ApertureMatMul v3 header extension (doc/pouw-v3.md). Present, and covered by
+ * the block hash, only when nVersion has VERSION_POWV3 set.
+ *
+ * The v3 header names the epoch's *spec* rather than the block's requests:
+ * the spec pins the corpus, the weights, the knobs and the seed, so the
+ * block's data is a function of the spec and the height. The panel is
+ * recomputed from that data, so a miner that never ran the forward pass
+ * cannot produce a valid ticket.
+ */
+struct PowV3Proof {
+    uint256 spec_root;          //!< commitment to the epoch's spec
+    uint16_t op{0};             //!< weight matmul index in the protocol model
+    uint16_t tile_i{0};         //!< activation row tile
+    uint16_t tile_j{0};         //!< output column tile
+    uint16_t span_s{0};         //!< K-block of width r
+    std::vector<int8_t> panel;  //!< r x r int8 activation panel of the ticket
+
+    SERIALIZE_METHODS(PowV3Proof, obj) { READWRITE(obj.spec_root, obj.op, obj.tile_i, obj.tile_j, obj.span_s, obj.panel); }
+
+    void SetNull()
+    {
+        spec_root.SetNull();
+        op = tile_i = tile_j = span_s = 0;
+        panel.clear();
+    }
+};
+
 class CBlockHeader
 {
 public:
     static constexpr int32_t VERSION_POWV2 = 1 << 8;
+    static constexpr int32_t VERSION_POWV3 = 1 << 9;
 
     // header
     int32_t nVersion;
@@ -52,6 +81,7 @@ public:
     uint32_t nBits;
     uint32_t nNonce;
     PowV2Proof powv2;
+    PowV3Proof powv3;
 
     CBlockHeader()
     {
@@ -62,12 +92,16 @@ public:
     {
         READWRITE(obj.nVersion, obj.hashPrevBlock, obj.hashMerkleRoot, obj.nTime, obj.nBits, obj.nNonce);
         if (obj.nVersion & VERSION_POWV2) READWRITE(obj.powv2);
+        if (obj.nVersion & VERSION_POWV3) READWRITE(obj.powv3);
     }
 
     bool IsPowV2() const { return (nVersion & VERSION_POWV2) != 0; }
+    bool IsPowV3() const { return (nVersion & VERSION_POWV3) != 0; }
 
     /** sigma input: the 80 v1 bytes followed by batch_root (doc/pouw-v2.md). */
     void SerializeSeedInput(unsigned char out[112]) const;
+    /** sigma input: the 80 v1 bytes followed by spec_root (doc/pouw-v3.md). */
+    void SerializeSeedInputV3(unsigned char out[112]) const;
 
     void SetNull()
     {
@@ -78,6 +112,7 @@ public:
         nBits = 0;
         nNonce = 0;
         powv2.SetNull();
+        powv3.SetNull();
     }
 
     bool IsNull() const
@@ -146,6 +181,7 @@ public:
         block.nBits          = nBits;
         block.nNonce         = nNonce;
         block.powv2          = powv2;
+        block.powv3          = powv3;
         return block;
     }
 

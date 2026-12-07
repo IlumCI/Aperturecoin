@@ -114,6 +114,9 @@ struct PoWBatch {
     /** The canonical encoding: the batch's data and its proofs. */
     std::vector<unsigned char> Encode() const;
 
+    /** Read a canonical encoding. Returns false if it is not one of ours. */
+    static bool Decode(const std::vector<unsigned char>& encoding, PoWBatch& out);
+
     /**
      * The commitment: BLAKE3 of the canonical encoding.
      *

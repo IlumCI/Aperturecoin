@@ -311,6 +311,20 @@ public:
         // ApertureMatMul v2 is off by default on regtest; see -powv2height.
         consensus.nPowV2Rank = 8;
         consensus.powV2ModelId = "f4cb7bf674eedb6bec59de9f06510ecd42599ab4a903366c4c22b56e6c2bc31d"; // tiny_model(seed=1)
+        // ApertureMatMul v3 (doc/pouw-v3.md) is off by default on regtest;
+        // see -powv3height. The epoch's spec is fixed here: the corpus's
+        // Merkle root, the student's weights root, the seed and the
+        // optimizer's constants.
+        consensus.nPowV3Rank = 8;
+        consensus.powV3CorpusRoot = "a08e92ca61d8e87caa408572908a859e6afeed9593d6dd8ab3a3914a74b4336c"; // tiny_corpus()
+        consensus.powV3CorpusLen = 8;
+        consensus.powV3WeightsRoot = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6"; // tiny_decoder_model(seed=1)
+        consensus.powV3BatchSize = 2;
+        consensus.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
+        consensus.powV3LrQ16 = 4096;
+        consensus.powV3Beta1Q16 = 58982;
+        consensus.powV3Beta2Q16 = 58982;
+        consensus.powV3EpsQ16 = 1;
         consensus.nRuleChangeActivationThreshold = 108; // 75% for testchains
         consensus.nMinerConfirmationWindow = 144; // Faster than normal for regtest (144 instead of 2016)
 
@@ -420,6 +434,14 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
             throw std::runtime_error(strprintf("ApertureMatMul v2 activation height %ld is out of valid range.", height));
         }
         consensus.nPowV2Height = static_cast<int>(height);
+    }
+
+    if (args.IsArgSet("-powv3height")) {
+        const int64_t height = args.GetArg("-powv3height", consensus.nPowV3Height);
+        if (height < 1 || height >= std::numeric_limits<int>::max()) {
+            throw std::runtime_error(strprintf("ApertureMatMul v3 activation height %ld is out of valid range.", height));
+        }
+        consensus.nPowV3Height = static_cast<int>(height);
     }
 
     if (args.IsArgSet("-powv2maxtokens")) {

@@ -126,6 +126,21 @@ struct Corpus {
 };
 
 /**
+ * The tiny corpus: a deterministic fixture for regtest and the test vectors.
+ *
+ * The real corpus is off chain and content addressed (doc/pouw-v3.md), so
+ * the epoch's root is a consensus parameter and the corpus itself is
+ * fetched by that root. A test network needs one to exist, so the node
+ * carries a small built-in one: eight sequences of nine tokens, the token
+ * ids running from one to seventy-two.
+ *
+ * The Python counterpart is `tiny_corpus` in
+ * contrib/aperture-model/aperture_model/round.py, and the two have to agree
+ * on the root, since the root is what the spec commits to.
+ */
+Corpus BuildTinyCorpus();
+
+/**
  * The hash of a round's result: the weights the round produced.
  *
  * BLAKE3("ApertureWeights/v1" || the profile || the rows || the columns ||

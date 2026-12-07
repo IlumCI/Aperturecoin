@@ -100,6 +100,17 @@ const std::vector<Op>& GetOps();
 unsigned int GetRank();
 bool HasModel();
 
+/**
+ * The v3 proof of work's ops: the round's model, which is a different model
+ * from the market's embedding model (doc/pouw-v3.md). Kept apart so the
+ * chain can hold both models and have the right one's ops for each proof of
+ * work variant.
+ */
+void SetRoundModel(std::vector<Op> ops, unsigned int rank);
+const std::vector<Op>& GetRoundOps();
+unsigned int GetRoundRank();
+bool HasRoundModel();
+
 } // namespace matmulpow_v2
 
 #endif // BITCOIN_CRYPTO_MATMULPOW_V2_H

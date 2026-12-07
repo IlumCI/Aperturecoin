@@ -1,0 +1,87 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <model/powv3mine.h>
+
+#include <model/corpusstore.h>
+#include <model/powv3block.h>
+#include <model/roundmodel.h>
+
+#include <crypto/matmulpow_v2.h>
+#include <arith_uint256.h>
+#include <pow.h>
+#include <uint256.h>
+
+#include <cstring>
+
+namespace powv3mine {
+
+bool BuildBatch(const Consensus::Params& params, int height, intmodel::PoWBatch& batch, std::string& error)
+{
+    // The window the height gives: the epoch's blocks walk the corpus in
+    // order, so the miner does not choose the data it computes over.
+    const uint64_t base = powv3block::BatchBase(height, params);
+    const uint32_t count = params.powV3BatchSize;
+    if (count == 0) {
+        error = "the epoch's batch size is zero";
+        return false;
+    }
+    const intmodel::IntModel* model = roundmodel::GetRoundModel();
+    if (!model) {
+        error = "no round model loaded";
+        return false;
+    }
+    // The corpus's sequences: the node reads them from the corpus by its
+    // root. The miner has the corpus; the block carries the window's
+    // sequences with their membership proofs.
+    batch.entries.clear();
+    for (uint64_t index : intmodel::PoWBatchWindow(base, count, params.powV3CorpusLen)) {
+        intmodel::PoWBatchEntry e;
+        e.index = index;
+        e.ids = corpusstore::SequenceAt(index);
+        if (e.ids.empty()) {
+            error = "the corpus has no sequence at index " + std::to_string(index);
+            return false;
+        }
+        e.proof = corpusstore::ProofAt(index);
+        batch.entries.push_back(std::move(e));
+    }
+    return true;
+}
+
+bool Solve(CBlock& block, const intmodel::BatchTrace& trace, const Consensus::Params& params, uint64_t& max_tries)
+{
+    const unsigned int r = matmulpow_v2::GetRoundRank();
+    const std::vector<matmulpow_v2::Op>& ops = matmulpow_v2::GetRoundOps();
+    if (r == 0 || ops.empty() || max_tries == 0) return false;
+    unsigned char seed_input[112], sigma[32];
+    block.SerializeSeedInputV3(seed_input);
+    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+    std::vector<matmulpow_v2::OpInput> inputs;
+    for (const intmodel::OpTrace& tr : trace) {
+        // The tiles that lie inside the activation's rows: the kernel pads
+        // the rows up to a multiple of the rank, and a ticket over the
+        // padding is a ticket over a panel the miner could produce without
+        // running the forward pass at all.
+        inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data(), true});
+    }
+    bool negative, overflow;
+    arith_uint256 target;
+    target.SetCompact(block.nBits, &negative, &overflow);
+    if (negative || overflow || target == 0) return false;
+    const uint256 target_le = ArithToUint256(target);
+    matmulpow_v2::SearchHit hit;
+    uint64_t tickets = 0;
+    const bool found = matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, ops, inputs, target_le.begin(), hit, tickets);
+    max_tries = tickets >= max_tries ? 0 : max_tries - tickets;
+    if (!found || !CheckProofOfWork(uint256(std::vector<unsigned char>(hit.pow, hit.pow + 32)), block.nBits, params)) return false;
+    block.powv3.op = hit.ticket.op;
+    block.powv3.tile_i = hit.ticket.i;
+    block.powv3.tile_j = hit.ticket.j;
+    block.powv3.span_s = hit.ticket.s;
+    block.powv3.panel = hit.panel;
+    return true;
+}
+
+} // namespace powv3mine

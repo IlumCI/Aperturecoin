@@ -4,11 +4,13 @@
 
 #include <crypto/blake3/blake3.h>
 #include <crypto/matmulpow_v2.h>
+#include <crypto/matmulpow_v2_kernel.h>
 #include <model/apm.h>
 #include <model/embed.h>
 #include <model/intmodel.h>
 #include <model/optim.h>
 #include <model/powv3.h>
+#include <model/powv3block.h>
 #include <model/round.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
@@ -1062,6 +1064,193 @@ BOOST_AUTO_TEST_CASE(powv3_training_trace_needs_the_decoder_profile)
     std::string error;
     BOOST_CHECK(!model->TrainingTrace({1, 2, 3}, trace, error));
     BOOST_CHECK(!error.empty());
+}
+
+BOOST_AUTO_TEST_CASE(powv3_block_body)
+{
+    // The block's body is the batch: the corpus sequences the miner computed
+    // over, with the membership proofs that tie them to the pinned corpus.
+    // The script has to round-trip, and a body that is not a canonical batch
+    // has to be refused.
+    intmodel::Corpus corpus = intmodel::BuildTinyCorpus();
+    BOOST_REQUIRE(corpus.Valid(257));
+    BOOST_CHECK_EQUAL(HexStr(corpus.Commitment()),
+                      "a08e92ca61d8e87caa408572908a859e6afeed9593d6dd8ab3a3914a74b4336c");
+
+    intmodel::PoWBatch batch;
+    for (uint64_t index : intmodel::PoWBatchWindow(0, 2, corpus.sequences.size())) {
+        intmodel::PoWBatchEntry e;
+        e.index = index;
+        e.ids = corpus.sequences[index];
+        e.proof = corpus.Proof(index);
+        batch.entries.push_back(std::move(e));
+    }
+    BOOST_REQUIRE(batch.Valid(257, corpus.sequences.size()));
+    BOOST_REQUIRE(batch.VerifyMembership(corpus.Commitment()));
+
+    // The script round-trips: what the miner writes, the node reads back.
+    const CScript script = powv3block::MakeBatchScript(batch);
+    BOOST_REQUIRE(powv3block::IsBatchScript(script));
+    intmodel::PoWBatch parsed;
+    BOOST_REQUIRE(powv3block::ParseBatchScript(script, parsed));
+    BOOST_CHECK(parsed.Encode() == batch.Encode());
+    BOOST_CHECK(parsed.VerifyMembership(corpus.Commitment()));
+
+    // A script that is not the batch's is refused: no tag, no OP_RETURN, and
+    // a body with a trailing byte, which would give the encoding two
+    // readings.
+    CScript no_tag = script;
+    no_tag[2] = 'X';
+    BOOST_CHECK(!powv3block::IsBatchScript(no_tag));
+    intmodel::PoWBatch unused;
+    BOOST_CHECK(!powv3block::ParseBatchScript(no_tag, unused));
+    CScript not_return = script;
+    not_return[0] = OP_DUP;
+    BOOST_CHECK(!powv3block::ParseBatchScript(not_return, unused));
+    // A trailing byte: the batch's encoding has exactly one reading, so a
+    // body with one more byte is not a batch.
+    {
+        std::vector<unsigned char> encoding = batch.Encode();
+        encoding.push_back(0);
+        intmodel::PoWBatch trailing;
+        BOOST_CHECK(!intmodel::PoWBatch::Decode(encoding, trailing));
+    }
+    // And a body that is not a batch at all.
+    {
+        std::vector<unsigned char> encoding = batch.Encode();
+        encoding[0] = 'X';
+        intmodel::PoWBatch garbage;
+        BOOST_CHECK(!intmodel::PoWBatch::Decode(encoding, garbage));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(powv3_batch_is_the_corpus_and_the_window)
+{
+    // The miner does not choose the data: the batch has to be in the pinned
+    // corpus and in the window the height gives. A forged sequence and a
+    // different window are both refused.
+    intmodel::Corpus corpus = intmodel::BuildTinyCorpus();
+    intmodel::PoWBatch batch;
+    for (uint64_t index : intmodel::PoWBatchWindow(0, 2, corpus.sequences.size())) {
+        intmodel::PoWBatchEntry e;
+        e.index = index;
+        e.ids = corpus.sequences[index];
+        e.proof = corpus.Proof(index);
+        batch.entries.push_back(std::move(e));
+    }
+    const std::vector<unsigned char> root = corpus.Commitment();
+    BOOST_REQUIRE(batch.VerifyMembership(root));
+    BOOST_CHECK(batch.MatchesWindow(0, 2, corpus.sequences.size()));
+
+    // A sequence that is not in the corpus, with the proof of one that is.
+    intmodel::PoWBatch forged = batch;
+    forged.entries[0].ids[0] ^= 1;
+    BOOST_CHECK(!forged.VerifyMembership(root));
+    // A proof of the wrong length does not reproduce the root either.
+    intmodel::PoWBatch short_proof = batch;
+    short_proof.entries[0].proof.pop_back();
+    BOOST_CHECK(!short_proof.VerifyMembership(root));
+
+    // A different window: the data is the height's, not the miner's.
+    BOOST_CHECK(!batch.MatchesWindow(1, 2, corpus.sequences.size()));
+    BOOST_CHECK(!batch.MatchesWindow(0, 3, corpus.sequences.size()));
+    // And the window wraps at the corpus's end.
+    BOOST_CHECK_EQUAL(intmodel::PoWBatchWindow(7, 2, corpus.sequences.size())[0], 7U);
+    BOOST_CHECK_EQUAL(intmodel::PoWBatchWindow(7, 2, corpus.sequences.size())[1], 0U);
+}
+
+BOOST_AUTO_TEST_CASE(powv3_panel_mismatch_is_refused)
+{
+    // The anti-Pearl check: the panel the block carries has to be the one
+    // the model's forward pass over the batch gives. A panel that is not is
+    // refused, and so is a panel of the wrong size.
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+    auto model_ptr = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(model_ptr->Load(image, error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(model_ptr), error));
+
+    intmodel::Corpus corpus = intmodel::BuildTinyCorpus();
+    intmodel::PoWBatch batch;
+    for (uint64_t index : intmodel::PoWBatchWindow(0, 2, corpus.sequences.size())) {
+        intmodel::PoWBatchEntry e;
+        e.index = index;
+        e.ids = corpus.sequences[index];
+        e.proof = corpus.Proof(index);
+        batch.entries.push_back(std::move(e));
+    }
+
+    const unsigned int r = 8;
+    // The panel the forward pass gives, cut out of the training trace.
+    intmodel::BatchTrace trace;
+    BOOST_REQUIRE(intmodel::PoWBatchTrace(model, batch, trace, error));
+    std::vector<int8_t> panel;
+    BOOST_REQUIRE(intmodel::PoWPanel(trace, 0, 0, 0, r, panel));
+    BOOST_REQUIRE_EQUAL(panel.size(), r * r);
+    // And the check agrees with it: the panel is the model's activation
+    // panel for this batch.
+    BOOST_REQUIRE(intmodel::PoWPanelMatches(model, batch, 0, 0, 0, r, panel, error));
+    BOOST_CHECK(error.empty());
+
+    // The panel is one bit different: refused.
+    std::vector<int8_t> wrong = panel;
+    wrong[0] = static_cast<int8_t>(wrong[0] ^ 1);
+    BOOST_CHECK(!intmodel::PoWPanelMatches(model, batch, 0, 0, 0, r, wrong, error));
+    BOOST_CHECK(!error.empty());
+
+    // A panel of the wrong size: refused.
+    std::vector<int8_t> short_panel(panel.begin(), panel.end() - 1);
+    BOOST_CHECK(!intmodel::PoWPanelMatches(model, batch, 0, 0, 0, r, short_panel, error));
+
+    // An op the model does not have: refused.
+    BOOST_CHECK(!intmodel::PoWPanelMatches(model, batch, 999, 0, 0, r, panel, error));
+    // A tile outside the activation: refused. The kernel pads the rows up to
+    // a multiple of the rank, so the last tile reaches into the padding,
+    // where the activation is zero - and a panel of zeroes is a panel a
+    // miner can produce without running the forward pass at all.
+    BOOST_REQUIRE(!trace.empty());
+    const unsigned int rows = trace[0].rows;
+    BOOST_CHECK(!intmodel::PoWPanelMatches(model, batch, 0, rows / r, 0, r, panel, error));
+}
+
+BOOST_AUTO_TEST_CASE(powv3_exact_rows_leaves_the_padding_out)
+{
+    // The kernel pads the rows up to a multiple of the rank, so its last
+    // tile reaches into the padding. The v3 proof of work sets the flag that
+    // keeps the search inside the activation's real rows, because a ticket
+    // over the padding is a ticket over a panel a miner can produce without
+    // running the forward pass.
+    const unsigned int r = 8;
+    const unsigned int rows = 10; // two rows short of a full tile
+
+    // An op with d_in = 8 and d_out = 8, and an activation of `rows` rows.
+    std::vector<int8_t> w(r * r, 1);
+    std::vector<matmulpow_v2::Op> ops{matmulpow_v2::Op{r, r, w.data()}};
+    std::vector<int8_t> a(rows * r, 1);
+    std::vector<matmulpow_v2::OpInput> inputs{matmulpow_v2::OpInput{0, rows, a.data(), true}};
+    std::vector<matmulpow_v2::OpInput> padded{matmulpow_v2::OpInput{0, rows, a.data(), false}};
+
+    unsigned char sigma[32];
+    std::memset(sigma, 0x5a, sizeof(sigma));
+    unsigned char target[32];
+    std::memset(target, 0xff, sizeof(target));
+
+    // The exact-rows search visits only the tiles inside the activation's
+    // rows: one tile (rows / r = 1), where the padding would give two.
+    uint64_t exact = 0, all = 0;
+    matmulpow_v2::EnumerateTickets(matmulpow_v2::Backend::SCALAR, sigma, r, ops, inputs,
+                                   [&](const matmulpow_v2::Ticket&, const unsigned char[32]) {
+                                       ++exact;
+                                       return true;
+                                   });
+    matmulpow_v2::EnumerateTickets(matmulpow_v2::Backend::SCALAR, sigma, r, ops, padded,
+                                   [&](const matmulpow_v2::Ticket&, const unsigned char[32]) {
+                                       ++all;
+                                       return true;
+                                   });
+    BOOST_CHECK_EQUAL(exact, 1U);
+    BOOST_CHECK_EQUAL(all, 2U);
 }
 
 BOOST_AUTO_TEST_CASE(fraud_proofs)

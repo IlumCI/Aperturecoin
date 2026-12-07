@@ -7,6 +7,8 @@
 
 #include <consensus/fraudclaim.h>
 #include <model/embed.h>
+#include <model/powv3block.h>
+#include <model/roundmodel.h>
 
 #include <arith_uint256.h>
 #include <chain.h>
@@ -1946,7 +1948,9 @@ int32_t ComputeBlockVersion(const CBlockIndex* pindexPrev, const Consensus::Para
 {
     LOCK(cs_main);
     int32_t nVersion = VERSIONBITS_TOP_BITS;
-    if ((pindexPrev ? pindexPrev->nHeight + 1 : 0) >= params.nPowV2Height) nVersion |= CBlockHeader::VERSION_POWV2;
+    const int32_t next_height = pindexPrev ? pindexPrev->nHeight + 1 : 0;
+    if (next_height >= params.nPowV2Height && next_height < params.nPowV3Height) nVersion |= CBlockHeader::VERSION_POWV2;
+    if (next_height >= params.nPowV3Height) nVersion |= CBlockHeader::VERSION_POWV3;
 
     for (int i = 0; i < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; i++) {
         ThresholdState state = VersionBitsState(pindexPrev, params, static_cast<Consensus::DeploymentPos>(i), versionbitscache);
@@ -3619,9 +3623,15 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     if (block.nBits != GetNextWorkRequired(pindexPrev, &block, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", "incorrect proof of work");
 
-    // ApertureMatMul v2 header extension exactly from the activation height.
-    if (block.IsPowV2() != (nHeight >= consensusParams.nPowV2Height))
+    // The ApertureMatMul header extension, exactly from the activation
+    // height. v3 replaces v2: the proof of work becomes the training
+    // (doc/pouw-v3.md), so a block carries one of the two, never both.
+    const bool pow_v2 = nHeight >= consensusParams.nPowV2Height && nHeight < consensusParams.nPowV3Height;
+    const bool pow_v3 = nHeight >= consensusParams.nPowV3Height;
+    if (block.IsPowV2() != pow_v2)
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-powv2-version", "ApertureMatMul v2 flag does not match the height");
+    if (block.IsPowV3() != pow_v3)
+        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-powv3-version", "ApertureMatMul v3 flag does not match the height");
 
     // Check against checkpoints
     if (fCheckpointsEnabled) {
@@ -3718,6 +3728,22 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         const std::string reject = embed::CheckBlockEmbeddings(block, consensusParams);
         if (!reject.empty()) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reject, "invalid embedding requests or results");
+        }
+    }
+
+    // ApertureMatMul v3: the block's batch is in the pinned corpus and in
+    // the window the height gives, and the panel is the model's activation
+    // panel for that batch (doc/pouw-v3.md). The panel is recomputed here,
+    // so a miner that never ran the forward pass cannot produce a valid
+    // block.
+    if (nHeight >= consensusParams.nPowV3Height) {
+        const intmodel::IntModel* model = roundmodel::GetRoundModel();
+        if (!model) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "powv3-no-model", "the round's model is not loaded");
+        }
+        const std::string reject = powv3block::CheckBlockPowV3(block, nHeight, consensusParams, *model);
+        if (!reject.empty()) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reject, "invalid proof of work batch or panel");
         }
     }
 

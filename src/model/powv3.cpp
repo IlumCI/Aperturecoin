@@ -94,6 +94,61 @@ std::vector<unsigned char> PoWBatch::Commitment() const
     return std::vector<unsigned char>(out, out + 32);
 }
 
+bool PoWBatch::Decode(const std::vector<unsigned char>& encoding, PoWBatch& out)
+{
+    out.entries.clear();
+    const size_t tag_len = std::char_traits<char>::length(BATCH_TAG);
+    if (encoding.size() < tag_len) return false;
+    if (memcmp(encoding.data(), BATCH_TAG, tag_len) != 0) return false;
+    size_t off = tag_len;
+    auto read_u32 = [&](uint32_t& v) {
+        if (off + 4 > encoding.size()) return false;
+        v = ReadLE32(encoding.data() + off);
+        off += 4;
+        return true;
+    };
+    auto read_u64 = [&](uint64_t& v) {
+        if (off + 8 > encoding.size()) return false;
+        v = ReadLE64(encoding.data() + off);
+        off += 8;
+        return true;
+    };
+    uint32_t count = 0;
+    if (!read_u32(count)) return false;
+    // The count is bounded by the bytes that are left: every entry needs
+    // at least an index and a length, so a count that cannot fit is refused
+    // rather than allocated.
+    if (count > (encoding.size() - off) / 12) return false;
+    out.entries.reserve(count);
+    for (uint32_t k = 0; k < count; ++k) {
+        PoWBatchEntry e;
+        if (!read_u64(e.index)) return false;
+        uint32_t n_ids = 0;
+        if (!read_u32(n_ids)) return false;
+        if (n_ids > (encoding.size() - off) / 4) return false;
+        e.ids.resize(n_ids);
+        for (uint32_t i = 0; i < n_ids; ++i) {
+            uint32_t id = 0;
+            if (!read_u32(id)) return false;
+            e.ids[i] = id;
+        }
+        uint32_t n_levels = 0;
+        if (!read_u32(n_levels)) return false;
+        if (n_levels > (encoding.size() - off) / 32) return false;
+        e.proof.resize(n_levels);
+        for (uint32_t i = 0; i < n_levels; ++i) {
+            e.proof[i].resize(32);
+            if (off + 32 > encoding.size()) return false;
+            memcpy(e.proof[i].data(), encoding.data() + off, 32);
+            off += 32;
+        }
+        out.entries.push_back(std::move(e));
+    }
+    // Trailing bytes would give the encoding two readings, so they are
+    // refused.
+    return off == encoding.size();
+}
+
 bool PoWBatch::VerifyMembership(const std::vector<unsigned char>& corpus_root) const
 {
     for (const PoWBatchEntry& e : entries) {

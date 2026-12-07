@@ -10,6 +10,9 @@
 #include <arith_uint256.h>
 
 #include <model/embed.h>
+#include <model/powv3block.h>
+#include <model/powv3mine.h>
+#include <model/roundmodel.h>
 
 #include <amount.h>
 #include <chain.h>
@@ -103,6 +106,37 @@ bool FillPowV2Body(CBlock& block, std::vector<intmodel::OpTrace>& trace, std::st
     return true;
 }
 
+/**
+ * ApertureMatMul v3: the block's body is the batch and its ticket, and
+ * the panel is the training's own activation panel (doc/pouw-v3.md).
+ *
+ * The batch is the window the height gives, so the miner does not choose
+ * the data. The forward pass over it is the training's forward pass, and
+ * the trace it produces is what the ticket is searched over.
+ */
+bool FillPowV3Body(CBlock& block, int height, intmodel::BatchTrace& trace, std::string& error)
+{
+    const intmodel::IntModel* model = roundmodel::GetRoundModel();
+    if (!model) {
+        error = "no round model loaded";
+        return false;
+    }
+    const Consensus::Params& params = Params().GetConsensus();
+    // The batch: the window the height gives, with the corpus's sequences
+    // and their membership proofs.
+    intmodel::PoWBatch batch;
+    if (!powv3mine::BuildBatch(params, height, batch, error)) return false;
+    // The training's forward pass over it: the trace the ticket is searched
+    // over and the panel cut from.
+    if (!intmodel::PoWBatchTrace(*model, batch, trace, error)) return false;
+    // The batch goes into the coinbase, and the header names the spec.
+    CMutableTransaction cb{*block.vtx.at(0)};
+    cb.vout.emplace_back(0, powv3block::MakeBatchScript(batch));
+    block.vtx[0] = MakeTransactionRef(std::move(cb));
+    block.powv3.spec_root = uint256(powv3block::SpecCommitment(params));
+    return true;
+}
+
 bool SolvePowV2(CBlock& block, const std::vector<intmodel::OpTrace>& trace, const Consensus::Params& params, uint64_t& max_tries)
 {
     const unsigned int r = matmulpow_v2::GetRank();
@@ -173,6 +207,7 @@ void BlockAssembler::resetBlock()
     nBlockRequests = 0;
     nBlockRequestTokens = 0;
     fPowV2 = false;
+    fPowV3 = false;
     fIncludeWitness = false;
 
     // These counters do not include coinbase tx
@@ -205,6 +240,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     assert(pindexPrev != nullptr);
     nHeight = pindexPrev->nHeight + 1;
 
+    pblocktemplate->nHeight = nHeight;
     pblock->nVersion = ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
     // -regtest only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
@@ -229,7 +265,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // transaction (which in most cases can be a no-op).
     fIncludeWitness = IsWitnessEnabled(pindexPrev, chainparams.GetConsensus());
 
-    fPowV2 = nHeight >= chainparams.GetConsensus().nPowV2Height;
+    fPowV2 = nHeight >= chainparams.GetConsensus().nPowV2Height && nHeight < chainparams.GetConsensus().nPowV3Height;
+    fPowV3 = nHeight >= chainparams.GetConsensus().nPowV3Height;
 
     int nPackagesSelected = 0;
     int nDescendantsUpdated = 0;
@@ -259,6 +296,15 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         std::string error;
         if (!FillPowV2Body(*pblock, pblocktemplate->powv2_trace, error)) {
             throw std::runtime_error(strprintf("%s: ApertureMatMul v2 body: %s", __func__, error));
+        }
+    }
+    if (fPowV3) {
+        // The proof of work is the training: the miner runs the training's
+        // forward pass over the block's batch and the ticket is one of its
+        // weight matmuls (doc/pouw-v3.md).
+        std::string error;
+        if (!FillPowV3Body(*pblock, nHeight, pblocktemplate->powv3_trace, error)) {
+            throw std::runtime_error(strprintf("%s: ApertureMatMul v3 body: %s", __func__, error));
         }
     }
     pblocktemplate->vchCoinbaseCommitment = GenerateCoinbaseCommitment(*pblock, pindexPrev, chainparams.GetConsensus());

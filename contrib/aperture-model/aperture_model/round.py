@@ -79,6 +79,21 @@ def set_matrix(model, name, q, exps, shape):
     model._wcache.pop(name, None)
 
 
+def tiny_corpus():
+    """The tiny corpus: the fixture for regtest and the test vectors.
+
+    The real corpus is off chain and content addressed (doc/pouw-v3.md), so
+    the epoch's root is a consensus parameter and the corpus itself is
+    fetched by that root. A test network needs one to exist, so the node
+    carries a small built-in one: eight sequences of nine tokens, the token
+    ids running from one to seventy-two.
+
+    The node's counterpart is `intmodel::BuildTinyCorpus`, and the two have
+    to agree on the root, since the root is what the spec commits to.
+    """
+    return [list(range(1 + 9 * s, 10 + 9 * s)) for s in range(8)]
+
+
 def run_round(model, sequences, lr_q16, beta1_q16, beta2_q16, eps_q16, repetitions):
     """Re-execute the round: the trained matrices, in the profile's order.
 

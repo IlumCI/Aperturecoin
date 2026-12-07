@@ -123,6 +123,46 @@ struct Params {
      */
     int64_t nMinRequestFeePerToken{0};
     /**
+     * ApertureMatMul v3 (doc/pouw-v3.md): from this height every header
+     * carries the epoch's spec and a ticket over the recomputed activation
+     * panel, and every block carries the batch of corpus sequences the miner
+     * computed over. INT_MAX = disabled.
+     */
+    int nPowV3Height{std::numeric_limits<int>::max()};
+    /**
+     * The noise rank of the v3 tickets: the panel is r by r, so the rank is
+     * the shape of the panel the block carries. It is the round model's rank,
+     * not the market's: the v3 proof of work runs on the round's model.
+     */
+    unsigned int nPowV3Rank{32};
+    /**
+     * The epoch's corpus: its Merkle root (hex) and how many sequences it
+     * has. The batch's membership proofs are checked against the root.
+     */
+    std::string powV3CorpusRoot;
+    uint64_t powV3CorpusLen{0};
+    /**
+     * The epoch's student: the pinned model's weights commitment (hex). The
+     * spec names it, so a node that holds a different model computes a
+     * different panel and rejects the block. The node checks its own copy
+     * against this at startup.
+     */
+    std::string powV3WeightsRoot;
+    /**
+     * How many corpus sequences a block's batch has. The epoch's blocks walk
+     * the corpus in order, so the window is derived from the height.
+     */
+    uint32_t powV3BatchSize{0};
+    /**
+     * The epoch's seed (hex) and the optimizer's constants, which the round's
+     * knobs fix.
+     */
+    std::string powV3Seed;
+    int64_t powV3LrQ16{0};
+    int64_t powV3Beta1Q16{0};
+    int64_t powV3Beta2Q16{0};
+    int64_t powV3EpsQ16{0};
+    /**
      * Development fund: every coinbase below nDevFundEndHeight must pay at
      * least nDevFundBasisPoints / 10000 of the block subsidy (fees excluded) to
      * devFundScript.

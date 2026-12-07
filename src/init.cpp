@@ -9,7 +9,9 @@
 
 #include <init.h>
 
+#include <model/corpusstore.h>
 #include <model/embed.h>
+#include <model/roundmodel.h>
 
 #include <addrman.h>
 #include <amount.h>
@@ -1245,6 +1247,52 @@ bool AppInitParameterInteraction(const ArgsManager& args)
             }
             const intmodel::IntModel* model = embed::GetProtocolModel();
             LogPrintf("Protocol model %s loaded (%u weight matmuls, rank %u)\n", model->Apm().ModelIdHex(), model->Ops().size(), cp.nPowV2Rank);
+        }
+    }
+
+    // ApertureMatMul v3 (doc/pouw-v3.md): the round's model and the epoch's
+    // corpus. The model is the chain's pinned student, and the node checks
+    // its own copy against the chain's weights root at startup, so a node
+    // with the wrong model refuses to run rather than computing panels from
+    // a model the spec does not name.
+    {
+        const Consensus::Params& cp = chainparams.GetConsensus();
+        if (cp.nPowV3Height != std::numeric_limits<int>::max()) {
+            std::string error;
+            const std::string model_path = args.GetArg("-powv3model", "");
+            const bool is_regtest = chainparams.NetworkIDString() == CBaseChainParams::REGTEST;
+            if (model_path.empty() && !is_regtest) {
+                return InitError(Untranslated(strprintf("ApertureMatMul v3 needs the round's model %s. Pass -powv3model=<file.apm>.",
+                    cp.powV3WeightsRoot)));
+            }
+            // The model the chain names: the node checks the loaded model's
+            // own commitment against the chain's, and refuses to run if they
+            // differ.
+            if (!roundmodel::LoadRoundModel(model_path, cp.powV3WeightsRoot, cp.nPowV3Rank,
+                                            is_regtest && !model_path.empty(), error)) {
+                return InitError(Untranslated("Cannot load the round model: " + error));
+            }
+            const intmodel::IntModel* model = roundmodel::GetRoundModel();
+            LogPrintf("Round model %s loaded (%u weight matmuls, rank %u)\n", model->Apm().WeightsRootHex().c_str(),
+                      model->Ops().size(), cp.nPowV3Rank);
+
+            // The corpus: the epoch's pinned training data. It is content
+            // addressed, and the node checks the local copy's root against
+            // the chain's, so a miner that fetched the wrong corpus knows
+            // before it mines.
+            const std::string corpus_path = args.GetArg("-powv3corpus", "");
+            if (corpus_path.empty() && !is_regtest) {
+                return InitError(Untranslated("ApertureMatMul v3 needs the epoch's corpus. Pass -powv3corpus=<file>."));
+            }
+            if (corpus_path.empty()) {
+                if (!corpusstore::LoadBuiltIn(cp.powV3CorpusRoot, error)) {
+                    return InitError(Untranslated("Cannot load the epoch's corpus: " + error));
+                }
+            } else if (!corpusstore::LoadFile(corpus_path, cp.powV3CorpusRoot, error)) {
+                return InitError(Untranslated("Cannot load the epoch's corpus: " + error));
+            }
+            LogPrintf("Epoch corpus %s loaded (%llu sequences)\n", corpusstore::Root().c_str(),
+                      (unsigned long long)cp.powV3CorpusLen);
         }
     }
 

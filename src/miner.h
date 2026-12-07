@@ -9,6 +9,7 @@
 #include <optional.h>
 #include <primitives/block.h>
 #include <model/intmodel.h>
+#include <model/powv3.h>
 #include <txmempool.h>
 #include <validation.h>
 
@@ -35,6 +36,11 @@ struct CBlockTemplate
     //! ApertureMatMul v2: quantized inputs of every weight matmul of the
     //! block's forward pass (requests concatenated per op), used to search tickets.
     std::vector<intmodel::OpTrace> powv2_trace;
+    //! ApertureMatMul v3: the training's forward pass over the block's
+    //! batch, used to search tickets (doc/pouw-v3.md).
+    intmodel::BatchTrace powv3_trace;
+    //! The height the block is for, which gives the batch's window.
+    int nHeight{0};
 };
 
 // Container for tracking updates to ancestor feerate as we include (parent)
@@ -145,6 +151,7 @@ private:
     unsigned int nBlockRequests;
     uint64_t nBlockRequestTokens;
     bool fPowV2;
+    bool fPowV3;
     CAmount nFees;
     CTxMemPool::setEntries inBlock;
 
@@ -224,5 +231,6 @@ bool FillPowV2Body(CBlock& block, std::vector<intmodel::OpTrace>& trace, std::st
  * ticket tried decrements max_tries.
  */
 bool SolvePowV2(CBlock& block, const std::vector<intmodel::OpTrace>& trace, const Consensus::Params& params, uint64_t& max_tries);
+bool FillPowV3Body(CBlock& block, int height, intmodel::BatchTrace& trace, std::string& error);
 
 #endif // BITCOIN_MINER_H

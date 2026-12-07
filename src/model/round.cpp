@@ -173,6 +173,23 @@ std::vector<std::vector<unsigned char>> Corpus::Proof(size_t index) const
     return proof;
 }
 
+Corpus BuildTinyCorpus()
+{
+    // Eight sequences of nine tokens, the ids running from one to
+    // seventy-two. The ids are inside the tiny model's vocabulary (257) and
+    // the sequences are long enough for a training step.
+    Corpus corpus;
+    corpus.sequences.reserve(8);
+    uint32_t id = 1;
+    for (int s = 0; s < 8; ++s) {
+        std::vector<uint32_t> seq;
+        seq.reserve(9);
+        for (int t = 0; t < 9; ++t) seq.push_back(id++);
+        corpus.sequences.push_back(std::move(seq));
+    }
+    return corpus;
+}
+
 bool Corpus::Verify(const std::vector<unsigned char>& root, size_t index,
                     const std::vector<uint32_t>& sequence,
                     const std::vector<std::vector<unsigned char>>& proof)

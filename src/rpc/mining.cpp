@@ -13,6 +13,7 @@
 #include <key_io.h>
 #include <miner.h>
 #include <model/embed.h>
+#include <model/powv3mine.h>
 #include <net.h>
 #include <node/context.h>
 #include <policy/fees.h>
@@ -109,7 +110,7 @@ static RPCHelpMan getnetworkhashps()
     };
 }
 
-static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& max_tries, unsigned int& extra_nonce, uint256& block_hash, const std::vector<intmodel::OpTrace>* powv2_trace = nullptr)
+static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& max_tries, unsigned int& extra_nonce, uint256& block_hash, const std::vector<intmodel::OpTrace>* powv2_trace = nullptr, const intmodel::BatchTrace* powv3_trace = nullptr)
 {
     block_hash.SetNull();
 
@@ -130,7 +131,17 @@ static bool GenerateBlock(ChainstateManager& chainman, CBlock& block, uint64_t& 
         }
         if (max_tries == 0 && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus())) return false;
     }
-    while (!block.IsPowV2() && max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus()) && !ShutdownRequested()) {
+    if (block.IsPowV3()) {
+        // ApertureMatMul v3: the ticket is over the training's own
+        // activation panel, and the node recomputes it (doc/pouw-v3.md).
+        if (!powv3_trace) throw JSONRPCError(RPC_INTERNAL_ERROR, "missing ApertureMatMul v3 trace");
+        while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !ShutdownRequested()) {
+            if (powv3mine::Solve(block, *powv3_trace, chainparams.GetConsensus(), max_tries)) break;
+            ++block.nNonce;
+        }
+        if (max_tries == 0 && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus())) return false;
+    }
+    while (!block.IsPowV2() && !block.IsPowV3() && max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus()) && !ShutdownRequested()) {
         ++block.nNonce;
         --max_tries;
     }
@@ -170,7 +181,7 @@ static UniValue generateBlocks(ChainstateManager& chainman, const CTxMemPool& me
         CBlock *pblock = &pblocktemplate->block;
 
         uint256 block_hash;
-        if (!GenerateBlock(chainman, *pblock, nMaxTries, nExtraNonce, block_hash, &pblocktemplate->powv2_trace)) {
+        if (!GenerateBlock(chainman, *pblock, nMaxTries, nExtraNonce, block_hash, &pblocktemplate->powv2_trace, &pblocktemplate->powv3_trace)) {
             break;
         }
 
@@ -393,6 +404,11 @@ static RPCHelpMan generateblock()
         std::string error;
         if (!FillPowV2Body(block, powv2_trace, error)) throw JSONRPCError(RPC_VERIFY_ERROR, error);
     }
+    intmodel::BatchTrace powv3_trace;
+    if (block.IsPowV3()) {
+        std::string error;
+        if (!FillPowV3Body(block, ::ChainActive().Height() + 1, powv3_trace, error)) throw JSONRPCError(RPC_VERIFY_ERROR, error);
+    }
     RegenerateCommitments(block);
 
     {
@@ -408,7 +424,7 @@ static RPCHelpMan generateblock()
     uint64_t max_tries{DEFAULT_MAX_TRIES};
     unsigned int extra_nonce{0};
 
-    if (!GenerateBlock(EnsureChainman(request.context), block, max_tries, extra_nonce, block_hash, &powv2_trace) || block_hash.IsNull()) {
+    if (!GenerateBlock(EnsureChainman(request.context), block, max_tries, extra_nonce, block_hash, &powv2_trace, &powv3_trace) || block_hash.IsNull()) {
         throw JSONRPCError(RPC_MISC_ERROR, "Failed to make block.");
     }
 

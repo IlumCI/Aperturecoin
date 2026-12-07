@@ -43,6 +43,17 @@ struct OpInput {
     uint16_t op{0};
     unsigned int rows{0};
     const int8_t* a{nullptr};
+    /**
+     * Only enumerate the row tiles that lie inside the activation's rows.
+     *
+     * The kernel pads the rows up to a multiple of the rank, so its last
+     * tile reaches into the padding, where the activation is zero. A ticket
+     * over that tile is a ticket over a panel a miner can produce *without
+     * running the forward pass at all*, so the v3 proof of work sets this
+     * and only the real rows are searched. The v2 proof of work leaves it
+     * unset: its panel is not authenticated, so the padding costs nothing.
+     */
+    bool exact_rows{false};
 };
 
 struct SearchHit {

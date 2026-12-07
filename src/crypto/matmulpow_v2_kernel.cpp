@@ -186,9 +186,15 @@ uint64_t EnumerateScalar(const unsigned char sigma[32], unsigned int r, const st
         const Op& od = ops.at(in.op);
         NoisyOp no;
         BuildNoisyOp(r, od, in, [&](Factor f, std::vector<int8_t>& v) { NoiseScalar(sigma, in.op, f, v); }, RowAddScalar, no);
+        // The row tiles that lie inside the activation's rows. The kernel
+        // pads the rows up to a multiple of the rank, so its last tile
+        // reaches into the padding, where the activation is zero - and a
+        // ticket over that tile is a ticket over a panel a miner can
+        // produce without running the forward pass at all.
+        const unsigned int tiles = in.exact_rows ? in.rows / r : no.rows_p / r;
         for (unsigned int s = 0; s < od.d_in / r; ++s) {
             for (unsigned int j = 0; j < od.d_out / r; ++j) {
-                for (unsigned int i = 0; i < no.rows_p / r; ++i) {
+                for (unsigned int i = 0; i < tiles; ++i) {
                     TileGeneric(no, od.d_in, r, i, j, s, p.data());
                     Ticket t;
                     t.op = in.op;
@@ -397,6 +403,11 @@ AVX512_TARGET uint64_t EnumerateAvx512(const unsigned char sigma[32], unsigned i
             for (size_t k = 0; k < au.size(); ++k) au[k] = static_cast<uint8_t>(no.a[k]) ^ 0x80;
             pack.resize(static_cast<size_t>(r) * r);
         }
+        // The row tiles that lie inside the activation's rows: the kernel
+        // pads the rows up to a multiple of the rank, and a ticket over the
+        // padding is a ticket over a panel a miner can produce without
+        // running the forward pass at all.
+        const unsigned int tiles = in.exact_rows ? in.rows / r : no.rows_p / r;
         for (unsigned int s = 0; s < od.d_in / r && !stop; ++s) {
             for (unsigned int j = 0; j < od.d_out / r && !stop; ++j) {
                 if (vnni) {
@@ -411,7 +422,7 @@ AVX512_TARGET uint64_t EnumerateAvx512(const unsigned char sigma[32], unsigned i
                         colsum[c] = sum;
                     }
                 }
-                for (unsigned int i = 0; i < no.rows_p / r && !stop; ++i) {
+                for (unsigned int i = 0; i < tiles && !stop; ++i) {
                     if (vnni) {
                         TileVnni(au.data(), od.d_in, r, i, s, pack.data(), colsum.data(), p.data());
                     } else {
