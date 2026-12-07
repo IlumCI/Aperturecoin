@@ -7,6 +7,8 @@
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
 
+#include <model/optim.h>
+
 #include <cstring>
 #include <string>
 
@@ -246,6 +248,101 @@ std::vector<unsigned char> HashWeights(const std::string& profile,
     unsigned char out[32];
     blake3_hasher_finalize(&h, out, 32);
     return std::vector<unsigned char>(out, out + 32);
+}
+
+/**
+ * Write an int64 into a tensor's bytes, little endian.
+ *
+ * The tensors are little endian on the wire, so the write is done byte by
+ * byte rather than by a memcpy: the host's order is not the format's.
+ */
+void WriteLE64(unsigned char* p, int64_t v)
+{
+    const uint64_t u = static_cast<uint64_t>(v);
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<unsigned char>((u >> (8 * i)) & 0xFF);
+}
+
+bool RunRound(IntModel& model, const Corpus& corpus, const RoundKnobs& knobs, uint32_t repetitions,
+              std::vector<RoundMatrix>& out, std::string& error)
+{
+    const std::vector<IntModel::Matrix>& mats = model.Matrices();
+    if (mats.empty()) {
+        error = "the model has no matrices a round can train";
+        return false;
+    }
+    const uint32_t vocab = model.Config().vocab_size;
+    if (!corpus.Valid(vocab)) {
+        error = "the corpus does not fit the model";
+        return false;
+    }
+    if (knobs.lr_q16 <= 0 || knobs.beta1_q16 <= 0 || knobs.beta2_q16 <= 0 || knobs.eps_q16 < 0) {
+        error = "the optimizer's constants are out of range";
+        return false;
+    }
+
+    FixedPointOptimizer opt(knobs.lr_q16, knobs.beta1_q16, knobs.beta2_q16, knobs.eps_q16);
+    std::vector<OptimizerState> states;
+    states.reserve(mats.size());
+    for (const IntModel::Matrix& m : mats) states.push_back(opt.NewState(m.rows));
+
+    for (uint32_t rep = 0; rep < repetitions; ++rep) {
+        for (const std::vector<uint32_t>& seq : corpus.sequences) {
+            if (seq.size() < 2) {
+                error = "the corpus has a sequence that is too short to train on";
+                return false;
+            }
+            // The targets: the token that follows each one. The last token
+            // is only a target, so its own target is never read.
+            std::vector<uint32_t> targets(seq.begin(), seq.end() - 1);
+            targets.push_back(0);
+
+            std::vector<IntModel::Gradient> grads;
+            std::string gerr;
+            if (!model.Backprop(seq, targets, grads, gerr)) {
+                error = gerr;
+                return false;
+            }
+
+            for (size_t i = 0; i < mats.size(); ++i) {
+                const IntModel::Matrix& m = mats[i];
+                const IntModel::Gradient* g = nullptr;
+                for (const IntModel::Gradient& cand : grads) {
+                    if (cand.name == m.name) {
+                        g = &cand;
+                        break;
+                    }
+                }
+                if (!g || g->rows != m.rows || g->cols != m.cols) {
+                    error = "the gradient does not match the matrix " + m.name;
+                    return false;
+                }
+                std::vector<int8_t> q;
+                std::vector<int64_t> exps;
+                opt.Step(states[i], std::vector<int8_t>(m.w, m.w + static_cast<size_t>(m.rows) * m.cols),
+                         std::vector<int64_t>(m.scale, m.scale + m.rows), g->q, g->exps, q, exps, states[i]);
+                std::memcpy(m.w, q.data(), q.size());
+                for (uint32_t o = 0; o < m.rows; ++o) WriteLE64(reinterpret_cast<unsigned char*>(m.scale + o), exps[o]);
+            }
+        }
+    }
+
+    out.clear();
+    for (const IntModel::Matrix& m : mats) {
+        RoundMatrix rm;
+        rm.name = m.name;
+        rm.rows = m.rows;
+        rm.cols = m.cols;
+        rm.exps.resize(m.rows);
+        for (uint32_t o = 0; o < m.rows; ++o) {
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(m.scale + o);
+            uint64_t u = 0;
+            for (int i = 7; i >= 0; --i) u = (u << 8) | p[i];
+            rm.exps[o] = static_cast<int64_t>(u);
+        }
+        rm.q.assign(m.w, m.w + static_cast<size_t>(m.rows) * m.cols);
+        out.push_back(std::move(rm));
+    }
+    return true;
 }
 
 } // namespace intmodel

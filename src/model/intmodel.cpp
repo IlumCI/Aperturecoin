@@ -173,6 +173,7 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
     }
     m_ops.clear();
     m_scales.clear();
+    m_trainable.clear();
     const uint32_t H = c.hidden_size, FF = c.intermediate_size, QD = c.num_attention_heads * c.head_dim,
                    KD = c.num_key_value_heads * c.head_dim;
     const uint32_t shapes[7][2] = {{QD, H}, {KD, H}, {KD, H}, {H, QD}, {FF, H}, {FF, H}, {H, FF}};
@@ -189,6 +190,17 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             }
             m_ops.push_back(matmulpow_v2::Op{shapes[p][1], shapes[p][0], q->i8()});
             m_scales.push_back(s);
+            // The matrix a round trains: the weights and the row's scale
+            // exponents, both writable.
+            {
+                Matrix t;
+                t.name = base;
+                t.rows = shapes[p][0];
+                t.cols = shapes[p][1];
+                t.w = const_cast<int8_t*>(q->i8());
+                t.scale = reinterpret_cast<int64_t*>(m_model->MutableData(*s));
+                m_trainable.push_back(std::move(t));
+            }
             // The weight scale's exponent, under the v1 profile, has to be
             // inside the range the arithmetic can represent: the multiplier
             // is 2^(exp + 30), the accumulator is at most GROUP * QMAX^2, and
@@ -224,6 +236,15 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
         m_head = std::make_unique<Head>();
         m_head->op = matmulpow_v2::Op{c.hidden_size, c.vocab_size, w->i8()};
         m_head->scale = sc;
+        {
+            Matrix t;
+            t.name = "lm_head";
+            t.rows = c.vocab_size;
+            t.cols = c.hidden_size;
+            t.w = const_cast<int8_t*>(w->i8());
+            t.scale = reinterpret_cast<int64_t*>(m_model->MutableData(*sc));
+            m_trainable.push_back(std::move(t));
+        }
         for (uint32_t o = 0; o < sc->shape[0]; ++o) {
             const int64_t e = sc->i64(o);
             if (e < EXP_MIN || e > EXP_MAX) {

@@ -221,11 +221,36 @@ public:
         const apm::Tensor* scale{nullptr};
     };
 
+    /**
+     * One of the matrices a round trains.
+     *
+     * The name is the gradient's name, so a gradient and the matrix it
+     * belongs to are matched by name rather than by position. The weight's
+     * bytes and the row's scale exponents are writable, because a round
+     * puts the trained weights back into the model.
+     *
+     * The embedding is not here: its scale is an activation scale in Q16,
+     * not a power of two, so the optimizer's rule - which speaks the weight
+     * scale's exponent - does not apply to it. A round trains the
+     * transformer matrices and the head, and leaves the embedding alone.
+     */
+    struct Matrix {
+        std::string name;
+        uint32_t rows{0};
+        uint32_t cols{0};
+        int8_t* w{nullptr};      //!< the weights, rows * cols
+        int64_t* scale{nullptr}; //!< the per-row scale exponents, rows
+    };
+
+    /** The matrices a round trains, in the profile's order. */
+    const std::vector<Matrix>& Matrices() const { return m_trainable; }
+
 private:
     std::unique_ptr<apm::Model> m_model;
     std::vector<matmulpow_v2::Op> m_ops;
     std::vector<const apm::Tensor*> m_scales;
     std::unique_ptr<Head> m_head;
+    std::vector<Matrix> m_trainable;
     bool m_decoder{false};
     int64_t m_isq{0};
     Products m_products{nullptr}; //!< the products, or null for the CPU's

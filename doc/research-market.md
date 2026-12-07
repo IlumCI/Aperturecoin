@@ -210,6 +210,26 @@ binding says which ones.
 recomputes the gradients; committing them would put on chain data that
 nobody needs and everybody would have to download.
 
+**The round's steps are pinned.** The re-execution is only a byte
+comparison if the steps themselves are fixed, so they are:
+
+- a step is the corpus's sequences in the corpus's order, one optimizer
+  step per sequence: the sequence's forward and backward pass give the
+  gradient, and the gradient gives one optimizer step;
+- a round runs `repetitions` passes over the corpus;
+- the optimizer's state belongs to the round, from its first step.
+
+The corpus's order is pinned by the corpus's commitment, so the seed is not
+part of the round's arithmetic: it is the committee's. The round trains the
+transformer matrices and the decoder head; the embedding is left alone,
+because its scale is an activation scale and not the power of two the
+optimizer's rule speaks.
+
+The re-execution puts the trained weights back into the model, so the next
+step sees them, and the result is hashed over the trained matrices
+themselves rather than over the model image - the image's own hashes are of
+the incumbent and are stale after a round.
+
 ### 4. Settlement validity (consensus)
 
 Consensus checks only what is cheap and objective:

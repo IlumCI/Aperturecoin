@@ -39,6 +39,21 @@ public:
 
     const Config& GetConfig() const { return m_config; }
     const Tensor* Get(const std::string& name) const;
+
+    /**
+     * The tensor's bytes, for a caller that writes a trained weight back.
+     *
+     * A round trains the model's weights and puts them back, so the bytes
+     * have to be writable. The tensor's own pointer is const, so the write
+     * goes through here: the offset is the tensor's own, and nothing else
+     * in the image is touched.
+     *
+     * Writing a weight back invalidates the model's hashes, which are of
+     * the image as it was loaded; a round's result is hashed over the
+     * trained matrices themselves, not over the image.
+     */
+    unsigned char* MutableData(const Tensor& t);
+
     /** BLAKE3 of the file, in the byte order of the hex string (RPC display). */
     const std::string& WeightsRootHex() const { return m_weights_root_hex; }
     const std::string& ModelIdHex() const { return m_model_id_hex; }

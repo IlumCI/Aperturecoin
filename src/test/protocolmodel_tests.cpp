@@ -179,6 +179,82 @@ BOOST_AUTO_TEST_CASE(backward_needs_the_decoder_profile)
     BOOST_CHECK(!error.empty());
 }
 
+BOOST_AUTO_TEST_CASE(round_reexecution)
+{
+    // A round's re-execution (doc/research-market.md, "The round's own
+    // determinism"): the committee re-runs the round and compares the
+    // weights it gets with the ones the submitter claims, so the
+    // re-execution has to be a byte comparison.
+    //
+    // The test runs the round twice, from the same incumbent, and the two
+    // have to agree bit for bit - and the weights have to have moved, or
+    // the round did nothing.
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+    auto model_ptr = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(model_ptr->Load(image, error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(model_ptr), error));
+    BOOST_REQUIRE(model.IsDecoder());
+
+    // A corpus: a few token sequences, in a fixed order.
+    intmodel::Corpus corpus;
+    corpus.sequences = {
+        {5, 6, 7, 8, 9, 10},
+        {11, 12, 13, 14, 15, 16},
+        {17, 18, 19, 20, 21, 22},
+    };
+    BOOST_REQUIRE(corpus.Valid(model.Config().vocab_size));
+
+    intmodel::RoundKnobs knobs;
+    knobs.lr_q16 = 1024;
+    knobs.beta1_q16 = 58982;
+    knobs.beta2_q16 = 58982;
+    knobs.eps_q16 = 1;
+
+    // The weights before the round.
+    std::vector<intmodel::RoundMatrix> before;
+    for (const intmodel::IntModel::Matrix& m : model.Matrices()) {
+        intmodel::RoundMatrix rm;
+        rm.name = m.name;
+        rm.rows = m.rows;
+        rm.cols = m.cols;
+        rm.exps.resize(m.rows);
+        for (uint32_t o = 0; o < m.rows; ++o) rm.exps[o] = m.scale[o];
+        rm.q.assign(m.w, m.w + static_cast<size_t>(m.rows) * m.cols);
+        before.push_back(std::move(rm));
+    }
+    BOOST_REQUIRE(!before.empty());
+
+    std::vector<intmodel::RoundMatrix> after;
+    BOOST_REQUIRE(intmodel::RunRound(model, corpus, knobs, 2, after, error));
+    BOOST_REQUIRE(!after.empty());
+    BOOST_REQUIRE(before.size() == after.size());
+
+    // The weights moved.
+    bool moved = false;
+    for (size_t i = 0; i < after.size(); ++i) {
+        BOOST_REQUIRE(after[i].name == before[i].name);
+        for (size_t k = 0; k < after[i].q.size(); ++k) {
+            if (after[i].q[k] != before[i].q[k]) moved = true;
+        }
+    }
+    BOOST_CHECK(moved);
+
+    // The result's hash: the same on a second run from the same incumbent.
+    const std::vector<unsigned char> root = intmodel::HashRoundWeights(model.Config().profile, after);
+
+    const std::vector<unsigned char> image2 = intmodel::BuildTinyDecoderModel(1);
+    auto model2_ptr = std::make_unique<apm::Model>();
+    BOOST_REQUIRE(model2_ptr->Load(image2, error));
+    intmodel::IntModel model2;
+    BOOST_REQUIRE(model2.Init(std::move(model2_ptr), error));
+    std::vector<intmodel::RoundMatrix> after2;
+    BOOST_REQUIRE(intmodel::RunRound(model2, corpus, knobs, 2, after2, error));
+    const std::vector<unsigned char> root2 = intmodel::HashRoundWeights(model2.Config().profile, after2);
+    BOOST_CHECK(root == root2);
+}
+
 BOOST_AUTO_TEST_CASE(optimizer_representation_invariant)
 {
     // The optimizer's update must not depend on how the row's values are

@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include <model/intmodel.h>
+
 /**
  * A research round's inputs (doc/research-market.md, "The round's own
  * determinism").
@@ -178,6 +180,31 @@ std::vector<RoundCommit> FindCommits(const std::vector<std::vector<unsigned char
  */
 std::vector<unsigned char> ResultCommitment(const std::vector<unsigned char>& inputs_commitment,
                                             const std::vector<unsigned char>& result_root);
+
+/**
+ * A round's re-execution: the matrices the round trained.
+ *
+ * The committee does not trust the submitter's numbers, so it re-executes
+ * the round and compares the weights it gets with the ones the submitter
+ * claims. For that comparison to be a byte comparison, the round's steps
+ * have to be pinned, and they are:
+ *
+ * - a step is the corpus's sequences in the corpus's order, one optimizer
+ *   step per sequence: the sequence's forward and backward pass give the
+ *   gradient, and the gradient gives one optimizer step;
+ * - a round runs `repetitions` passes over the corpus;
+ * - the optimizer's state is the round's, from the first step.
+ *
+ * The corpus's order is pinned by the corpus's commitment, so the seed is
+ * not needed for the round's own arithmetic: it is the committee's.
+ *
+ * The model is trained in place: the trained weights are put back into it,
+ * so the next step sees them. The model's hashes are of the image as it was
+ * loaded and are stale afterwards; the round's result is hashed over the
+ * trained matrices themselves.
+ */
+bool RunRound(IntModel& model, const Corpus& corpus, const RoundKnobs& knobs, uint32_t repetitions,
+              std::vector<RoundMatrix>& out, std::string& error);
 
 } // namespace intmodel
 

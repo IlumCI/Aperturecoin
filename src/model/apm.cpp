@@ -148,4 +148,11 @@ const Tensor* Model::Get(const std::string& name) const
     return it == m_tensors.end() ? nullptr : &it->second;
 }
 
+unsigned char* Model::MutableData(const Tensor& t)
+{
+    if (!t.data || t.nbytes == 0) return nullptr;
+    if (t.data < m_bytes.data() || t.data + t.nbytes > m_bytes.data() + m_bytes.size()) return nullptr;
+    return m_bytes.data() + (t.data - m_bytes.data());
+}
+
 } // namespace apm
