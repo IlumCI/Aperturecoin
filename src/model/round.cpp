@@ -86,15 +86,109 @@ std::vector<unsigned char> Corpus::Encode() const
     return out;
 }
 
-std::vector<unsigned char> Corpus::Commitment() const
+namespace {
+
+const char* const CORPUS_LEAF_TAG = "ApertureCorpusLeaf/v1";
+const char* const CORPUS_NODE_TAG = "ApertureCorpusNode/v1";
+
+/** The leaf hash of one sequence: the tag, the length and the token ids. */
+std::vector<unsigned char> CorpusLeafHash(const std::vector<uint32_t>& sequence)
 {
-    const std::vector<unsigned char> bytes = Encode();
     blake3_hasher h;
     blake3_hasher_init(&h);
-    blake3_hasher_update(&h, bytes.data(), bytes.size());
+    blake3_hasher_update(&h, CORPUS_LEAF_TAG, std::char_traits<char>::length(CORPUS_LEAF_TAG));
+    unsigned char b[4];
+    WriteLE32(b, static_cast<uint32_t>(sequence.size()));
+    blake3_hasher_update(&h, b, 4);
+    for (uint32_t id : sequence) {
+        WriteLE32(b, id);
+        blake3_hasher_update(&h, b, 4);
+    }
     unsigned char out[32];
     blake3_hasher_finalize(&h, out, 32);
     return std::vector<unsigned char>(out, out + 32);
+}
+
+/** The hash of a pair of nodes. */
+std::vector<unsigned char> CorpusNodeHash(const std::vector<unsigned char>& left,
+                                          const std::vector<unsigned char>& right)
+{
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, CORPUS_NODE_TAG, std::char_traits<char>::length(CORPUS_NODE_TAG));
+    blake3_hasher_update(&h, left.data(), left.size());
+    blake3_hasher_update(&h, right.data(), right.size());
+    unsigned char out[32];
+    blake3_hasher_finalize(&h, out, 32);
+    return std::vector<unsigned char>(out, out + 32);
+}
+
+/** The leaves of the corpus's tree, padded to a power of two with zeroes. */
+std::vector<std::vector<unsigned char>> CorpusLeaves(const Corpus& corpus)
+{
+    std::vector<std::vector<unsigned char>> leaves;
+    leaves.reserve(corpus.sequences.size());
+    for (const std::vector<uint32_t>& s : corpus.sequences) leaves.push_back(CorpusLeafHash(s));
+    size_t size = 1;
+    while (size < leaves.size()) size <<= 1;
+    leaves.resize(size, std::vector<unsigned char>(32, 0));
+    return leaves;
+}
+
+} // namespace
+
+std::vector<unsigned char> Corpus::Commitment() const
+{
+    std::vector<std::vector<unsigned char>> level = CorpusLeaves(*this);
+    if (level.empty()) return std::vector<unsigned char>(32, 0);
+    while (level.size() > 1) {
+        std::vector<std::vector<unsigned char>> next;
+        next.reserve(level.size() / 2);
+        for (size_t i = 0; i < level.size(); i += 2) {
+            next.push_back(CorpusNodeHash(level[i], level[i + 1]));
+        }
+        level = std::move(next);
+    }
+    return level[0];
+}
+
+std::vector<std::vector<unsigned char>> Corpus::Proof(size_t index) const
+{
+    std::vector<std::vector<unsigned char>> proof;
+    std::vector<std::vector<unsigned char>> level = CorpusLeaves(*this);
+    if (index >= sequences.size()) return proof;
+    size_t pos = index;
+    while (level.size() > 1) {
+        const size_t parent = pos / 2;
+        const size_t sibling = (pos % 2 == 0) ? (parent * 2 + 1) : (parent * 2);
+        proof.push_back(level[sibling]);
+        std::vector<std::vector<unsigned char>> next;
+        next.reserve(level.size() / 2);
+        for (size_t i = 0; i < level.size(); i += 2) {
+            next.push_back(CorpusNodeHash(level[i], level[i + 1]));
+        }
+        level = std::move(next);
+        pos = parent;
+    }
+    return proof;
+}
+
+bool Corpus::Verify(const std::vector<unsigned char>& root, size_t index,
+                    const std::vector<uint32_t>& sequence,
+                    const std::vector<std::vector<unsigned char>>& proof)
+{
+    if (root.size() != 32) return false;
+    for (const std::vector<unsigned char>& s : proof) {
+        if (s.size() != 32) return false;
+    }
+    // The shape of the tree follows from the index and the proof's length:
+    // the leaf sits on the left of its pair when its bit is clear.
+    std::vector<unsigned char> node = CorpusLeafHash(sequence);
+    for (size_t level = 0; level < proof.size(); ++level) {
+        const bool left = ((index >> level) & 1) == 0;
+        node = left ? CorpusNodeHash(node, proof[level]) : CorpusNodeHash(proof[level], node);
+    }
+    return node == root;
 }
 
 bool Corpus::Decode(const std::vector<unsigned char>& encoding, Corpus& out)

@@ -103,7 +103,7 @@ class RoundResultTest(unittest.TestCase):
 
 # The corpus: three sequences of token ids.
 CORPUS_SEQUENCES = [[1, 2, 3], [4, 5], [6, 7, 8, 9]]
-GOLDEN_CORPUS_COMMITMENT = "056bd9064954e68dd107afe418d9db2695032e9f5894ad9c3ede8d3833de0a3c"
+GOLDEN_CORPUS_COMMITMENT = "127bbbec1b572e3efe6b30ea35a364617b576705beb5d80e7b2a7a127ce3236f"
 
 
 class CorpusTest(unittest.TestCase):
@@ -114,6 +114,26 @@ class CorpusTest(unittest.TestCase):
         """Every field is fixed width, so the encoding's length is fixed."""
         enc = Corpus(CORPUS_SEQUENCES).encode()
         self.assertEqual(len(enc), 17 + 4 + sum(4 + 4 * len(s) for s in CORPUS_SEQUENCES))
+
+    def test_membership_proofs(self):
+        """A sequence is in the corpus, and the proof says so.
+
+        The block has to carry the batch it trains on, so a node has to be
+        able to check that the batch is in the corpus without downloading
+        the corpus. That is what the Merkle root is for.
+        """
+        c = Corpus(CORPUS_SEQUENCES)
+        root = c.commitment()
+        for i, seq in enumerate(CORPUS_SEQUENCES):
+            proof = c.proof(i)
+            self.assertTrue(Corpus.verify(root, i, seq, proof), "sequence %d" % i)
+            # A different sequence at the same index does not verify.
+            other = list(seq)
+            other[0] = other[0] + 1
+            self.assertFalse(Corpus.verify(root, i, other, proof))
+            # And the proof of one index does not verify another.
+            if i + 1 < len(CORPUS_SEQUENCES):
+                self.assertFalse(Corpus.verify(root, i + 1, seq, proof))
 
     def test_different_corpus_different_commitment(self):
         other = Corpus([[1, 2, 3], [4, 6], [6, 7, 8, 9]])

@@ -540,7 +540,24 @@ BOOST_AUTO_TEST_CASE(round_corpus_golden)
     BOOST_CHECK(corpus.Valid(257));
     BOOST_CHECK_EQUAL(corpus.Encode().size(), 17U + 4U + (4U + 12U) + (4U + 8U) + (4U + 16U));
     BOOST_CHECK_EQUAL(HexStr(corpus.Commitment()),
-                      "056bd9064954e68dd107afe418d9db2695032e9f5894ad9c3ede8d3833de0a3c");
+                      "127bbbec1b572e3efe6b30ea35a364617b576705beb5d80e7b2a7a127ce3236f");
+
+    // The membership proof: the block has to carry the batch it trains on,
+    // so a node has to be able to check that the batch is in the corpus
+    // without downloading the corpus.
+    const std::vector<unsigned char> root = corpus.Commitment();
+    for (size_t i = 0; i < corpus.sequences.size(); ++i) {
+        const std::vector<std::vector<unsigned char>> proof = corpus.Proof(i);
+        BOOST_CHECK(intmodel::Corpus::Verify(root, i, corpus.sequences[i], proof));
+        // A different sequence at the same index does not verify.
+        std::vector<uint32_t> other = corpus.sequences[i];
+        other[0] += 1;
+        BOOST_CHECK(!intmodel::Corpus::Verify(root, i, other, proof));
+        // And the proof of one index does not verify another.
+        if (i + 1 < corpus.sequences.size()) {
+            BOOST_CHECK(!intmodel::Corpus::Verify(root, i + 1, corpus.sequences[i], proof));
+        }
+    }
 
     // And it reads back as the corpus it was.
     intmodel::Corpus back;

@@ -81,15 +81,42 @@ struct RoundInputs {
  *
  *   "ApertureCorpus/v1" || the count (u32 LE) || for each sequence:
  *   the length (u32 LE) || the token ids (u32 LE each)
+ *
+ * The commitment is the corpus's **Merkle root** over the sequences, not
+ * the hash of the flat encoding, because the proof of work's block has to
+ * carry the batch it trains on and a node has to check that the batch is in
+ * the corpus without downloading the corpus. A flat hash would make every
+ * node download the whole corpus to check one sequence.
+ *
+ * The leaves are the sequences in order, each hashed on its own, and the
+ * tree is padded to a power of two with the zero hash, so the shape of the
+ * tree - and so which side of each pair a leaf sits on - follows from the
+ * leaf's index and the length of the proof.
  */
 struct Corpus {
     std::vector<std::vector<uint32_t>> sequences;
 
-    /** The canonical encoding. */
+    /** The canonical encoding: the flat list of sequences. */
     std::vector<unsigned char> Encode() const;
 
-    /** The commitment: BLAKE3("ApertureCorpus/v1" || the canonical encoding). */
+    /** The commitment: the Merkle root over the sequences. */
     std::vector<unsigned char> Commitment() const;
+
+    /**
+     * The membership proof of one sequence: the sibling hash at each level,
+     * from the leaf's own level upwards.
+     */
+    std::vector<std::vector<unsigned char>> Proof(size_t index) const;
+
+    /**
+     * Whether a sequence is in the corpus, given the root and the proof.
+     *
+     * The index and the proof's length decide the shape of the tree, so a
+     * proof of the wrong length simply does not reproduce the root.
+     */
+    static bool Verify(const std::vector<unsigned char>& root, size_t index,
+                       const std::vector<uint32_t>& sequence,
+                       const std::vector<std::vector<unsigned char>>& proof);
 
     /** Read a canonical encoding. Returns false if it is not one of ours. */
     static bool Decode(const std::vector<unsigned char>& encoding, Corpus& out);

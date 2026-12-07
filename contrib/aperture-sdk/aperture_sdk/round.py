@@ -119,6 +119,42 @@ class RoundInputs:
                     self.repetitions, self.margin_q16))
 
 
+CORPUS_LEAF_TAG = b"ApertureCorpusLeaf/v1"
+CORPUS_NODE_TAG = b"ApertureCorpusNode/v1"
+
+
+def _corpus_leaf(sequence):
+    """The leaf hash of one sequence: the tag, the length and the token ids."""
+    from blake3 import blake3
+    h = blake3()
+    h.update(CORPUS_LEAF_TAG)
+    h.update(struct.pack("<I", len(sequence)))
+    for tid in sequence:
+        h.update(struct.pack("<I", int(tid)))
+    return h.digest()
+
+
+def _corpus_node(left, right):
+    """The hash of a pair of nodes."""
+    from blake3 import blake3
+    h = blake3()
+    h.update(CORPUS_NODE_TAG)
+    h.update(left)
+    h.update(right)
+    return h.digest()
+
+
+def _corpus_root(leaves):
+    """The Merkle root over the leaves."""
+    from blake3 import blake3
+    if not leaves:
+        return bytes(32)
+    level = list(leaves)
+    while len(level) > 1:
+        level = [_corpus_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
+    return level[0]
+
+
 class Corpus:
     """A round's corpus: the sequences the round trains on.
 
@@ -145,9 +181,51 @@ class Corpus:
         return bytes(out)
 
     def commitment(self):
-        """The commitment: BLAKE3 of the canonical encoding."""
-        from blake3 import blake3
-        return blake3(self.encode()).digest()
+        """The commitment: the Merkle root over the sequences.
+
+        The tree is padded to a power of two with the zero hash, so the
+        shape of the tree - and so which side of each pair a leaf sits on -
+        follows from the leaf's index and the length of the proof.
+        """
+        return _corpus_root(self._leaves())
+
+    def _leaves(self):
+        """The leaves of the corpus's tree: one per sequence, padded."""
+        leaves = [_corpus_leaf(s) for s in self.sequences]
+        size = 1
+        while size < len(leaves):
+            size <<= 1
+        leaves.extend([bytes(32)] * (size - len(leaves)))
+        return leaves
+
+    def proof(self, index):
+        """The membership proof of one sequence: the sibling hash at each
+        level, from the leaf's own level upwards."""
+        if index >= len(self.sequences):
+            return []
+        level = self._leaves()
+        pos = index
+        proof = []
+        while len(level) > 1:
+            parent = pos // 2
+            sibling = parent * 2 + 1 if pos % 2 == 0 else parent * 2
+            proof.append(level[sibling])
+            level = [_corpus_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
+            pos = parent
+        return proof
+
+    @staticmethod
+    def verify(root, index, sequence, proof):
+        """Whether a sequence is in the corpus, given the root and the proof."""
+        if len(root) != 32:
+            return False
+        if any(len(p) != 32 for p in proof):
+            return False
+        node = _corpus_leaf(sequence)
+        for level, sibling in enumerate(proof):
+            left = (index >> level) & 1 == 0
+            node = _corpus_node(node, sibling) if left else _corpus_node(sibling, node)
+        return node == root
 
     def __eq__(self, other):
         return isinstance(other, Corpus) and self.encode() == other.encode()

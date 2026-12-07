@@ -30,13 +30,13 @@ they are answered per prompt set, in the table below.
 The corpus is pinned by its commitment. The canonical encoding is in
 `src/model/round.cpp` (`Corpus::Encode`): a list of token sequences with
 every field fixed width, so it has exactly one reading. The commitment is
-BLAKE3 over that encoding, which begins with the tag `ApertureCorpus/v1` -
-so the tag is part of what is hashed, and two encodings of the same corpus
-cannot be confused for one another. A round commits the corpus's root, so
-a verifier fetches the corpus by that root, checks the hash, and trains on
-what it fetched. The corpus is off chain: it is large, it is content
-addressed, and pinning its root is what makes it verifiable without
-pinning it.
+the **Merkle root** over the sequences rather than the hash of the flat
+list, because the proof of work's block carries the batch it trains on and a
+node has to check that the batch is in the corpus without downloading the
+corpus. A round commits the corpus's root, so a verifier fetches the corpus
+by that root, checks the hash, and trains on what it fetched. The corpus is
+off chain: it is large, it is content addressed, and pinning its root is
+what makes it verifiable without pinning it.
 
 The licence review
 ------------------

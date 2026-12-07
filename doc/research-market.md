@@ -158,6 +158,21 @@ submit_deadline | reveal_deadline | heldout_rule | record_ref | payout_rule
    hash. The corpus's own canonical encoding is fixed width throughout - the
    count, then each sequence's length, then its token ids - so the encoding
    has exactly one reading.
+
+   **The commitment is a Merkle root, not the hash of the flat list.** The
+   proof of work's block has to carry the batch it trains on, and a node has
+   to check that the batch is in the corpus. With a flat hash, checking one
+   sequence means downloading the whole corpus; with a Merkle root over the
+   sequences, the block carries the sequence and its membership proof, and
+   the node checks the proof against the root the spec commits to. The tree
+   is padded to a power of two with the zero hash, so its shape - and so
+   which side of each pair a leaf sits on - follows from the leaf's index and
+   the length of the proof, and a proof of the wrong length simply does not
+   reproduce the root.
+
+   The same machinery serves the committee's sampled re-execution: it can
+   re-execute a random subset of the corpus's sequences with their proofs,
+   rather than the whole corpus.
 2. **Reveal.** Before `reveal_deadline` the submitter publishes the bundle and
    the salt. A bundle contains the code, its config, the process trace and a
    license. Unrevealed bundles are dropped.
