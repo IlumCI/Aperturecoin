@@ -1,12 +1,12 @@
 The v3 protocol model: the decoder-only profile
 ================================================
 
-Status: **the forward pass and the backward pass are implemented; the
-optimizer is specified but not implemented.** The two implementations - the
-C++ in `src/model/intmodel.cpp` and the Python in `contrib/aperture-model/` -
-agree bit for bit on the golden vectors, forwards and backwards. Nothing in
-this document changes the chain's rules yet; `doc/pouw-v3.md` says when the
-switch happens.
+Status: **the forward pass, the backward pass and the fixed-point
+optimizer are implemented.** The two implementations - the C++ in
+`src/model/intmodel.cpp` and the Python in `contrib/aperture-model/` -
+agree bit for bit on the golden vectors, forwards, backwards and
+optimizer. Nothing in this document changes the chain's rules yet;
+`doc/pouw-v3.md` says when the switch happens.
 
 The normative implementation is the C++ in `src/model/intmodel.cpp`, and the
 Python in `contrib/aperture-model/` is an independent second implementation
@@ -434,9 +434,9 @@ Implementation status
 | v3 `.apm` arch and header fields | implemented |
 | v3 decoder forward pass | implemented, Python and C++, bit-exact |
 | v3 backward pass | implemented, Python and C++, bit-exact |
-| v3 fixed-point optimizer | specified here, not implemented |
-| v3 golden vectors | written: the forward's, and the backward's |
-| Cross-hardware equality test | not written |
+| v3 fixed-point optimizer | implemented, Python and C++, bit-exact |
+| v3 golden vectors | written: the forward's, the backward's and the optimizer's |
+| Cross-hardware equality test | written, and run on the GPU: the forward pass |
 | Consensus wiring | `doc/pouw-v3.md` |
 
 The backward pass's golden vectors are the gradients of the next-token

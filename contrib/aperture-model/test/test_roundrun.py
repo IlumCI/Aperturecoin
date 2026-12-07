@@ -53,6 +53,37 @@ def build():
     return qwen3.IntModel(path)
 
 
+def margin(model, sequences):
+    """The mean gap between the best logit and the target's, over the corpus.
+
+    The logits are Q16, so the gap is in Q16 too. It is a proxy for the
+    loss - the smaller it is, the better the model predicts the corpus.
+    """
+    import numpy as np
+    from aperture_model import intops as I
+    c = model.c
+    total = 0.0
+    count = 0
+    for seq in sequences:
+        ids = [int(t) for t in seq]
+        T = len(ids)
+        P = T - 1
+        ids_f = np.asarray(ids[:P])
+        eq = model.t["embed.q"][ids_f].astype(np.int64)
+        es = np.asarray(model.t["embed.s"][ids_f], dtype=np.int64)
+        x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+        for i in range(c["num_hidden_layers"]):
+            x, _ = model._layer_fwd(x, i)
+        hn, _ = I.rmsnorm_fwd(x, model.t["norm"])
+        q, m = I.quantize_groups(hn, per_tensor=model.exponent_scales)
+        wq, ws = model.head_weights()
+        logits = I.weight_matmul(q, m, wq, ws)
+        for t in range(P):
+            row = logits[t]
+            total += float(np.max(row)) - float(row[ids[t + 1]])
+            count += 1
+    return total / max(count, 1)
+
 class RoundRunTest(unittest.TestCase):
     def test_matches_the_cpp(self):
         """The two implementations reach the same weights."""
@@ -70,6 +101,20 @@ class RoundRunTest(unittest.TestCase):
             self.assertEqual(an, bn)
             self.assertEqual(list(ae), list(be))
             self.assertEqual(list(aq), list(bq))
+
+    def test_the_loss_goes_down(self):
+        """The round has to make the model better, not just different.
+
+        The margin is the gap between the best logit and the target's, over
+        the corpus's positions: the smaller it is, the better the model
+        predicts the corpus. The round's whole point is that it improves
+        the model, and this is the check that it does.
+        """
+        model = build()
+        before = margin(model, SEQUENCES)
+        run_round(model, SEQUENCES, LR_Q16, BETA1_Q16, BETA2_Q16, EPS_Q16, REPETITIONS)
+        after = margin(model, SEQUENCES)
+        self.assertLess(after, before, "the round did not improve the model")
 
     def test_the_weights_move(self):
         """The round trains something."""
