@@ -1,9 +1,14 @@
 ApertureMatMul v3: proof of useful work by model training (specification draft)
 ================================================================================
 
-Status: **specification draft.** Nothing in this document is implemented. v2
-(`doc/pouw-v2.md`) remains the implemented proof of work and is superseded only
-when v3 activates at a height announced in a release.
+Status: **the proof of work is implemented; the round's activation is not.**
+The consensus half of this document - the spec, the batch, the recomputed
+panel and the ticket over it - is in the tree and regtest-verified
+(`src/model/powv3*.{h,cpp}`, `test/functional/feature_pouw_v3.py`). What
+is not yet implemented is the chain's record of accepted rounds and the
+activation rule that turns a round's result into the next epoch's incumbent.
+v2 (`doc/pouw-v2.md`) remains the implemented proof of work and is superseded
+only when v3 activates at a height announced in a release.
 
 This document replaces the useful-work story of v2. v2 mined by running an
 embedding model over paid embedding requests; v3 replaces that with **training
@@ -66,46 +71,65 @@ decision, and it is why provenance is not needed: **a proposal is paid for
 because it measurably improved the record, not because of where it came
 from.**
 
-A correction, because an earlier draft of this document got it wrong
-------------------------------------------------------------------------
+How v3 closes the gap the earlier draft left open
+--------------------------------------------------
 
-An earlier draft claimed that "the miner's forward pass is simultaneously the
-training computation and the proof-of-work ticket source", and that "a miner
-cannot mine without doing the training". **That claim was false and is
-withdrawn.** The reason is specific, and it is the same weakness the
-Komargodski-Weinstein construction itself has:
+An earlier draft of this document claimed that "the miner's forward pass is
+simultaneously the training computation and the proof-of-work ticket source",
+and that "a miner cannot mine without doing the training", and then withdrew
+the claim: the activation panel is supplied by the miner, and KW's hardness
+holds for *any* left-hand matrix, so a miner could present a fabricated
+panel and still produce a valid ticket.
 
-- The activation panel is supplied by the miner and is **not authenticated at
-  the consensus layer**. v2 says so explicitly: *"The activation panel is not
-  authenticated by the header. It does not need to be for proof-of-work
-  security, because KW hardness holds for any A."* KW's hardness holds for
-  *any* left-hand matrix, which is exactly why a miner can present a
-  fabricated panel and still produce a valid ticket.
-- So a miner can mine on a panel it never computed, and never run the forward
-  pass at all. The energy is real; the work is not the training.
+**That withdrawal was itself wrong, and the mistake was in the reasoning
+rather than in the claim.** The panel was unauthenticated because nothing
+*recomputed* it. A panel that is unauthenticated is only a problem if
+consensus has no way to tell the real activation from a fabricated one -
+and consensus can tell, because the real activation is a *function* of the
+pinned model, the pinned corpus and the pinned window.
 
-What survives the correction is stronger and more honest:
+So v3 makes the panel a **derived** quantity:
 
-> **The ticket is a lottery over the pinned model's weight matmuls. The
-> training is a separate activity, verified by committee re-execution, and
-> paid for from the research fund on measured improvement. The chain's claim
-> is not that mining is useful. It is that the chain's model improves,
-> measurably, and that anyone can check the improvement.**
+- The **spec** pins the corpus's root, the model's weights' root, the
+  optimizer's constants and the seed. It is a consensus parameter, so every
+  node computes the same commitment from the same parameters.
+- The **block** carries the **batch**: the corpus sequences the miner
+  computed over, each with its Merkle membership proof against the corpus's
+  root. The batch's window is derived from the **height**, so the miner does
+  not choose the data it computes over - it can only choose the nonce.
+- The node **recomputes the training's forward pass** over that batch and
+  **recomputes the panel** from it, and compares the panel with the one the
+  block carries. A block whose panel is not the model's activation panel is
+  refused.
+
+The consequence is the claim the earlier draft made, and it is now a
+consensus rule rather than an intention:
+
+> **A miner cannot mine without doing the training's forward pass over the
+> epoch's pinned corpus, because the panel it publishes is recomputed from
+> that forward pass.**
+
+A Pearl-style miner can still multiply random matrices, and it can still
+produce a *valid ticket hash* over any panel it likes - the ticket hash is
+over the panel, so a fabricated panel gives a well-formed ticket. What it
+cannot do is produce a block the chain accepts, because the chain does not
+take the panel's word for what the activation was. That is the difference
+between Pearl and this, and it is a difference in what the chain *checks*,
+not in what the miner is asked to do.
 
 In Basu's three-tier vocabulary (`doc/research-findings.md` section 3) the PoW
-of v3 is tier **(b), enabled usefulness**: the protocol permits the work to be
-useful and does not require it. We do not claim tier (a). The chain's *output*
-claim - a measurably improving model - is a separate and stronger claim, and
-it is what the research fund pays for.
+of v3 is tier **(a), enforced usefulness**: the work is required, and its
+usefulness is checked rather than assumed. The chain's *output* claim - a
+measurably improving model - remains a separate and stronger claim, and it
+is what the research fund pays for.
 
 Two design consequences follow, and they are the substance of the rest of this
 document:
 
-- **The epoch's committee re-execution is load-bearing, not decorative.** It
-  is the only thing that establishes that the training happened. The ticket
-  establishes that the block is expensive to produce; the committee
-  establishes that the round was real; the measured score establishes that the
-  round was worth paying for.
+- **The recomputation is load-bearing, not decorative.** The ticket
+  establishes that the block is expensive to produce; the recomputation
+  establishes that the work was the training; the measured score establishes
+  that the round was worth paying for.
 - **The security budget comes from proof of work, not from usefulness.** This
   is not a workaround. The economics literature is clear that the useful part
   of a PoUW design does not contribute to the security budget
@@ -282,10 +306,20 @@ parameter. It contains:
 |---|---|
 | `corpus_root` | The content-addressed root of the pinned training corpus. |
 | `weights_root` | The model the round starts from (the incumbent student). |
-| `knobs` | The typed knob vector, from the on-chain schema (below). |
 | `seed` | The round's seed. |
-| `budget` | The compute budget, in the spec's own unit. |
-| `eval_root` | The pinned held-out evaluation and the grader set. |
+| `corpus_len` | How many sequences the corpus has. |
+| `batch_size` | How many corpus sequences a block's batch has. |
+| `knobs` | The optimizer's constants: the learning rate, the two betas and the epsilon. |
+
+The spec's canonical encoding is fixed width throughout - the three 32-byte
+roots, then the corpus's length (u64), the batch's size (u32) and the four
+optimizer's constants (u64 each) - so the encoding has exactly one reading,
+and the node and the SDK agree on it byte for byte
+(`src/model/powv3.*`, `contrib/aperture-sdk/aperture_sdk/powv3.py`).
+
+The `budget` and `eval_root` fields are not in the encoding yet: the compute
+budget and the held-out evaluation belong to the round's *settlement*, which
+is not implemented. They are listed here because the design calls for them.
 
 Given the spec, the training step is **determined**. The corpus is fixed, the
 starting weights are fixed, the knobs are fixed, the seed is fixed. So the
@@ -299,6 +333,12 @@ activation panel is not consensus-derivable, and the pool had to enforce
 panel equality as a *pool policy* rather than a consensus rule
 (`doc/pouw-v2.md`, "Pooled mining"). In v3 the batch is fixed by the spec
 before any computation happens, so job binding is total by construction.
+
+The batch is fixed *by the height*, not by the miner: the epoch's blocks walk
+the corpus in order, one window per block, and the window wraps at the
+corpus's end. The block carries the window's sequences with their Merkle
+membership proofs, so the node can check that the batch is in the pinned
+corpus without downloading the corpus.
 
 The knobs
 ---------
@@ -383,11 +423,15 @@ distinguishes v3 from every matmul chain that has shipped:
 > **The miner's forward pass is simultaneously the training computation and
 > the proof-of-work ticket source. There is no wasted energy: a miner cannot
 > mine without doing the training, because the tickets are derived from the
-> training's own activations.**
+> training's own activations - and the panel is recomputed, so the miner
+> cannot mine without having done it.**
 
-A Pearl-style miner multiplying random matrices cannot produce a valid ticket
-for this spec, because the panel it would need is not an activation panel of
-this model on this corpus.
+A Pearl-style miner multiplying random matrices can produce a well-formed
+ticket over any panel it likes, and its proof of work will pass. It cannot
+produce a *block the chain accepts*, because the chain recomputes the panel
+from the training's forward pass over the pinned corpus and finds it is not
+the model's. The difference between Pearl and this is a difference in what
+the chain checks.
 
 Forward-only ticketing
 -----------------------
@@ -404,6 +448,11 @@ unauthenticated in consensus. Ticketing gradient matmuls would put an
 unauthenticated operand inside the proof of work, and the fix would be a
 pool-level panel-equality rule, which is a pool trust root — the shape Pearl
 failed in.
+
+The ticketed work is therefore the training's **forward** pass over the
+epoch's batch: the pass the backward pass differentiates. That is the
+training computation the miner's proof of work pays for, and it is the pass
+whose activations the panel is cut from.
 
 **Reason two: the payoff is in the forward pass anyway.** Backward matmuls
 are roughly twice the cost of forward ones, so backward work is about two
@@ -455,12 +504,25 @@ Verification of a header:
 The cost is about 3·r³ MACs, about 83 microseconds on one core in the v2
 reference implementation.
 
-**A note on the panel.** As in v2, the activation panel is not authenticated by
-the header. For proof-of-work security it does not need to be, because KW
-hardness holds for any A. In v3 the panel is *derivable* from the spec, so a
-node that wanted to check it could — but the check is unnecessary, because the
-panel being the genuine activation of this spec on this corpus is a claim
-about the *round*, and the round is judged on its output.
+**A note on the panel.** As in v2, the activation panel is not *carried* as
+proof of anything: the header's panel is the miner's word for what the
+activation was, and KW hardness holds for any A, so the ticket hash over a
+fabricated panel is perfectly well formed.
+
+What is different in v3 is that the panel does not have to be believed. It is
+**recomputed**: the node runs the training's forward pass over the block's
+batch and cuts the panel out of it, and refuses a block whose panel is not
+the model's activation panel for that batch. The header's panel is therefore a
+*claim*, and the claim is checked.
+
+That check has a sharp edge, and the kernel has to agree with it about where
+the activation ends. The kernel pads the rows up to a multiple of the rank,
+so its last tile reaches into the padding, where the activation is zero. A
+panel of zeroes is a panel a miner can produce without running the forward
+pass at all, so the v3 kernel sets a flag that keeps the search inside the
+activation's real rows, and the panel check refuses a tile outside them.
+Without that flag the two would disagree about which tiles exist, and the
+disagreement would be exploitable.
 
 Determinism requirements
 ------------------------
@@ -547,7 +609,7 @@ Three tiers, at deliberately different costs.
 
 | Tier | Who | Cost | Checks |
 |---|---|---|---|
-| Per block | every node | about 83 microseconds per ticket | ticket validity against the local weights, `spec_root` matches the active spec, the panel's shape is in range |
+| Per block | every node | one training forward pass over the batch, plus about 83 microseconds per ticket | ticket validity against the local weights, `spec_root` matches the active spec, the batch is in the pinned corpus and in the height's window, and the panel is the model's activation panel for that batch |
 | Per round | committee | GPU-hours | re-execution of the round's steps, and reproduction of the candidate's weights |
 | Value | committee plus the pinned held-out eval | GPU-hours | the measured improvement and the compliance gate |
 
@@ -559,11 +621,13 @@ cannot reproduce a sampled step reports the divergence, and the round is
 rejected. The candidate's final weights are re-derived from the incumbent
 through the sampled steps and the receipt.
 
-Consensus never runs an evaluation, and never runs a training step. The
-difference between "the computation was correct" and "the computation was
-useful" is drawn at the same place `doc/research-market.md` draws it: the
-first is consensus-checkable, the second rests on a committee and a dispute
-game. That is a trust assumption, and it is stated as one.
+Consensus runs the training's *forward* pass - it has to, to recompute the
+panel - but it never runs an evaluation, and it never judges whether the
+round was worth paying for. The difference between "the computation was
+correct" and "the computation was useful" is drawn at the same place
+`doc/research-market.md` draws it: the first is consensus-checkable, the
+second rests on a committee and a dispute game. That is a trust assumption,
+and it is stated as one.
 
 Fraud proofs
 ------------
@@ -596,10 +660,12 @@ This chain makes one claim about its proof of work, and it is narrow:
 
 > **Every ticket is a product of the pinned model's weight matmul with the
 > pinned corpus's activations, for a spec that was fixed before the block was
-> mined.**
+> mined - and the panel the ticket is over is recomputed from those
+> activations, so a ticket over anything else is not a valid block.**
 
-That is a claim about *provenance*, enforced by commitment, and it is checkable
-by anyone who reads the spec and the weights.
+That is a claim about *provenance*, enforced by commitment and checked by
+recomputation, and it is checkable by anyone who reads the spec, the weights
+and the corpus.
 
 The chain does **not** claim that the resulting model is good, that the round
 was well-chosen, or that the training was efficient. Those are questions the
@@ -615,10 +681,12 @@ Useful-share accounting
 -----------------------
 
 The useful share is the fraction of the miner's work that was spent on the
-spec's forward pass, which is all of it, by construction. That makes the
-metric uninformative, which is the honest outcome: under v3 the useful share
-is not a measure of value, it is a measure of whether the miner followed the
-spec.
+spec's forward pass, which is all of it, by construction - and it is not a
+claim, it is a *consequence*: the chain recomputes the panel, so a miner
+whose work was not the spec's forward pass cannot produce a valid block at
+all. The metric is therefore uninformative as a *measure*, and that is the
+honest outcome: under v3 the useful share is not a measure of value, it is a
+measure of whether the miner followed the spec.
 
 The number that carries information is the **improvement rate**: the fraction
 of rounds whose candidate was promoted, and the score delta per promoted round.
@@ -635,19 +703,49 @@ measured score is the check on that, and it is the number to publish.
 Implementation status
 ---------------------
 
-**Not implemented.** This document describes work that has not started.
+**The proof of work is implemented; the round's activation is not.**
 
-- `src/crypto/matmulpow_v3.*`: the ticket derivation over a training step's
-  forward matmuls. The KW machinery in `src/crypto/matmulpow_v2.*` is
-  reusable; the seed derivation, the header extension and the op indexing
-  over a training step are new.
-- `src/model/intmodel.*`: a backward pass and a fixed-point optimizer in the
-  integer profile, with Python parity in `contrib/aperture-model/`.
-- `src/model/spec.*`: the spec type, the content-addressed corpus and eval
-  roots, and the knob schema as a consensus parameter.
-- Consensus: `spec_root` in the header, the activation-height schedule for
-  `weights_root`, the round's receipts, the committee re-execution path, and
-  the re-pointed fraud proof.
+Implemented:
+
+- `src/model/powv3.*`: the spec, the batch and the panel. The spec's
+  canonical encoding and its commitment, the batch's encoding with the
+  corpus's Merkle membership proofs, and the panel cut out of the training's
+  forward pass. The node and the SDK agree on them byte for byte
+  (`contrib/aperture-sdk/aperture_sdk/powv3.py`).
+- `src/model/powv3block.*`: the block's body - the batch in one coinbase
+  output - and the validator's checks: the batch is in the pinned corpus, in
+  the window the height gives, and the panel is the model's activation panel
+  for that batch.
+- `src/model/powv3mine.*`: the miner's flow. The batch comes from the epoch's
+  corpus, the training's forward pass runs over it, and the ticket is one of
+  the weight matmuls in that pass.
+- `src/model/roundmodel.*` and `src/model/corpusstore.*`: the round's model
+  and the epoch's corpus, loaded at startup and checked against the chain's
+  commitments.
+- Consensus: `spec_root` in the header, the header's v3 extension, the
+  version-bit rule that replaces v2 at the activation height, and the panel's
+  recomputation. The v3 seed has its own tag, so the two proofs do not share
+  a seed stream.
+- `src/model/intmodel.*`: the training's forward pass (`TrainingTrace`), which
+  is the pass the panel comes from, with Python parity in
+  `contrib/aperture-model/`.
+- Tests: the spec, the batch and the panel have golden values in
+  `protocolmodel_tests`; the kernel's `exact_rows` flag is tested; and
+  `test/functional/feature_pouw_v3.py` mines v3 blocks on regtest, checks
+  that the Python and the C++ compute the same ticket hash over the real
+  panel, and checks that a block with a **fabricated** panel is refused -
+  which is the anti-Pearl check.
+
+Not implemented:
+
+- The chain's **record of accepted rounds** and the activation rule that
+  turns a round's result into the next epoch's incumbent. The commit marker
+  is parsed (`intmodel::FindCommits`) and nothing consumes it yet.
+- The committee re-execution path and the re-pointed fraud proof.
+- The activation-height schedule for `weights_root`, beyond the epoch's first
+  one.
+- `src/model/spec.*`: the knob schema as a consensus parameter, and the
+  content-addressed eval root.
 - `doc/protocol-model-v3.md`: the dense-code profile, the backward and
   optimizer arithmetic, and the determinism rules.
 
@@ -671,15 +769,18 @@ Implementation plan
    structure: one nonce runs entirely on the device, and every ticket is
    bit-identical to the CPU reference.
 4. **The spec type and the knob schema**, as consensus parameters, with the
-   content-addressed corpus and eval roots.
+   content-addressed corpus and eval roots. **The spec and the corpus are
+   done**; the knob schema and the eval root are not.
 5. **Consensus wiring**: `spec_root`, the header extension, the round's
-   receipt in the coinbase, the activation schedule.
+   receipt in the coinbase, the activation schedule. **The header and the
+   batch are done**; the receipt and the schedule are not.
 6. **The committee path**: sampling, re-execution, and the activation
    decision, reusing the research market's committee, registry and dispute
    machinery.
 7. **Tests**: ticket vectors; header sync with panels; rejection of a panel
    from the wrong spec; a round re-executed by a second node to identical
-   weights; a rejected round; an activation and a rollback.
+   weights; a rejected round; an activation and a rollback. **The first two
+   are done**; the rest are not.
 
 Open items
 ----------
