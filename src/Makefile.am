@@ -164,6 +164,7 @@ BITCOIN_CORE_H = \
   model/powv3mine.h \
   model/round.h \
   research/attestation.h \
+  research/settlement.h \
   model/roundmodel.h \
   net.h \
   net_permissions.h \
@@ -511,6 +512,7 @@ libbitcoin_common_a_SOURCES = \
   model/powv3mine.cpp \
   model/round.cpp \
   research/attestation.cpp \
+  research/settlement.cpp \
   model/roundmodel.cpp \
   base58.cpp \
   bech32.cpp \

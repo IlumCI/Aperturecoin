@@ -248,6 +248,7 @@ BITCOIN_TESTS =\
   test/matmulpow_ticket_kernel_tests.cpp \
   test/modelprofile_tests.cpp \
   test/research_attestation_tests.cpp \
+  test/research_settlement_tests.cpp \
   test/token_tests.cpp \
   test/merkle_tests.cpp \
   test/merkleblock_tests.cpp \

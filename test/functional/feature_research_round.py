@@ -23,6 +23,7 @@ from decimal import Decimal
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
 from aperture_sdk.round import (  # noqa: E402
     Attestation, RoundCommit, RoundInputs, commit_transaction, find_commits,
+    parse_settlement, settlement_script,
 )
 
 from test_framework.key import ECKey, generate_privkey  # noqa: E402
@@ -61,6 +62,19 @@ class ResearchRoundTest(BitcoinTestFramework):
                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
         assert_equal(att.commitment().hex(),
                      "e877d821e83b9fa277054d0f4d22c5f0d5f921abc9e66dfc0f851562bb0c7724")
+        self.log.info("The settlement's marker is the node's")
+        script = settlement_script(3, att)
+        assert_equal(script.hex(),
+                     "6a044150535304030000004c6641706572747572654174746573746174696f6e2f7631"
+                     "0700000000000000"
+                     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                     "eb32a4f8ffffffff"
+                     "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+        family, parsed = parse_settlement(script)
+        assert_equal(family, 3)
+        assert_equal(parsed.encode(), att.encode())
+        # A trailing byte is a second reading, so it is refused.
+        assert_equal(parse_settlement(script + b"\x00"), None)
 
     def run_test(self):
         self.check_attestation()

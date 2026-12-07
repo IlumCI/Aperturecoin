@@ -1,0 +1,182 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <research/settlement.h>
+
+#include <test/util/setup_common.h>
+#include <util/strencodings.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <algorithm>
+#include <array>
+#include <string>
+#include <vector>
+
+BOOST_FIXTURE_TEST_SUITE(research_settlement_tests, BasicTestingSetup)
+
+namespace {
+
+template <size_t N>
+std::array<unsigned char, N> Fixed(const std::string& hex)
+{
+    const std::vector<unsigned char> bytes = ParseHex(hex);
+    BOOST_REQUIRE_EQUAL(bytes.size(), N);
+    std::array<unsigned char, N> out;
+    std::copy(bytes.begin(), bytes.end(), out.begin());
+    return out;
+}
+
+/**
+ * The same attestation and the same member the attestation tests pin
+ * (src/test/research_attestation_tests.cpp): round 7, result bytes 0..31,
+ * score -123456789, held-out bytes 32..63, signed by the first member.
+ */
+research::Attestation Example()
+{
+    research::Attestation att;
+    att.round_id = 7;
+    for (size_t i = 0; i < 32; ++i) {
+        att.result_root.begin()[i] = i;
+        att.heldout_hash.begin()[i] = 32 + i;
+    }
+    att.score_q16 = -123456789;
+    return att;
+}
+
+const char* const MEMBER_KEY = "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f";
+const char* const MEMBER_SIG = "0e43f1b2162d266178810ad2d2fb77525fb20e1703b506add1941aeb4379d66b0e8d9acc6c4447f4ee15a95fa5ac436a978d42bab962ab9d84326b462da90b3d";
+
+research::SignedAttestation Signed()
+{
+    return {Fixed<32>(MEMBER_KEY), Fixed<64>(MEMBER_SIG)};
+}
+
+std::vector<research::MemberKey> Committee()
+{
+    return {Fixed<32>(MEMBER_KEY)};
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(the_marker_is_an_op_return)
+{
+    research::Settlement settlement;
+    settlement.family = 3;
+    settlement.att = Example();
+    const CScript script = research::MakeSettlementScript(settlement);
+    // The first opcode is OP_RETURN and everything after it is a push, so the
+    // output is provably unspendable: the statement cannot be spent back into
+    // the chain's data.
+    BOOST_CHECK_EQUAL(static_cast<int>(*script.begin()), static_cast<int>(OP_RETURN));
+    // The exact bytes, shared with the SDK's twin (aperture_sdk.round):
+    // the two implementations have to agree on what the statement is.
+    BOOST_CHECK_EQUAL(HexStr(script),
+                      "6a044150535304030000004c6641706572747572654174746573746174696f6e2f7631"
+                      "0700000000000000"
+                      "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                      "eb32a4f8ffffffff"
+                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+}
+
+BOOST_AUTO_TEST_CASE(the_marker_round_trips)
+{
+    research::Settlement settlement;
+    settlement.family = 3;
+    settlement.att = Example();
+    research::Settlement parsed;
+    BOOST_REQUIRE(research::ParseSettlementScript(research::MakeSettlementScript(settlement), parsed));
+    BOOST_CHECK_EQUAL(parsed.family, 3U);
+    BOOST_CHECK_EQUAL(parsed.att.round_id, settlement.att.round_id);
+    BOOST_CHECK(parsed.att.result_root == settlement.att.result_root);
+    BOOST_CHECK_EQUAL(parsed.att.score_q16, settlement.att.score_q16);
+    BOOST_CHECK(parsed.att.heldout_hash == settlement.att.heldout_hash);
+}
+
+BOOST_AUTO_TEST_CASE(a_second_reading_is_refused)
+{
+    research::Settlement settlement;
+    settlement.family = 1;
+    settlement.att = Example();
+    const CScript good = research::MakeSettlementScript(settlement);
+
+    // A trailing push is a second reading of the same statement.
+    CScript trailing = good;
+    trailing << std::vector<unsigned char>{0};
+    research::Settlement out;
+    BOOST_CHECK(!research::ParseSettlementScript(trailing, out));
+
+    // Another tag is not ours.
+    CScript other = CScript() << OP_RETURN << std::vector<unsigned char>{'A', 'P', 'S', 'X'} << std::vector<unsigned char>{1, 2, 3, 4}
+                              << research::Encode(settlement.att);
+    BOOST_CHECK(!research::ParseSettlementScript(other, out));
+
+    // A truncated attestation is refused rather than read short.
+    std::vector<unsigned char> short_att = research::Encode(settlement.att);
+    short_att.pop_back();
+    CScript truncated = CScript() << OP_RETURN << std::vector<unsigned char>{'A', 'P', 'S', 'S'} << std::vector<unsigned char>{1, 2, 3, 4}
+                                  << short_att;
+    BOOST_CHECK(!research::ParseSettlementScript(truncated, out));
+}
+
+BOOST_AUTO_TEST_CASE(beats_record_respects_the_direction_and_the_margin)
+{
+    using research::Metric;
+    research::Record none;
+    BOOST_CHECK(research::BeatsRecord(none, 0, Metric::LOWER_IS_BETTER, 1));
+
+    research::Record record;
+    record.exists = true;
+    record.score_q16 = 1000;
+    // Lower is better: 980 is 20 better, 990 is 10 better, 1000 is not.
+    BOOST_CHECK(research::BeatsRecord(record, 980, Metric::LOWER_IS_BETTER, 20));
+    BOOST_CHECK(!research::BeatsRecord(record, 990, Metric::LOWER_IS_BETTER, 20));
+    BOOST_CHECK(!research::BeatsRecord(record, 1000, Metric::LOWER_IS_BETTER, 1));
+    BOOST_CHECK(!research::BeatsRecord(record, 1100, Metric::LOWER_IS_BETTER, 1));
+    // Higher is better reverses it.
+    BOOST_CHECK(research::BeatsRecord(record, 1020, Metric::HIGHER_IS_BETTER, 20));
+    BOOST_CHECK(!research::BeatsRecord(record, 980, Metric::HIGHER_IS_BETTER, 20));
+    // A margin of zero promotes noise, so it never beats anything.
+    BOOST_CHECK(!research::BeatsRecord(record, 0, Metric::LOWER_IS_BETTER, 0));
+}
+
+BOOST_AUTO_TEST_CASE(the_settlement_composes_the_rules)
+{
+    using research::Metric;
+    research::Settlement settlement;
+    settlement.family = 0;
+    settlement.att = Example();
+    const std::vector<research::MemberKey> committee = Committee();
+    std::string why;
+
+    // The first settlement of a family needs no record, only the committee.
+    research::Record none;
+    BOOST_CHECK(research::CheckSettlement(settlement, {Signed()}, committee, 1, none, Metric::LOWER_IS_BETTER, 1, why));
+
+    // A record that is already better refuses it, before the signatures are looked at.
+    research::Record better;
+    better.exists = true;
+    better.round_id = 6;
+    better.score_q16 = settlement.att.score_q16 - 10;
+    BOOST_CHECK(!research::CheckSettlement(settlement, {Signed()}, committee, 1, better, Metric::LOWER_IS_BETTER, 5, why));
+    BOOST_CHECK_EQUAL(why, "the score does not beat the record by the margin");
+
+    // A round that is not newer is refused.
+    research::Record newer_round;
+    newer_round.exists = true;
+    newer_round.round_id = 7;
+    newer_round.score_q16 = settlement.att.score_q16 + 100;
+    BOOST_CHECK(!research::CheckSettlement(settlement, {Signed()}, committee, 1, newer_round, Metric::LOWER_IS_BETTER, 5, why));
+    BOOST_CHECK_EQUAL(why, "the round is not newer than the record");
+
+    // Without enough signatures the rule refuses, and says why.
+    research::Record beaten;
+    beaten.exists = true;
+    beaten.round_id = 6;
+    beaten.score_q16 = settlement.att.score_q16 + 100;
+    BOOST_CHECK(!research::CheckSettlement(settlement, {}, committee, 1, beaten, Metric::LOWER_IS_BETTER, 5, why));
+    BOOST_CHECK_EQUAL(why, "the committee's threshold is not met");
+}
+
+BOOST_AUTO_TEST_SUITE_END()

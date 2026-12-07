@@ -1,0 +1,90 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <research/settlement.h>
+
+#include <crypto/common.h>
+
+#include <cstring>
+#include <string>
+
+namespace research {
+
+const char* const SETTLEMENT_TAG = "APSS";
+
+CScript MakeSettlementScript(const Settlement& settlement)
+{
+    const std::vector<unsigned char> att = Encode(settlement.att);
+    std::vector<unsigned char> family(4);
+    WriteLE32(family.data(), settlement.family);
+    return CScript() << OP_RETURN << std::vector<unsigned char>(SETTLEMENT_TAG, SETTLEMENT_TAG + std::strlen(SETTLEMENT_TAG))
+                     << family << att;
+}
+
+bool ParseSettlementScript(const CScript& script, Settlement& out)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != std::strlen(SETTLEMENT_TAG) ||
+        std::memcmp(data.data(), SETTLEMENT_TAG, data.size()) != 0) {
+        return false;
+    }
+    if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4 || data.size() != 4) return false;
+    out.family = ReadLE32(data.data());
+    // The attestation is longer than 75 bytes, so it is a PUSHDATA push: the
+    // opcode is the push's form, not its length.
+    if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4) return false;
+    // The attestation's encoding is fixed width, so its length is the reading's shape and a
+    // different length is a different statement, not a different encoding of the same one.
+    const std::vector<unsigned char> canonical = Encode(out.att);
+    if (data.size() != canonical.size()) return false;
+    if (pc != script.end()) return false;
+    // Decode the fixed-width fields from the encoding, and refuse anything whose tag or layout
+    // is not the canonical one: a parser that accepted a second reading would let two nodes
+    // disagree about what was signed.
+    static const char* const TAG = "ApertureAttestation/v1";
+    const size_t tag_len = std::strlen(TAG);
+    if (data.size() != tag_len + 8 + 32 + 8 + 32 || std::memcmp(data.data(), TAG, tag_len) != 0) return false;
+    const unsigned char* p = data.data() + tag_len;
+    out.att.round_id = ReadLE64(p); p += 8;
+    std::copy(p, p + 32, out.att.result_root.begin()); p += 32;
+    out.att.score_q16 = static_cast<int64_t>(ReadLE64(p)); p += 8;
+    std::copy(p, p + 32, out.att.heldout_hash.begin());
+    // The re-encoding is the check that nothing was dropped or reordered.
+    return Encode(out.att) == data;
+}
+
+bool BeatsRecord(const Record& record, int64_t score_q16, Metric metric, int64_t margin_q16)
+{
+    if (!record.exists) return true;
+    if (margin_q16 <= 0) return false;
+    const int64_t improvement = metric == Metric::LOWER_IS_BETTER
+        ? record.score_q16 - score_q16
+        : score_q16 - record.score_q16;
+    return improvement >= margin_q16;
+}
+
+bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
+                     const std::vector<MemberKey>& committee, size_t threshold,
+                     const Record& record, Metric metric, int64_t margin_q16, std::string& why)
+{
+    if (settlement.att.round_id <= record.round_id && record.exists) {
+        why = "the round is not newer than the record";
+        return false;
+    }
+    if (!BeatsRecord(record, settlement.att.score_q16, metric, margin_q16)) {
+        why = "the score does not beat the record by the margin";
+        return false;
+    }
+    if (!CheckThreshold(settlement.att, sigs, committee, threshold)) {
+        why = "the committee's threshold is not met";
+        return false;
+    }
+    why.clear();
+    return true;
+}
+
+} // namespace research

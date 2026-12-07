@@ -318,6 +318,80 @@ class RoundCommit:
             self.round_id, self.inputs_commitment[:8].hex())
 
 
+#: The tag of the settlement's marker.
+SETTLEMENT_TAG = b"APSS"
+
+
+def _push(data):
+    """A script push: the length for a short one, PUSHDATA1 for 76..255."""
+    if len(data) < 0x4c:
+        return bytes([len(data)]) + data
+    assert len(data) <= 0xff
+    return bytes([0x4c, len(data)]) + data
+
+
+def settlement_script(family, attestation):
+    """The settlement's marker: `OP_RETURN "APSS" <family u32 LE> <attestation>`.
+
+    Everything after the OP_RETURN is a push, so the output is provably
+    unspendable and the statement cannot be spent back into the chain's data.
+    The C++ is `research::MakeSettlementScript` (src/research/settlement.cpp).
+    """
+    return (bytes([OP_RETURN]) + _push(SETTLEMENT_TAG)
+            + _push(struct.pack("<I", int(family)))
+            + _push(attestation.encode()))
+
+
+def parse_settlement(script):
+    """Read a settlement marker. Returns (family, Attestation), or None.
+
+    Exactly one reading: the tag, the family, the attestation, and nothing
+    else. A trailing byte is a second reading, so it is refused.
+    """
+    script = bytes(script)
+    if not script or script[0] != OP_RETURN:
+        return None
+    off = 1
+
+    def read_push():
+        nonlocal off
+        if off >= len(script):
+            raise ValueError("truncated")
+        n = script[off]
+        off += 1
+        if n == 0x4c:
+            n = script[off]
+            off += 1
+        elif n > 0x4c:
+            raise ValueError("bad push")
+        data = script[off:off + n]
+        if len(data) != n:
+            raise ValueError("truncated")
+        off += n
+        return data
+
+    try:
+        if read_push() != SETTLEMENT_TAG:
+            return None
+        family = struct.unpack("<I", read_push())[0]
+        raw = read_push()
+    except (ValueError, struct.error):
+        return None
+    if off != len(script) or len(raw) != len(ATTESTATION_TAG) + 8 + HASH_LEN + 8 + HASH_LEN:
+        return None
+    if raw[:len(ATTESTATION_TAG)] != ATTESTATION_TAG:
+        return None
+    p = len(ATTESTATION_TAG)
+    round_id = struct.unpack_from("<Q", raw, p)[0]; p += 8
+    result_root = raw[p:p + HASH_LEN]; p += HASH_LEN
+    score = struct.unpack_from("<q", raw, p)[0]; p += 8
+    heldout = raw[p:p + HASH_LEN]
+    att = Attestation(round_id, result_root, score, heldout)
+    if att.encode() != raw:
+        return None
+    return family, att
+
+
 def find_commits(output_scripts):
     """The round's commits in one transaction.
 
