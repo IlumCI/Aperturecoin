@@ -84,7 +84,18 @@ BOOST_AUTO_TEST_CASE(block_header_pow_hash)
 {
     // BasicTestingSetup selects mainnet parameters (n = 512).
     BOOST_CHECK_EQUAL(matmulpow::GetDefaultDim(), 512U);
-    const auto header_bytes = VectorHeader();
+    auto header_bytes = VectorHeader();
+    // The header's version bits say which extension the header carries, and
+    // the vector's bytes happen to set one of them, so they are cleared: the
+    // test is about the v1 proof-of-work hash, which is the header's 80
+    // bytes.
+    uint32_t version = header_bytes[0] | (header_bytes[1] << 8) | (header_bytes[2] << 16) |
+                       (uint32_t(header_bytes[3]) << 24);
+    version &= ~uint32_t(CBlockHeader::VERSION_POWV2 | CBlockHeader::VERSION_POWV3);
+    header_bytes[0] = version & 0xff;
+    header_bytes[1] = (version >> 8) & 0xff;
+    header_bytes[2] = (version >> 16) & 0xff;
+    header_bytes[3] = (version >> 24) & 0xff;
     CBlockHeader header;
     CDataStream ss(header_bytes, SER_NETWORK, PROTOCOL_VERSION);
     ss >> header;
