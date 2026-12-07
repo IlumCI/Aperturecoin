@@ -275,7 +275,8 @@ Consensus checks only what is cheap and objective:
 - the round exists and its deadlines have passed;
 - the committee membership is recomputed deterministically from the seed and
   the registry snapshot at `reveal_deadline`;
-- the signature threshold is met (BIP340 signatures, batch-verified);
+- the signature threshold is met (BIP340 signatures, one per member; batch
+  verification is an optimization the settlement may take later);
 - payouts follow `payout_rule` given the signed scores and the recorded
   previous record;
 - the per-epoch pool limit is respected;

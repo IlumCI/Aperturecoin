@@ -234,6 +234,52 @@ class Corpus:
         return "Corpus(%d sequences)" % len(self.sequences)
 
 
+#: The tag of a committee attestation's canonical encoding.
+ATTESTATION_TAG = b"ApertureAttestation/v1"
+
+
+class Attestation:
+    """What every committee member signs to settle a round.
+
+    The committee does not settle by trusting the submitter's summary: each
+    sampled evaluator attests to the same small statement - the round, the
+    result it accepted, the score it measured and the held-out set the score
+    was on - and the settlement is valid when enough distinct members have
+    signed it (`doc/autoresearch.md`, `doc/research-market.md`).
+
+    The score is signed, Q16, because a metric can be negative and because a
+    fixed-point value has to survive the encoding exactly. The encoding is
+    fixed width, so it has exactly one reading.
+
+    The C++ is `src/research/attestation.{h,cpp}`, and the two implementations
+    are checked against the same golden bytes.
+    """
+    def __init__(self, round_id, result_root, score_q16, heldout_hash):
+        self.round_id = int(round_id)
+        self.result_root = bytes(result_root)
+        self.score_q16 = int(score_q16)
+        self.heldout_hash = bytes(heldout_hash)
+        if len(self.result_root) != HASH_LEN or len(self.heldout_hash) != HASH_LEN:
+            raise ValueError("the roots must be %d bytes" % HASH_LEN)
+
+    def encode(self):
+        """The canonical encoding: the tag, then every field, fixed width."""
+        return (ATTESTATION_TAG
+                + struct.pack("<Q", self.round_id)
+                + self.result_root
+                + struct.pack("<q", self.score_q16)
+                + self.heldout_hash)
+
+    def commitment(self):
+        """The commitment the members sign: BLAKE3 of the encoding."""
+        from blake3 import blake3
+        return blake3(self.encode()).digest()
+
+    def __repr__(self):
+        return "Attestation(round_id=%d, result_root=%s..., score_q16=%d, heldout_hash=%s...)" % (
+            self.round_id, self.result_root[:8].hex(), self.score_q16, self.heldout_hash[:8].hex())
+
+
 class RoundCommit:
     """A round's commit: what the submitter puts on chain.
 

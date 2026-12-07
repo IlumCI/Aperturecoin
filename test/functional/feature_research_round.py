@@ -22,7 +22,7 @@ from decimal import Decimal
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
 from aperture_sdk.round import (  # noqa: E402
-    RoundCommit, RoundInputs, commit_transaction, find_commits,
+    Attestation, RoundCommit, RoundInputs, commit_transaction, find_commits,
 )
 
 from test_framework.key import ECKey, generate_privkey  # noqa: E402
@@ -46,7 +46,24 @@ class ResearchRoundTest(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
+    def check_attestation(self):
+        # The committee attestation's encoding, against the golden the C++
+        # unit test pins (src/test/research_attestation_tests.cpp): the two
+        # implementations have to agree byte for byte, or two nodes could
+        # disagree about what a member signed.
+        att = Attestation(7, bytes(range(32)), -123456789, bytes(range(32, 64)))
+        self.log.info("The attestation encoding is canonical")
+        assert_equal(att.encode().hex(),
+                     "41706572747572654174746573746174696f6e2f7631"
+                     "0700000000000000"
+                     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                     "eb32a4f8ffffffff"
+                     "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+        assert_equal(att.commitment().hex(),
+                     "e877d821e83b9fa277054d0f4d22c5f0d5f921abc9e66dfc0f851562bb0c7724")
+
     def run_test(self):
+        self.check_attestation()
         self.node = self.nodes[0]
         self.addr = self.node.getnewaddress()
         self.node.generatetoaddress(110, self.addr)
