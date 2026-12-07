@@ -5,6 +5,9 @@ Status: **specification draft.** Nothing in this document is implemented. This
 replaces the previous draft of this file, which specified the same mechanisms
 but funded them from inflation and gated model activation on a human.
 
+The loop's mapping onto the chain, the promotion rule and the build order are
+planned in `doc/autoresearch.md`.
+
 The purpose of this market is narrow and concrete: **pay for measured
 improvement, and pay for nothing else.** A round that does not improve the
 record earns nothing. A round that improves the record by a margin the
