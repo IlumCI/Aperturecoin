@@ -160,6 +160,7 @@ BITCOIN_CORE_H = \
   model/embed.h \
   model/intmodel.h \
   model/optim.h \
+  model/powv3.h \
   model/round.h \
   net.h \
   net_permissions.h \
@@ -503,6 +504,7 @@ libbitcoin_common_a_SOURCES = \
   model/embed.cpp \
   model/intmodel.cpp \
   model/optim.cpp \
+  model/powv3.cpp \
   model/round.cpp \
   base58.cpp \
   bech32.cpp \

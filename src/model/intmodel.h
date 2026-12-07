@@ -209,6 +209,24 @@ public:
     bool Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
                   std::vector<Gradient>& grads, std::string& error) const;
 
+    /**
+     * The training forward pass: every weight matmul's quantized input.
+     *
+     * This is the forward pass the backward pass differentiates, so the
+     * activations are the ones the training used. The forward runs over the
+     * positions that have a target, so the last token of the sequence is a
+     * target and not an input.
+     *
+     * The trace has one entry per weight matmul, in forward order, and the
+     * entry's op is the matmul's index in the model - the index the proof of
+     * work's ticket names. The decoder head is not among them: it is not
+     * ticket-eligible (doc/protocol-model-v3.md).
+     *
+     * The v1 decoder profile only, like the backward pass.
+     */
+    bool TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
+                       std::string& error) const;
+
     /** BLAKE3("ApertureGrad/v1" || rows u32 LE || cols u32 LE || name || exps || q). */
     static StateHash HashGradient(const Gradient& g);
 

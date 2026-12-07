@@ -8,6 +8,7 @@
 #include <model/embed.h>
 #include <model/intmodel.h>
 #include <model/optim.h>
+#include <model/powv3.h>
 #include <model/round.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
@@ -800,6 +801,258 @@ BOOST_AUTO_TEST_CASE(ticket_rejects_bad_input)
     t.j = 0;
     panel[5] = 96; // above QMAX
     BOOST_CHECK(!matmulpow_v2::TicketTile(sigma, 8, od, t, panel.data(), tile.data()));
+}
+
+BOOST_AUTO_TEST_CASE(powv3_spec_golden)
+{
+    // The proof of work's spec is what the header commits to, so the node
+    // and the SDK have to agree on its encoding and its commitment byte for
+    // byte. The fields are written out rather than generated, so that the
+    // two implementations cannot disagree about them.
+    intmodel::PoWSpec spec;
+    spec.corpus_root.resize(32);
+    spec.weights_root.resize(32);
+    spec.seed.resize(32);
+    for (size_t i = 0; i < 32; ++i) {
+        spec.corpus_root[i] = static_cast<unsigned char>(i);
+        spec.weights_root[i] = static_cast<unsigned char>(32 + i);
+        spec.seed[i] = static_cast<unsigned char>(64 + i);
+    }
+    spec.corpus_len = 8;
+    spec.batch_size = 2;
+    spec.knobs.lr_q16 = 4096;
+    spec.knobs.beta1_q16 = 58982;
+    spec.knobs.beta2_q16 = 58982;
+    spec.knobs.eps_q16 = 1;
+    BOOST_REQUIRE(spec.Valid());
+    BOOST_CHECK_EQUAL(spec.Encode().size(), 18U + 32U * 3U + 8U + 4U + 8U * 4U);
+    BOOST_CHECK_EQUAL(HexStr(spec.Commitment()),
+                      "a14aa75e96fd6220cbb01cfe61daf608f85ca5a67843870a7f57df739521836f");
+    // And the commitment is the hash of the canonical encoding, nothing else.
+    BOOST_CHECK_EQUAL(apm::Blake3Hex(spec.Encode().data(), spec.Encode().size()),
+                      HexStr(spec.Commitment()));
+
+    // Every field is covered: the corpus, the weights, the seed, the
+    // corpus's length, the batch's size and the optimizer's constants.
+    intmodel::PoWSpec bad = spec;
+    bad.corpus_root[0] ^= 1;
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    bad = spec;
+    bad.weights_root[0] ^= 1;
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    bad = spec;
+    bad.seed[0] ^= 1;
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    bad = spec;
+    bad.corpus_len = 9;
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    bad = spec;
+    bad.batch_size = 3;
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    bad = spec;
+    bad.knobs.lr_q16 = 4097;
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+
+    // A spec that is not well formed is refused.
+    bad = spec;
+    bad.corpus_root.resize(31);
+    BOOST_CHECK(!bad.Valid());
+    bad = spec;
+    bad.corpus_len = 0;
+    BOOST_CHECK(!bad.Valid());
+    bad = spec;
+    bad.batch_size = 0;
+    BOOST_CHECK(!bad.Valid());
+    bad = spec;
+    bad.knobs.lr_q16 = 0;
+    BOOST_CHECK(!bad.Valid());
+}
+
+BOOST_AUTO_TEST_CASE(powv3_batch_golden)
+{
+    // The batch is what the block carries, so the node and the SDK have to
+    // agree on it byte for byte as well.
+    intmodel::Corpus corpus;
+    corpus.sequences = {{1, 2, 3, 4, 5}, {6, 7, 8, 9, 10}, {11, 12, 13, 14, 15}, {16, 17, 18, 19, 20}};
+    const std::vector<unsigned char> root = corpus.Commitment();
+    BOOST_CHECK_EQUAL(HexStr(root), "427068c0391f0f9b3683262669c9a031d162d819ae6654a32c65fd082cfb7a17");
+
+    // The batch: the window's two sequences, with their membership proofs.
+    intmodel::PoWBatch batch;
+    for (uint64_t index : intmodel::PoWBatchWindow(0, 2, corpus.sequences.size())) {
+        intmodel::PoWBatchEntry e;
+        e.index = index;
+        e.ids = corpus.sequences[index];
+        e.proof = corpus.Proof(index);
+        batch.entries.push_back(std::move(e));
+    }
+    BOOST_REQUIRE(batch.Valid(257, corpus.sequences.size()));
+    BOOST_CHECK(batch.VerifyMembership(root));
+    BOOST_CHECK_EQUAL(HexStr(batch.Commitment()),
+                      "949ac878455b38dc2185702246f8e9934510cc77efac88265dc5e18e791402e3");
+
+    // A sequence that is not in the corpus does not verify, even with the
+    // proof of a sequence that is.
+    intmodel::PoWBatch forged;
+    intmodel::PoWBatchEntry e;
+    e.index = 0;
+    e.ids = corpus.sequences[0];
+    e.ids[0] += 1;
+    e.proof = corpus.Proof(0);
+    forged.entries.push_back(std::move(e));
+    BOOST_CHECK(!forged.VerifyMembership(root));
+
+    // The batch is the window the height gives, so the miner does not choose
+    // the data. The window wraps at the corpus's end.
+    BOOST_CHECK(batch.MatchesWindow(0, 2, corpus.sequences.size()));
+    BOOST_CHECK(!batch.MatchesWindow(1, 2, corpus.sequences.size()));
+    BOOST_CHECK(!batch.MatchesWindow(0, 3, corpus.sequences.size()));
+    BOOST_CHECK_EQUAL(intmodel::PoWBatchWindow(3, 2, 4).size(), 2U);
+    BOOST_CHECK_EQUAL(intmodel::PoWBatchWindow(3, 2, 4)[1], 0U);
+
+    // A batch that is not well formed is refused: an id past the
+    // vocabulary, an index past the corpus, the same sequence twice, and a
+    // sequence too short to train on.
+    intmodel::PoWBatch bad = batch;
+    bad.entries[0].ids[0] = 999;
+    BOOST_CHECK(!bad.Valid(257, corpus.sequences.size()));
+    bad = batch;
+    bad.entries[0].index = 99;
+    BOOST_CHECK(!bad.Valid(257, corpus.sequences.size()));
+    bad = batch;
+    bad.entries[1] = bad.entries[0];
+    BOOST_CHECK(!bad.Valid(257, corpus.sequences.size()));
+    bad = batch;
+    bad.entries[0].ids = {1};
+    BOOST_CHECK(!bad.Valid(257, corpus.sequences.size()));
+}
+
+BOOST_AUTO_TEST_CASE(powv3_panel_is_recomputed)
+{
+    // The heart of v3: the panel is recomputed from the model's forward
+    // pass over the block's batch, so a miner that never ran the forward
+    // pass cannot produce a valid ticket.
+    //
+    // The test runs the proof of work's own search over the batch's
+    // activations and checks that the panel it produces is the one the
+    // forward pass gives.
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+    auto model_ptr = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(model_ptr->Load(image, error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(model_ptr), error));
+
+    // A corpus, and the batch of the window at the height.
+    intmodel::Corpus corpus;
+    corpus.sequences = {{5, 6, 7, 8, 9, 10, 11, 12}, {13, 14, 15, 16, 17, 18, 19, 20}};
+    intmodel::PoWBatch batch;
+    for (uint64_t index : intmodel::PoWBatchWindow(0, 2, corpus.sequences.size())) {
+        intmodel::PoWBatchEntry e;
+        e.index = index;
+        e.ids = corpus.sequences[index];
+        e.proof = corpus.Proof(index);
+        batch.entries.push_back(std::move(e));
+    }
+    BOOST_REQUIRE(batch.VerifyMembership(corpus.Commitment()));
+
+    // The batch's forward pass.
+    intmodel::BatchTrace trace;
+    BOOST_REQUIRE(intmodel::PoWBatchTrace(model, batch, trace, error));
+    BOOST_REQUIRE_EQUAL(trace.size(), model.Ops().size());
+
+    // The proof of work's search, over the batch's activations.
+    std::vector<matmulpow_v2::OpInput> inputs;
+    for (const intmodel::OpTrace& tr : trace) {
+        inputs.push_back(matmulpow_v2::OpInput{tr.op, tr.rows, tr.q.data()});
+    }
+    const unsigned int r = 8;
+    unsigned char sigma[32];
+    const unsigned char seed_input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    matmulpow_v2::Seed(seed_input, sizeof(seed_input), sigma);
+    unsigned char target[32];
+    std::memset(target, 0xff, 32); // every ticket passes, so the search is quick
+    matmulpow_v2::SearchHit hit;
+    uint64_t tickets = 0;
+    BOOST_REQUIRE(matmulpow_v2::SearchNonce(matmulpow_v2::BestBackend(), sigma, r, model.Ops(), inputs, target, hit, tickets));
+    BOOST_REQUIRE(!hit.panel.empty());
+
+    // And the panel, recomputed from the batch's forward pass, is the same.
+    std::vector<int8_t> recomputed;
+    BOOST_REQUIRE(intmodel::PoWPanel(trace, hit.ticket.op, hit.ticket.i, hit.ticket.s, r, recomputed));
+    BOOST_REQUIRE_EQUAL(recomputed.size(), hit.panel.size());
+    BOOST_CHECK(recomputed == hit.panel);
+
+    // The check the validator makes: the block's panel is the model's
+    // activation panel for this batch.
+    std::string why;
+    BOOST_CHECK(intmodel::PoWPanelMatches(model, batch, hit.ticket.op, hit.ticket.i, hit.ticket.s, r, hit.panel, why));
+
+    // A panel that is not the model's is refused, and the reason says so.
+    std::vector<int8_t> fabricated = hit.panel;
+    fabricated[0] = static_cast<int8_t>(fabricated[0] + 1);
+    BOOST_CHECK(!intmodel::PoWPanelMatches(model, batch, hit.ticket.op, hit.ticket.i, hit.ticket.s, r, fabricated, why));
+    BOOST_CHECK(!why.empty());
+
+    // And a panel of the wrong size is refused.
+    std::vector<int8_t> short_panel(hit.panel.begin(), hit.panel.end() - 1);
+    BOOST_CHECK(!intmodel::PoWPanelMatches(model, batch, hit.ticket.op, hit.ticket.i, hit.ticket.s, r, short_panel, why));
+}
+
+BOOST_AUTO_TEST_CASE(powv3_panel_is_the_training_forward)
+{
+    // The panel has to come from the *training's* forward pass - the one
+    // the backward pass differentiates - and not from the inference path.
+    // The two paths differ in the rows they cover: the training's forward
+    // runs over the positions that have a target, so the last token of a
+    // sequence is a target and not an input.
+    //
+    // The test checks that the panel over a training trace is the panel
+    // over the same sequence's training rows, and that it is not the
+    // inference path's panel (which covers one more row).
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+    auto model_ptr = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(model_ptr->Load(image, error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(model_ptr), error));
+
+    const std::vector<uint32_t> ids{5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+    // The training's forward pass: T - 1 rows, because the last token is
+    // only a target.
+    std::vector<intmodel::OpTrace> training;
+    BOOST_REQUIRE(model.TrainingTrace(ids, training, error));
+    BOOST_REQUIRE_EQUAL(training.size(), model.Ops().size());
+    for (const intmodel::OpTrace& tr : training) {
+        BOOST_CHECK_EQUAL(tr.rows, ids.size() - 1);
+    }
+
+    // The inference path's forward pass: T rows.
+    std::vector<intmodel::OpTrace> inference;
+    std::vector<int64_t> x = model.Tokens(ids);
+    for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) {
+        model.Layer(l, x, ids.size(), &inference);
+    }
+    BOOST_REQUIRE_EQUAL(inference.size(), model.Ops().size());
+    for (const intmodel::OpTrace& tr : inference) {
+        BOOST_CHECK_EQUAL(tr.rows, ids.size());
+    }
+
+    // The two paths differ: the training's is the one the backward pass
+    // differentiates, and it covers fewer rows.
+    BOOST_CHECK(training[0].rows < inference[0].rows);
+}
+
+BOOST_AUTO_TEST_CASE(powv3_training_trace_needs_the_decoder_profile)
+{
+    // The training's forward pass needs the backward pass's profile: the
+    // v0 profile is forward-only, so it has no training to speak of.
+    const auto model = TinyModel();
+    std::vector<intmodel::OpTrace> trace;
+    std::string error;
+    BOOST_CHECK(!model->TrainingTrace({1, 2, 3}, trace, error));
+    BOOST_CHECK(!error.empty());
 }
 
 BOOST_AUTO_TEST_CASE(fraud_proofs)

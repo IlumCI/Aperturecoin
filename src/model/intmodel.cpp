@@ -1133,7 +1133,84 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     }
 }
 
+/**
+ * The training forward pass: the layers' caches, and the per-op trace.
+ *
+ * The trace is the quantized input of every weight matmul, in the model's
+ * op order, which is what the proof of work's panel is cut from. It is
+ * built here rather than in the caller so that the pass the backward pass
+ * differentiates and the pass the panel is cut from are one pass: two
+ * implementations of the forward would be two things that could drift.
+ */
+bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCache>& caches,
+                  std::vector<OpTrace>* trace)
+{
+    const apm::Config& cfg = ctx.model->GetConfig();
+    const size_t H = cfg.hidden_size, QD = cfg.num_attention_heads * cfg.head_dim,
+                 FF = cfg.intermediate_size;
+    caches.assign(cfg.num_hidden_layers, LayerCache{});
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        LayerFwd(ctx, l, x, P, caches[l]);
+        if (!trace) continue;
+        const LayerCache& c = caches[l];
+        const uint16_t op0 = static_cast<uint16_t>(l * 7);
+        const unsigned int rows = static_cast<unsigned int>(P);
+        // The quantized inputs, in forward order: the trace's op is the
+        // matmul's index in the model, which is the index the ticket names.
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 0), rows, static_cast<unsigned int>(H), c.q_q});
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 1), rows, static_cast<unsigned int>(H), c.q_k});
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 2), rows, static_cast<unsigned int>(H), c.q_v});
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 3), rows, static_cast<unsigned int>(QD), c.o_q});
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 4), rows, static_cast<unsigned int>(H), c.g_q});
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 5), rows, static_cast<unsigned int>(H), c.u_q});
+        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 6), rows, static_cast<unsigned int>(FF), c.dn_q});
+    }
+    return true;
+}
+
 } // namespace
+
+bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
+                              std::string& error) const
+{
+    trace.clear();
+    if (!m_decoder) {
+        error = "the training forward pass needs the v1 decoder profile";
+        return false;
+    }
+    const size_t T = ids.size();
+    if (T < 2) {
+        error = "the training forward pass needs a sequence of at least two tokens";
+        return false;
+    }
+    if (!ValidInput(ids)) {
+        error = "the sequence does not fit the model";
+        return false;
+    }
+    // The last token is only a target: the forward runs on the first T - 1
+    // positions, each of which predicts the token that follows it.
+    const size_t P = T - 1;
+    const std::vector<uint32_t> ids_f(ids.begin(), ids.begin() + P);
+
+    BackwardCtx ctx;
+    ctx.model = m_model.get();
+    ctx.ops = &m_ops;
+    ctx.scales = &m_scales;
+    ctx.head_op = &m_head->op;
+    ctx.head_scale = m_head->scale;
+    ctx.decoder = m_decoder;
+    ctx.isq = m_isq;
+    // The products are the one place the hardware may differ, so the
+    // training's forward pass honours the same hook the inference path does.
+    // With no hook set this is the portable kernel, which is what the
+    // profile defines.
+    ctx.products = m_products;
+
+    Mat x = Tokens(ids_f);
+    std::vector<LayerCache> caches;
+    TrainForward(ctx, x, P, caches, &trace);
+    return true;
+}
 
 bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
                         std::vector<Gradient>& grads, std::string& error) const
@@ -1162,6 +1239,11 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
     ctx.head_scale = m_head->scale;
     ctx.decoder = m_decoder;
     ctx.isq = m_isq;
+    // The products are the one place the hardware may differ, so the
+    // training's forward pass honours the same hook the inference path does.
+    // With no hook set this is the portable kernel, which is what the
+    // profile defines.
+    ctx.products = m_products;
 
     // --- the layers, forward
     Mat x = Tokens(ids_f);
