@@ -29,8 +29,8 @@
  */
 namespace research {
 
-/** A committee member's x-only public key. */
-using MemberKey = std::array<unsigned char, 32>;
+/** A committee member's x-only public key, in the byte order it is serialized in. */
+using MemberKey = uint256;
 
 /** A member's BIP340 signature, 64 bytes. */
 using MemberSig = std::array<unsigned char, 64>;

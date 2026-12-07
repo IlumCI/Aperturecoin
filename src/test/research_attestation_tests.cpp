@@ -28,7 +28,14 @@ std::array<unsigned char, N> Fixed(const std::string& hex)
     return out;
 }
 
-research::MemberKey Key(const std::string& hex) { return Fixed<32>(hex); }
+research::MemberKey Key(const std::string& hex)
+{
+    const std::vector<unsigned char> bytes = ParseHex(hex);
+    BOOST_REQUIRE_EQUAL(bytes.size(), 32);
+    uint256 key;
+    std::copy(bytes.begin(), bytes.end(), key.begin());
+    return key;
+}
 research::MemberSig Sig(const std::string& hex) { return Fixed<64>(hex); }
 
 /**

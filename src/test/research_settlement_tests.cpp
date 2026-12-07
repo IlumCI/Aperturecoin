@@ -48,14 +48,23 @@ research::Attestation Example()
 const char* const MEMBER_KEY = "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f";
 const char* const MEMBER_SIG = "0e43f1b2162d266178810ad2d2fb77525fb20e1703b506add1941aeb4379d66b0e8d9acc6c4447f4ee15a95fa5ac436a978d42bab962ab9d84326b462da90b3d";
 
+research::MemberKey Key()
+{
+    const std::vector<unsigned char> bytes = ParseHex(MEMBER_KEY);
+    BOOST_REQUIRE_EQUAL(bytes.size(), 32);
+    uint256 key;
+    std::copy(bytes.begin(), bytes.end(), key.begin());
+    return key;
+}
+
 research::SignedAttestation Signed()
 {
-    return {Fixed<32>(MEMBER_KEY), Fixed<64>(MEMBER_SIG)};
+    return {Key(), Fixed<64>(MEMBER_SIG)};
 }
 
 std::vector<research::MemberKey> Committee()
 {
-    return {Fixed<32>(MEMBER_KEY)};
+    return {Key()};
 }
 
 } // namespace

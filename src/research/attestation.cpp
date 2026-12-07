@@ -67,7 +67,7 @@ uint256 Commitment(const Attestation& att)
 
 bool VerifyMember(const MemberKey& key, const uint256& msg, const MemberSig& sig)
 {
-    const XOnlyPubKey pubkey{key};
+    const XOnlyPubKey pubkey{Span<const unsigned char>(key.begin(), key.end())};
     return pubkey.VerifySchnorr(msg, sig);
 }
 
