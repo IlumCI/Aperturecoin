@@ -15,7 +15,10 @@ Tooling for the model that ApertureCoin's rounds train
 - `aperture_model/powv3.py`: the epoch's spec, the batch and the panel.
 - `distill.py`: builds an epoch's assets - the corpus from a teacher's
   outputs on a prompt set, the student trained over it, and the chain
-  parameters that pin both (`doc/distillation.md`, `doc/pouw-v3.md`).
+  parameters that pin both (`doc/distillation.md`, `doc/pouw-v3.md`). Its
+  `plan` command is the autoresearch loop over the chain's own metric:
+  candidate plans run as rounds, are scored on a held-out set, and are
+  kept only by an exact paired sign test, with a receipt per verdict.
 - `test/test_intprofile.py`: golden vectors that every implementation must
   reproduce.
 - `test/test_round.py`, `test/test_roundrun.py`: the round's golden values.

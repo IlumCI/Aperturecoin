@@ -17,6 +17,20 @@ doc/distillation.md gives:
               length, the student's weights root, the batch size, the seed
               and the optimizer's constants.
 
+A fourth command is the autoresearch loop itself:
+
+    python3 distill.py plan --incumbent S0.apm --corpus corpus.bin \
+        --heldout heldout.bin --plans plans.json --ledger ledger.jsonl
+
+`plan` runs each candidate plan (a set of knobs) as a round, scores the result on
+a held-out set it never trained on, and decides KEEP / DISCARD / AMBIGUOUS with
+an exact paired sign test - the same discipline as the off-chain loop in
+`micromax/tools/ar` (`program.schema.json`'s typed knobs, the metric-bound
+receipt, `promote.py`'s sign test), applied to the chain's own metric. A KEEP
+becomes the next incumbent, so the loop compounds; an AMBIGUOUS is never
+promoted. The ledger is append-only and each line is a receipt binding the
+verdict to the corpus, the held-out set and both models' roots.
+
 The three are one command each, and each prints what the next one needs:
 
     python3 distill.py corpus  --teacher T.apm --prompts prompts.txt --out corpus.bin
@@ -34,8 +48,11 @@ matters. Both reach the same weights, and that equality is a test.
 """
 
 import argparse
+import json
+import math
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -164,6 +181,143 @@ def cmd_epoch(args):
     print("# The epoch's student file for -powv3model: %s" % os.path.abspath(args.student))
 
 
+def sequence_nll(model, ids):
+    """The sequence's negative log-likelihood, in nats.
+
+    The profile's `logits(ids[:t+1])` is the model's distribution at position
+    t - the causal mask means a prefix's logits do not depend on what follows -
+    so the sum over the prefixes is the sequence's exact NLL under the model.
+    It is O(n^2) forward passes, which is the price of not having a
+    per-position head; the logits themselves are the profile's exact integers.
+    """
+    total = 0.0
+    for t in range(len(ids) - 1):
+        z = model.logits(ids[:t + 1]).astype(np.float64) / ONE
+        mx = z.max()
+        lse = mx + math.log(np.exp(z - mx).sum())
+        total += lse - z[ids[t + 1]]
+    return total
+
+
+def bits_per_byte(model, ids):
+    """The sequence's bits per byte: the NLL over the predicted bytes.
+
+    The tokenizer is the byte tokenizer, so a token is a byte and the count of
+    predicted tokens is the count of bytes. The metric is continuous, which is
+    what lets the sign test have resolution.
+    """
+    if len(ids) < 2:
+        return 0.0
+    return sequence_nll(model, ids) / math.log(2) / (len(ids) - 1)
+
+
+def sign_test_p(wins, losses):
+    """The two-sided exact binomial p-value of `wins` against `losses`.
+
+    Ties are dropped, as in the paired sign test: an experiment that changed
+    nothing on a sequence carries no information about the change.
+    """
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    k = min(wins, losses)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def verdict_of(wins, losses, p, margin):
+    """KEEP, DISCARD, or AMBIGUOUS - and ambiguity is never a promotion.
+
+    A candidate is kept only if it won more sequences than it lost, the sign
+    test is decisive, and it won by at least one sequence. The last rule is
+    the one that stops a coin flip with a small p-value from being promoted.
+    """
+    if p > margin or wins == losses:
+        return "AMBIGUOUS"
+    return "KEEP" if wins > losses else "DISCARD"
+
+
+def cmd_plan(args):
+    with open(args.corpus, "rb") as f:
+        train = roundmod.corpus_decode(f.read())
+    with open(args.heldout, "rb") as f:
+        heldout = roundmod.corpus_decode(f.read())
+    if not heldout:
+        sys.exit("the held-out set is empty")
+    with open(args.plans, encoding="utf-8") as f:
+        plans = json.load(f)
+    if not isinstance(plans, list) or not plans:
+        sys.exit("the plans file has to be a non-empty JSON list of knob objects")
+
+    incumbent_path = args.incumbent
+    incumbent = IntModel(incumbent_path)
+    # The held-out scores are the baseline the candidate is paired against:
+    # the same sequences, scored by the same code, before and after.
+    base = [bits_per_byte(incumbent, seq) for seq in heldout]
+    base_mean = sum(base) / len(base)
+    ledger = open(args.ledger, "a", encoding="utf-8") if args.ledger else None
+    kept = 0
+    for plan in plans:
+        knobs = {"lr": args.lr, "beta1": args.beta1, "beta2": args.beta2, "eps": args.eps,
+                 "repetitions": args.repetitions}
+        knobs.update(plan)
+        model = IntModel(incumbent_path)
+        roundmod.run_round(model, train, knobs["lr"], knobs["beta1"], knobs["beta2"], knobs["eps"],
+                           knobs["repetitions"])
+        scores = [bits_per_byte(model, seq) for seq in heldout]
+        wins = sum(1 for a, b in zip(scores, base) if a < b)
+        losses = sum(1 for a, b in zip(scores, base) if a > b)
+        p = sign_test_p(wins, losses)
+        verdict = verdict_of(wins, losses, p, args.margin)
+        mean = sum(scores) / len(scores)
+
+        # The receipt: bind the verdict to the data and the weights it was
+        # computed from, so a later reader can tell what would have had to
+        # change for the number to be fake.
+        candidate_path = os.path.join(args.outdir, "candidate-%d.apm" % kept) if args.outdir else ""
+        if candidate_path:
+            os.makedirs(args.outdir, exist_ok=True)
+            root, mid = apm.write(candidate_path, model.c, [(n, a) for n, a in model.t.items()])
+        else:
+            import tempfile
+            fd, tmp = tempfile.mkstemp(suffix=".apm")
+            os.close(fd)
+            root, mid = apm.write(tmp, model.c, [(n, a) for n, a in model.t.items()])
+            os.unlink(tmp)
+        receipt = {
+            "ts": time.time(),
+            "plan": knobs,
+            "corpus_root": roundmod.corpus_root(train).hex(),
+            "heldout_root": roundmod.corpus_root(heldout).hex(),
+            "heldout_n": len(heldout),
+            "incumbent_root": apm.blake3_file(incumbent_path),
+            "candidate_root": root,
+            "candidate_model_id": mid,
+            "bpb_incumbent": round(base_mean, 6),
+            "bpb_candidate": round(mean, 6),
+            "wins": wins, "losses": losses, "ties": len(base) - wins - losses,
+            "sign_test_p": round(p, 6),
+            "margin": args.margin,
+            "verdict": verdict,
+        }
+        line = json.dumps(receipt, sort_keys=True)
+        if ledger:
+            ledger.write(line + "\n")
+            ledger.flush()
+        print("%s  bpb %.6f -> %.6f  (%d won, %d lost, p=%.4f)  %s"
+              % (verdict, base_mean, mean, wins, losses, p, json.dumps(plan, sort_keys=True)))
+        if verdict == "KEEP":
+            kept += 1
+            if candidate_path:
+                incumbent_path = candidate_path
+            incumbent = model
+            base = scores
+            base_mean = mean
+    if ledger:
+        ledger.close()
+    print("%d plan(s) kept of %d" % (kept, len(plans)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -196,6 +350,19 @@ def main():
     for name, default in (("lr", 4096), ("beta1", 58982), ("beta2", 58982), ("eps", 1)):
         e.add_argument("--" + name, type=int, default=default, help="Q16, the optimizer's constant")
     e.set_defaults(fn=cmd_epoch)
+
+    p = sub.add_parser("plan", help="run candidate plans and keep what the sign test promotes")
+    p.add_argument("--incumbent", required=True, help="the model the plans start from (.apm)")
+    p.add_argument("--corpus", required=True, help="the corpus the plans train on")
+    p.add_argument("--heldout", required=True, help="the held-out corpus the plans are scored on")
+    p.add_argument("--plans", required=True, help="a JSON list of knob objects, e.g. [{\"lr\": 4096}]")
+    p.add_argument("--ledger", default="", help="append the receipts here (JSONL)")
+    p.add_argument("--outdir", default="", help="write each candidate .apm here (default: only its root is computed)")
+    p.add_argument("--margin", type=float, default=0.05, help="the sign test's significance margin")
+    for name, default in (("lr", 4096), ("beta1", 58982), ("beta2", 58982), ("eps", 1)):
+        p.add_argument("--" + name, type=int, default=default, help="Q16, the optimizer's constant")
+    p.add_argument("--repetitions", type=int, default=1, help="passes over the corpus")
+    p.set_defaults(fn=cmd_plan)
 
     args = ap.parse_args()
     args.fn(args)

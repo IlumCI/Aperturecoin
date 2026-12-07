@@ -11,6 +11,7 @@ that the round's loop moves the student's weights and writes a model the
 loader reads back, and that the epoch's parameters name both files' roots.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 
 from aperture_model import apm, round as R  # noqa: E402
 from aperture_model.qwen3 import IntModel, tiny_decoder_model  # noqa: E402
+from distill import sign_test_p, verdict_of  # noqa: E402
 
 
 def run(*argv):
@@ -152,6 +154,49 @@ class DistillTest(unittest.TestCase):
         self.assertIn('consensus.powV3WeightsRoot = "%s";' % apm.blake3_file(student), out)
         self.assertIn('consensus.powV3Seed = "%s";' % ("00" * 32), out)
         self.assertIn("consensus.powV3BatchSize = 2;", out)
+
+    def test_the_sign_test(self):
+        # Six wins out of six is decisive at the 5% margin; five is not.
+        self.assertAlmostEqual(sign_test_p(6, 0), 2 / 64)
+        self.assertAlmostEqual(sign_test_p(5, 0), 2 / 32)
+        self.assertAlmostEqual(sign_test_p(4, 1), 2 * 6 / 32)
+        self.assertEqual(sign_test_p(0, 0), 1.0)
+        self.assertEqual(verdict_of(6, 0, sign_test_p(6, 0), 0.05), "KEEP")
+        self.assertEqual(verdict_of(0, 6, sign_test_p(0, 6), 0.05), "DISCARD")
+        self.assertEqual(verdict_of(5, 0, sign_test_p(5, 0), 0.05), "AMBIGUOUS")
+        self.assertEqual(verdict_of(3, 3, sign_test_p(3, 3), 0.05), "AMBIGUOUS")
+
+    def test_plan_writes_a_receipt_per_plan(self):
+        d = self.dir.name
+        train = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
+        held = [[2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13]]
+        train_path = os.path.join(d, "train.bin")
+        held_path = os.path.join(d, "held.bin")
+        with open(train_path, "wb") as f:
+            f.write(R.corpus_encode(train))
+        with open(held_path, "wb") as f:
+            f.write(R.corpus_encode(held))
+        incumbent = os.path.join(d, "incumbent_plan.apm")
+        tiny_decoder_model(incumbent)
+        plans = os.path.join(d, "plans.json")
+        with open(plans, "w") as f:
+            json.dump([{"lr": 4096, "repetitions": 1}, {"lr": 1024, "repetitions": 1}], f)
+        ledger = os.path.join(d, "ledger.jsonl")
+        run("plan", "--incumbent", incumbent, "--corpus", train_path, "--heldout", held_path,
+            "--plans", plans, "--ledger", ledger, "--outdir", os.path.join(d, "candidates"))
+
+        with open(ledger) as f:
+            receipts = [json.loads(line) for line in f]
+        self.assertEqual(len(receipts), 2)
+        for r in receipts:
+            self.assertIn(r["verdict"], ("KEEP", "DISCARD", "AMBIGUOUS"))
+            # The receipt binds the verdict to what it was computed from.
+            self.assertEqual(r["corpus_root"], R.corpus_root(train).hex())
+            self.assertEqual(r["heldout_root"], R.corpus_root(held).hex())
+            self.assertEqual(r["heldout_n"], len(held))
+            self.assertEqual(r["incumbent_root"], apm.blake3_file(incumbent))
+            self.assertGreater(len(r["candidate_root"]), 0)
+            self.assertEqual(r["wins"] + r["losses"] + r["ties"], len(held))
 
 
 if __name__ == "__main__":
