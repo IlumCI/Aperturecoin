@@ -228,6 +228,7 @@ BASE_SCRIPTS = [
     'feature_covenants.py',
     'feature_mandate.py',
     'feature_agent_payments.py',
+    'feature_research_round.py',
     'feature_batch_auction.py',
     'feature_pouw_v2.py',
     'feature_matmulpow.py',

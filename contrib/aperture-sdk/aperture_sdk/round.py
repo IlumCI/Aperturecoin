@@ -209,29 +209,40 @@ def find_commits(output_scripts):
             out.append(RoundCommit(int.from_bytes(script[7:15], "little"), script[16:]))
     return out
 
-    def commit_transaction(self, outpoint, spent_output, owner_privkey, destination, fee):
-        """The commit transaction: the marker, and the change.
 
-        The marker is a zero-value output - it carries the commitment, and
-        nothing else - and the rest of the value goes back to the submitter.
-        The anti-spam fee is what is left over.
-        """
-        from test_framework.key import sign_schnorr
-        from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
-        from test_framework.script import CScript, TaprootSignatureHash
+def commit_transaction(commit, outpoint, spent_output, owner_privkey, tweak, destination, fee):
+    """The commit transaction: the marker, and the change.
 
-        tx = CTransaction()
-        tx.nVersion = 2
-        tx.vin = [CTxIn(COutPoint(int(outpoint[0], 16), int(outpoint[1])))]
-        tx.vout = [
-            CTxOut(0, CScript(self.marker_script())),
-            CTxOut(spent_output.nValue - fee, CScript(bytes(destination))),
-        ]
-        sighash = TaprootSignatureHash(tx, [spent_output], 0, 0)
-        tx.wit.vtxinwit = [CTxInWitness()]
-        tx.wit.vtxinwit[0].scriptWitness.stack = [sign_schnorr(owner_privkey, sighash)]
-        tx.rehash()
-        return tx
+    The marker is a zero-value output - it carries the commitment, and
+    nothing else - and the rest of the value goes back to the submitter.
+    The anti-spam fee is what is left over.
+
+    `commit` is the RoundCommit whose marker the transaction carries, and
+    `outpoint` and `spent_output` are the output being spent - a taproot
+    output of `owner_privkey`, which signs the transaction. `tweak` is the
+    taproot tweak of that output, and `destination` is the script the
+    change goes to.
+
+    The signature is made with the *tweaked* key: a taproot key path is
+    verified against the output key, not against the internal one.
+    """
+    from test_framework.key import sign_schnorr, tweak_add_privkey
+    from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
+    from test_framework.script import CScript, TaprootSignatureHash
+
+    tx = CTransaction()
+    tx.nVersion = 2
+    tx.vin = [CTxIn(COutPoint(int(outpoint[0], 16), int(outpoint[1])))]
+    tx.vout = [
+        CTxOut(0, CScript(commit.marker_script())),
+        CTxOut(spent_output.nValue - fee, CScript(destination)),
+    ]
+    sighash = TaprootSignatureHash(tx, [spent_output], 0, 0)
+    tx.wit.vtxinwit = [CTxInWitness()]
+    tweaked = tweak_add_privkey(owner_privkey, tweak)
+    tx.wit.vtxinwit[0].scriptWitness.stack = [sign_schnorr(tweaked, sighash)]
+    tx.rehash()
+    return tx
 
 
 def result_commitment(inputs_commitment, result_root):
