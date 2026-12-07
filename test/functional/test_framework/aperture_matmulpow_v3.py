@@ -166,6 +166,19 @@ def corpus_node(left, right):
     return blake3(CORPUS_NODE_TAG + left + right)
 
 
+def corpus_encoding(sequences):
+    """The corpus's canonical encoding: the tag, the count, then each
+    sequence's length and its token ids. Every field is fixed width, so the
+    encoding has exactly one reading."""
+    out = bytearray(b"ApertureCorpus/v1")
+    out += struct.pack("<I", len(sequences))
+    for seq in sequences:
+        out += struct.pack("<I", len(seq))
+        for tid in seq:
+            out += struct.pack("<I", tid)
+    return bytes(out)
+
+
 def corpus_leaves(sequences):
     """The corpus's leaves, padded to a power of two with the zero hash."""
     leaves = [corpus_leaf(s) for s in sequences]
@@ -211,6 +224,59 @@ def batch_window(base, count, corpus_len):
     if count == 0 or corpus_len == 0:
         return []
     return [(base + i) % corpus_len for i in range(count)]
+
+
+ROUND_TAG = b"ApertureRound/v1"
+
+
+def round_inputs_encode(corpus_root, seed, incumbent_root, incumbent_result,
+                        lr_q16, beta1_q16, beta2_q16, eps_q16, repetitions, margin_q16):
+    """A round's inputs, in their canonical encoding.
+
+    Every field is fixed width, so the encoding has exactly one reading: the
+    tag, the four roots, the four optimizer's constants, the repetitions and
+    the margin. The commitments are signed, so the two constants are written
+    as they are stored.
+    """
+    out = bytearray(ROUND_TAG)
+    out += corpus_root
+    out += seed
+    out += incumbent_root
+    out += incumbent_result
+    out += struct.pack("<q", lr_q16)
+    out += struct.pack("<q", beta1_q16)
+    out += struct.pack("<q", beta2_q16)
+    out += struct.pack("<q", eps_q16)
+    out += struct.pack("<I", repetitions)
+    out += struct.pack("<q", margin_q16)
+    return bytes(out)
+
+
+def round_inputs_commitment(corpus_root, seed, incumbent_root, incumbent_result,
+                            lr_q16, beta1_q16, beta2_q16, eps_q16, repetitions, margin_q16):
+    """The inputs' commitment: what the round is committed to."""
+    return blake3(round_inputs_encode(corpus_root, seed, incumbent_root, incumbent_result,
+                                      lr_q16, beta1_q16, beta2_q16, eps_q16, repetitions, margin_q16))
+
+
+def round_weights_root(profile, matrices):
+    """The hash of a round's trained matrices.
+
+    matrices: [(name, rows, cols, exps, q)], where exps and q are the
+    per-row scale exponents and the row-major int8 weights.
+    """
+    h = blake3()
+    h.update(b"ApertureRoundWeights/v1")
+    h.update(profile.encode())
+    for name, rows, cols, exps, q in matrices:
+        h.update(name.encode())
+        h.update(struct.pack("<I", rows))
+        h.update(struct.pack("<I", cols))
+        for e in exps:
+            h.update(struct.pack("<q", int(e)))
+        for v in q:
+            h.update(struct.pack("<b", int(v)))
+    return h.digest()
 
 
 def ser_extension(spec_root, op, i, j, s, panel):
