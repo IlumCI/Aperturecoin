@@ -66,6 +66,9 @@ __device__ inline int Dp4a(int a, int b, int c) { return __dp4a(a, b, c); }
 namespace aperture_gpu_forward {
 namespace {
 
+/** The activation scale group of the integer profile. */
+constexpr unsigned GROUP = 256;
+
 #define GPU_CHECK(call)                                                                                        \
     do {                                                                                                       \
         const gpuError_t err_ = (call);                                                                         \
@@ -169,6 +172,44 @@ __global__ void KDequantize(const int32_t* acc, const int64_t* m, const int64_t*
 }
 
 } // namespace
+
+/**
+ * The device's products: the per-group accumulators, in the CPU's layout.
+ *
+ * The accumulator is acc[(t * dout + o) * ng + g], the sum of q[t][k] * w[o][k]
+ * over the group g. It is exact: a group's sum is at most
+ * GROUP * QMAX^2 = 256 * 95 * 95, far inside int32, and integer addition
+ * does not care about the order - so the device may tile the products
+ * however it likes.
+ *
+ * The dequantization is deliberately *not* here: it rounds once per group,
+ * on that group's accumulator, and the host does it in the profile's
+ * arithmetic, so the two sides differ only in the products.
+ */
+void Products(const int8_t* q, const int8_t* w, size_t T, size_t din, size_t dout, int32_t* accs)
+{
+    const unsigned ng = static_cast<unsigned>(din / GROUP);
+    int8_t* d_q = nullptr;
+    int8_t* d_w = nullptr;
+    int32_t* d_acc = nullptr;
+    GPU_CHECK(gpuMalloc(&d_q, T * din * sizeof(int8_t)));
+    GPU_CHECK(gpuMalloc(&d_w, static_cast<size_t>(dout) * din * sizeof(int8_t)));
+    GPU_CHECK(gpuMalloc(&d_acc, T * dout * ng * sizeof(int32_t)));
+    GPU_CHECK(gpuMemcpy(d_q, q, T * din * sizeof(int8_t), gpuMemcpyHostToDevice));
+    GPU_CHECK(gpuMemcpy(d_w, w, static_cast<size_t>(dout) * din * sizeof(int8_t), gpuMemcpyHostToDevice));
+
+    const unsigned threads = 256;
+    const unsigned total = static_cast<unsigned>(T) * dout * ng;
+    KGemmGroups<<<(total + threads - 1) / threads, threads>>>(d_q, d_w, d_acc, static_cast<unsigned>(T),
+                                                              static_cast<unsigned>(din), static_cast<unsigned>(dout), ng, GROUP);
+    GPU_CHECK(gpuDeviceSynchronize());
+    GPU_CHECK(gpuGetLastError());
+
+    GPU_CHECK(gpuMemcpy(accs, d_acc, T * dout * ng * sizeof(int32_t), gpuMemcpyDeviceToHost));
+    gpuFree(d_q);
+    gpuFree(d_w);
+    gpuFree(d_acc);
+}
 
 /**
  * One weight matmul of the forward pass, on the device.

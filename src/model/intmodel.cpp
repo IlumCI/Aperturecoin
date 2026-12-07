@@ -287,7 +287,7 @@ static void ParallelFor(size_t n, const std::function<void(size_t)>& fn)
 }
 
 std::vector<int64_t> IntModel::LinearOp(uint16_t op, const std::vector<int64_t>& in, size_t T,
-                                         std::vector<int8_t>* q_out) const
+                                         std::vector<int8_t>* q_out, matmulpow_v2::Backend backend) const
 {
     const matmulpow_v2::Op& od = m_ops[op];
     const apm::Tensor& ws = *m_scales[op];
@@ -327,7 +327,11 @@ std::vector<int64_t> IntModel::LinearOp(uint16_t op, const std::vector<int64_t>&
     }
     // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
     std::vector<int32_t> accs(T * dout * ng);
-    matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), od.w, T, din, dout, accs.data());
+    if (m_products) {
+        m_products(q.data(), od.w, T, din, dout, accs.data());
+    } else {
+        matmulpow_v2::GemmGroups(backend, q.data(), od.w, T, din, dout, accs.data());
+    }
     std::vector<int64_t> out(T * dout, 0);
     for (size_t t = 0; t < T; ++t) {
         for (size_t o = 0; o < dout; ++o) {
@@ -683,7 +687,8 @@ void RopeBwd(int64_t* dr, const apm::Tensor& rc, const apm::Tensor& rs, size_t t
  */
 void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
                const matmulpow_v2::Op& op, const apm::Tensor& ws, bool decoder,
-               std::vector<int8_t>& q, std::vector<int64_t>& m, std::vector<int64_t>& out)
+               std::vector<int8_t>& q, std::vector<int64_t>& m, std::vector<int64_t>& out,
+               IntModel::Products products)
 {
     const size_t ng = din / GROUP;
     q.assign(T * din, 0);
@@ -715,7 +720,11 @@ void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
     }
     // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
     std::vector<int32_t> accs(T * dout * ng);
-    matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), op.w, T, din, dout, accs.data());
+    if (products) {
+        products(q.data(), op.w, T, din, dout, accs.data());
+    } else {
+        matmulpow_v2::GemmGroups(matmulpow_v2::BestBackend(), q.data(), op.w, T, din, dout, accs.data());
+    }
     out.assign(T * dout, 0);
     for (size_t t = 0; t < T; ++t) {
         for (size_t o = 0; o < dout; ++o) {
@@ -875,6 +884,7 @@ struct BackwardCtx {
     const apm::Tensor* head_scale{nullptr};
     bool decoder{false};
     int64_t isq{0};
+    IntModel::Products products{nullptr};
 };
 
 /** One layer, forward, keeping what the backward pass needs. */
@@ -893,9 +903,9 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         RmsNormRowFwd(&c.h[t * H], H, *ctx.model->Get(p + "input_norm"), c.h_rms[t]);
 
     Mat q, k, v;
-    LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], ctx.decoder, c.q_q, c.m_q, q);
-    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], ctx.decoder, c.q_k, c.m_k, k);
-    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], ctx.decoder, c.q_v, c.m_v, v);
+    LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], ctx.decoder, c.q_q, c.m_q, q, ctx.products);
+    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], ctx.decoder, c.q_k, c.m_k, k, ctx.products);
+    LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], ctx.decoder, c.q_v, c.m_v, v, ctx.products);
 
     // The normed q and k: the projections, normalized per head.
     c.qn.assign(q.begin(), q.end());
@@ -961,7 +971,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     }
 
     Mat o;
-    LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], ctx.decoder, c.o_q, c.o_m, o);
+    LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], ctx.decoder, c.o_q, c.o_m, o, ctx.products);
     c.x1.assign(T * H, 0);
     for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
 
@@ -971,15 +981,15 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         RmsNormRowFwd(&c.h2[t * H], H, *ctx.model->Get(p + "post_norm"), c.h2_rms[t]);
 
     Mat g, u;
-    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], ctx.decoder, c.g_q, c.g_m, g);
-    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], ctx.decoder, c.u_q, c.u_m, u);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], ctx.decoder, c.g_q, c.g_m, g, ctx.products);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], ctx.decoder, c.u_q, c.u_m, u, ctx.products);
     c.g = g;
     c.u = u;
     c.gu.assign(T * FF, 0);
     for (size_t i = 0; i < T * FF; ++i) c.gu[i] = RDiv(Silu(g[i]) * u[i], ONE);
 
     Mat dn;
-    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], ctx.decoder, c.dn_q, c.dn_m, dn);
+    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], ctx.decoder, c.dn_q, c.dn_m, dn, ctx.products);
     x.assign(T * H, 0);
     for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + dn[i];
 }
@@ -1144,7 +1154,7 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
         RmsNormRowFwd(&hn[t * H], H, *m_model->Get("norm"), hn_rms[t]);
     std::vector<int8_t> hq;
     std::vector<int64_t> hm, logits;
-    LinearFwd(hn.data(), P, H, V, m_head->op, *m_head->scale, m_decoder, hq, hm, logits);
+    LinearFwd(hn.data(), P, H, V, m_head->op, *m_head->scale, m_decoder, hq, hm, logits, m_products);
 
     // The loss is the sum of the cross-entropies of the positions that have a
     // target, and the gradient of the logits is p - onehot.

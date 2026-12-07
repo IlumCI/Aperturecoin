@@ -6,6 +6,7 @@
 #define BITCOIN_MODEL_INTMODEL_H
 
 #include <crypto/matmulpow_v2.h>
+#include <crypto/matmulpow_v2_kernel.h>
 #include <model/apm.h>
 
 #include <stdint.h>
@@ -107,6 +108,23 @@ public:
     std::vector<int8_t> Embed(const std::vector<uint32_t>& ids, std::vector<OpTrace>* trace = nullptr,
                               std::vector<StateHash>* states = nullptr) const;
 
+    /**
+     * The int8 products of one weight matmul, per group.
+     *
+     * The forward pass's products are the one place where the hardware can
+     * differ: the products are exact in int32, but *which* int8 units
+     * compute them is the hardware's business. A device that computes them
+     * elsewhere has to produce the same accumulators, so the products are
+     * behind a function pointer that a test can point at the device.
+     *
+     * The accumulator is the CPU's layout: acc[(t * dout + o) * ng + g] is
+     * the sum of q[t][k] * w[o][k] over the group g.
+     */
+    using Products = void (*)(const int8_t* q, const int8_t* w, size_t T, size_t din, size_t dout, int32_t* accs);
+
+    /** The products the forward pass uses. The CPU's, unless a test says otherwise. */
+    void SetProducts(Products p) { m_products = p; }
+
     /** The forward pass as single steps (fraud-proof granularity). x is T x hidden_size, Q16. */
     bool ValidInput(const std::vector<uint32_t>& ids) const;
     std::vector<int64_t> Tokens(const std::vector<uint32_t>& ids) const;
@@ -139,9 +157,16 @@ public:
      * `in` is T x d_in, Q16. The result is T x d_out, Q16. If `q_out` is
      * set, it receives the quantized input - the int8 panel the products are
      * taken over - which is what a device kernel is given.
+     *
+     * The backend selects the int8 kernel. The portable one is the profile's
+     * definition; the accelerated ones must agree with it bit for bit, and
+     * a test that compares against a device is only meaningful if the
+     * reference is the definition rather than whatever the host happens to
+     * have.
      */
     std::vector<int64_t> LinearOp(uint16_t op, const std::vector<int64_t>& in, size_t T,
-                                  std::vector<int8_t>* q_out = nullptr) const;
+                                  std::vector<int8_t>* q_out = nullptr,
+                                  matmulpow_v2::Backend backend = matmulpow_v2::BestBackend()) const;
 
     /**
      * The weight multipliers of one op, as the forward pass uses them.
@@ -203,6 +228,7 @@ private:
     std::unique_ptr<Head> m_head;
     bool m_decoder{false};
     int64_t m_isq{0};
+    Products m_products{nullptr}; //!< the products, or null for the CPU's
 };
 
 /** Build the deterministic tiny model image (doc/protocol-model.md, regtest). */
