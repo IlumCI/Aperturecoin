@@ -162,6 +162,16 @@ bool RoundCommit::Valid() const
     return inputs_commitment.size() == 32;
 }
 
+std::vector<RoundCommit> FindCommits(const std::vector<std::vector<unsigned char>>& output_scripts)
+{
+    std::vector<RoundCommit> out;
+    for (const std::vector<unsigned char>& script : output_scripts) {
+        RoundCommit commit;
+        if (RoundCommit::DecodeScript(script, commit)) out.push_back(std::move(commit));
+    }
+    return out;
+}
+
 std::vector<unsigned char> ResultCommitment(const std::vector<unsigned char>& inputs_commitment,
                                             const std::vector<unsigned char>& result_root)
 {

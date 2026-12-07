@@ -186,6 +186,46 @@ class RoundCommit:
             self.round_id, self.inputs_commitment[:8].hex())
 
 
+def find_commits(output_scripts):
+    """The round's commits in one transaction.
+
+    A transaction may carry more than one commit - a submitter with several
+    rounds open, or someone padding - so they are collected in the order the
+    outputs appear, which is the order the chain saw them.
+    """
+    out = []
+    for script in output_scripts:
+        script = bytes(script)
+        if (len(script) == 1 + 1 + 4 + 1 + 8 + 1 + 32 and script[0] == 0x6A and script[1] == 4
+                and script[2:6] == COMMIT_TAG and script[6] == 8 and script[15] == 32):
+            out.append(RoundCommit(int.from_bytes(script[7:15], "little"), script[16:]))
+    return out
+
+    def commit_transaction(self, outpoint, spent_output, owner_privkey, destination, fee):
+        """The commit transaction: the marker, and the change.
+
+        The marker is a zero-value output - it carries the commitment, and
+        nothing else - and the rest of the value goes back to the submitter.
+        The anti-spam fee is what is left over.
+        """
+        from test_framework.key import sign_schnorr
+        from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
+        from test_framework.script import CScript, TaprootSignatureHash
+
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vin = [CTxIn(COutPoint(int(outpoint[0], 16), int(outpoint[1])))]
+        tx.vout = [
+            CTxOut(0, CScript(self.marker_script())),
+            CTxOut(spent_output.nValue - fee, CScript(bytes(destination))),
+        ]
+        sighash = TaprootSignatureHash(tx, [spent_output], 0, 0)
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [sign_schnorr(owner_privkey, sighash)]
+        tx.rehash()
+        return tx
+
+
 def result_commitment(inputs_commitment, result_root):
     """A round's result commitment: the weights, bound to the inputs.
 

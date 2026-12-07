@@ -144,9 +144,20 @@ submit_deadline | reveal_deadline | heldout_rule | record_ref | payout_rule
 ### 3. Round lifecycle
 
 1. **Commit.** The submitter posts
-   `OP_RETURN "APSC" <round_id> <H(submission_bundle || salt || submitter_key)>`,
-   paying an anti-spam fee, before `submit_deadline`. The bundle is
-   content-addressed off chain.
+   `OP_RETURN "APSC" <round_id> <commitment>`, paying an anti-spam fee,
+   before `submit_deadline`, where the commitment is the round's *inputs'*
+   commitment: a hash of one canonical encoding of the corpus's root, the
+   incumbent's root, the optimizer's constants, the seed, the number of
+   repetitions and the significance margin. Everything after the `OP_RETURN`
+   is a push, so the output is provably unspendable - an output that could
+   be spent would let the commitment be put back into the chain's data,
+   which would make the commit meaningless.
+
+   The corpus is off chain: it is content addressed by the root the
+   commitment carries, and a verifier fetches it by that root and checks the
+   hash. The corpus's own canonical encoding is fixed width throughout - the
+   count, then each sequence's length, then its token ids - so the encoding
+   has exactly one reading.
 2. **Reveal.** Before `reveal_deadline` the submitter publishes the bundle and
    the salt. A bundle contains the code, its config, the process trace and a
    license. Unrevealed bundles are dropped.
@@ -184,6 +195,20 @@ than self-reported. It is also why the profile's determinism rules
 than an implementation detail: a profile that is only approximately
 reproducible makes the committee's reproduction a judgement call rather than
 a byte comparison.
+
+**The result is bound to the inputs.** A round's result is a model, not one
+matrix, so the result's hash covers the whole set of trained matrices: the
+profile, then each matrix's name, shape, scale exponents and values, in the
+order they are given. The names are in the hash, so a reordering of the
+matrices changes the hash rather than going unnoticed. And the commitment
+the market settles on is a hash of that root together with the round's
+inputs' commitment, so a result cannot be carried over from another round:
+the weights would have to be reproduced from those other inputs, and the
+binding says which ones.
+
+**The gradients are not committed.** A verifier re-executes the round, so it
+recomputes the gradients; committing them would put on chain data that
+nobody needs and everybody would have to download.
 
 ### 4. Settlement validity (consensus)
 

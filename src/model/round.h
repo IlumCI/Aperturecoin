@@ -157,6 +157,15 @@ struct RoundCommit {
 };
 
 /**
+ * The round's commits in one transaction.
+ *
+ * A transaction may carry more than one commit - a submitter with several
+ * rounds open, or someone padding - so they are collected in the order the
+ * outputs appear, which is the order the chain saw them.
+ */
+std::vector<RoundCommit> FindCommits(const std::vector<std::vector<unsigned char>>& output_scripts);
+
+/**
  * A round's result: the weights, bound to the inputs they came from.
  *
  * The result root is the weights' hash; the commitment the market settles

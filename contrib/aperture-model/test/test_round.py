@@ -17,7 +17,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "aperture-sdk"))
 from aperture_sdk.round import (RoundInputs, RoundCommit, Corpus, result_commitment,  # noqa: E402
-                                hash_round_weights)
+                                hash_round_weights, find_commits)
 
 # The golden values, from the node's implementation
 # (src/test/protocolmodel_tests.cpp). The inputs are written out rather than
@@ -135,6 +135,19 @@ class RoundCommitTest(unittest.TestCase):
     def test_result_commitment(self):
         got = result_commitment(inputs().commitment(), GOLDEN_RESULT_ROOT).hex()
         self.assertEqual(got, GOLDEN_RESULT_COMMITMENT)
+
+    def test_find_commits(self):
+        """The commits in a transaction, in the order the outputs appear."""
+        commit = RoundCommit(7, inputs().commitment())
+        other = RoundCommit(9, inputs().commitment())
+        found = find_commits([b"\x00" * 10, commit.marker_script(), b"\x51", other.marker_script()])
+        self.assertEqual(len(found), 2)
+        self.assertEqual(found[0].round_id, 7)
+        self.assertEqual(found[1].round_id, 9)
+        self.assertEqual(found[0].inputs_commitment, commit.inputs_commitment)
+
+    def test_find_commits_ignores_other_outputs(self):
+        self.assertEqual(find_commits([b"\x6a\x04APXM", b"\x00" * 40]), [])
 
     def test_result_is_bound_to_the_inputs(self):
         """A result from another round is a different commitment."""

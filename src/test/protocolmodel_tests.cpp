@@ -380,6 +380,27 @@ BOOST_AUTO_TEST_CASE(round_commit_marker)
     other.pop_back();
     BOOST_CHECK(!intmodel::RoundCommit::DecodeScript(other, back));
 
+    // The commits in a transaction, in the order the outputs appear.
+    {
+        intmodel::RoundCommit other;
+        other.round_id = 9;
+        other.inputs_commitment = in.Commitment();
+        std::vector<std::vector<unsigned char>> scripts;
+        scripts.push_back(std::vector<unsigned char>(10, 0));
+        scripts.push_back(commit.MarkerScript());
+        scripts.push_back(std::vector<unsigned char>(40, 0));
+        scripts.push_back(other.MarkerScript());
+        const std::vector<intmodel::RoundCommit> found = intmodel::FindCommits(scripts);
+        BOOST_REQUIRE_EQUAL(found.size(), 2U);
+        BOOST_CHECK_EQUAL(found[0].round_id, 7U);
+        BOOST_CHECK_EQUAL(found[1].round_id, 9U);
+        BOOST_CHECK(found[0].inputs_commitment == commit.inputs_commitment);
+        // An output that is not the marker is not a commit.
+        std::vector<std::vector<unsigned char>> none;
+        none.push_back(std::vector<unsigned char>(40, 0));
+        BOOST_CHECK(intmodel::FindCommits(none).empty());
+    }
+
     // The result's commitment: the weights' root, bound to the inputs.
     std::vector<unsigned char> root(32);
     for (size_t i = 0; i < 32; ++i) root[i] = static_cast<unsigned char>(200 + i);
