@@ -15,12 +15,19 @@ Run: python3 test/test_powv3.py
 
 import os
 import sys
+import tempfile
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "aperture-sdk"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from aperture_sdk.powv3 import (PoWSpec, PoWBatch, PoWBatchEntry,  # noqa: E402
                                 batch_window)
 from aperture_sdk.round import Corpus  # noqa: E402
+from aperture_model import apm  # noqa: E402
+from aperture_model.powv3 import batch_trace, panel, panel_matches  # noqa: E402
+from aperture_model.qwen3 import IntModel, tiny_decoder_model  # noqa: E402
 
 # The golden values, from the node's implementation
 # (src/test/protocolmodel_tests.cpp).
@@ -44,6 +51,12 @@ SEQUENCES = [
 ]
 GOLDEN_CORPUS_ROOT = "427068c0391f0f9b3683262669c9a031d162d819ae6654a32c65fd082cfb7a17"
 GOLDEN_BATCH_COMMITMENT = "949ac878455b38dc2185702246f8e9934510cc77efac88265dc5e18e791402e3"
+
+# The panel of a fixed tile of the tiny decoder model's forward pass over the
+# batch's two sequences, from the node's implementation
+# (src/test/protocolmodel_tests.cpp). The two implementations have to reach
+# the same bytes, or a node and a miner disagree about what the panel is.
+GOLDEN_PANEL = "754d9f0083809e8bf0f7e4ef0d5ebbe34805903a7782a457b4d86da6ef786f42"
 
 
 def spec():
@@ -141,6 +154,72 @@ class PoWBatchTest(unittest.TestCase):
         self.assertFalse(b.matches_window(1, 2, len(SEQUENCES)))
         # Nor does a different count.
         self.assertFalse(b.matches_window(0, 3, len(SEQUENCES)))
+
+
+class PoWPanelTest(unittest.TestCase):
+    """The panel, recomputed from the model's forward pass over the batch.
+
+    The golden values come from the node's implementation
+    (src/test/protocolmodel_tests.cpp), over the tiny decoder model and the
+    same two corpus sequences. The two implementations have to agree byte for
+    byte, or a node and a miner disagree about what the panel is.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.dir.name, "tiny_decoder.apm")
+        tiny_decoder_model(cls.path)
+        cls.model = IntModel(cls.path)
+        # The batch: the two corpus sequences, as the node's test has them.
+        cls.entries = [[5, 6, 7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18, 19, 20]]
+
+    def test_panel_golden(self):
+        trace = batch_trace(self.model, self.entries)
+        # The op, the row tile and the K-block of the node's test.
+        p = panel(trace, 0, 0, 0, 8)
+        self.assertIsNotNone(p)
+        self.assertEqual(apm.blake3_hex(p.tobytes()), GOLDEN_PANEL)
+        # A different op is a different panel: the o projection consumes the
+        # attention output, not the layer's input.
+        other = panel(trace, 3, 0, 0, 8)
+        self.assertIsNotNone(other)
+        self.assertNotEqual(apm.blake3_hex(other.tobytes()), GOLDEN_PANEL)
+
+    def test_panel_is_the_activation(self):
+        # The panel is the model's activation: it is the trace's own bytes,
+        # cut out of the op's activation.
+        trace = batch_trace(self.model, self.entries)
+        op, rows, d_in, q = trace[0]
+        p = panel(trace, 0, 0, 0, 8)
+        for x in range(8):
+            self.assertTrue(np.array_equal(p[x, :], q[x, 0:8]))
+
+    def test_panel_matches(self):
+        trace = batch_trace(self.model, self.entries)
+        p = panel(trace, 0, 0, 0, 8)
+        ok, why = panel_matches(self.model, self.entries, 0, 0, 0, 8, p.reshape(-1).tolist())
+        self.assertTrue(ok, why)
+        # A panel that is not the model's is refused, and the reason says so.
+        fabricated = p.copy()
+        # The bytes are wrapped, so the value stays an int8.
+        raw = fabricated.view(np.uint8).reshape(-1)
+        raw[0] = (int(raw[0]) + 1) % 256
+        ok, why = panel_matches(self.model, self.entries, 0, 0, 0, 8, fabricated.reshape(-1).tolist())
+        self.assertFalse(ok)
+        self.assertTrue(why)
+        # And a panel of the wrong size is refused.
+        ok, why = panel_matches(self.model, self.entries, 0, 0, 0, 8, p.reshape(-1).tolist()[:-1])
+        self.assertFalse(ok)
+
+    def test_tile_outside_the_activation(self):
+        # The kernel pads the rows up to a multiple of the rank, so its last
+        # tile reaches into the padding. A panel of zeroes is a panel a miner
+        # can produce without running the forward pass at all, so such a tile
+        # is refused rather than recomputed.
+        trace = batch_trace(self.model, self.entries)
+        rows = trace[0][1]
+        self.assertIsNone(panel(trace, 0, rows // 8, 0, 8))
 
 
 if __name__ == "__main__":

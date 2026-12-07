@@ -428,6 +428,62 @@ class IntModel:
         wq, ws = self.W(name)
         return I.weight_matmul(q, m, wq, ws), q, m
 
+    def op_d_ins(self):
+        """The width of the activation each weight matmul consumes.
+
+        In the model's op order: every layer's q, k, v, o, gate, up and down
+        projection. The o projection consumes the attention output, so its
+        width is the head count times the head dimension.
+        """
+        c = self.c
+        H = c["hidden_size"]
+        QD = c["num_attention_heads"] * c["head_dim"]
+        FF = c["intermediate_size"]
+        out = []
+        for _ in range(c["num_hidden_layers"]):
+            out.extend([H, H, H, QD, H, H, FF])
+        return out
+
+    def training_trace(self, ids):
+        """The training forward pass: every weight matmul's quantized input.
+
+        This is the forward pass the backward pass differentiates, so the
+        activations are the ones the training used. The forward runs over the
+        positions that have a target, so the last token of the sequence is a
+        target and not an input.
+
+        Returns a list of (op, rows, d_in, q): the op is the matmul's index
+        in the model, which is the index the proof of work's ticket names;
+        the rows are the positions; the d_in is the width of the activation
+        the matmul consumed; the q is the int8 activation, row after row.
+
+        The decoder head is not among them: it is not ticket-eligible.
+        """
+        c = self.c
+        T = len(ids)
+        assert 1 < T <= c["max_positions"]
+        assert self.exponent_scales, "the training forward pass needs the v1 decoder profile"
+        d_ins = self.op_d_ins()
+        P = T - 1
+        ids_f = np.asarray(ids)[:P]
+        eq = self.t["embed.q"][ids_f].astype(np.int64)
+        es = np.asarray(self.t["embed.s"][ids_f], dtype=np.int64)
+        x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+        trace = []
+        for i in range(c["num_hidden_layers"]):
+            x, cache = self._layer_fwd(x, i)
+            _, q_q, _, k_q, _, v_q, _ = cache["qkv"]
+            _, o_q, _ = cache["o_proj"]
+            _, _, g_q, _, _, u_q, _ = cache["ffn"]
+            _, dn_q, _ = cache["down_proj"]
+            base = i * 7
+            for j, one in enumerate((q_q, k_q, v_q, o_q, g_q, u_q, dn_q)):
+                # The quantization is (T, groups, GROUP); the activation is
+                # (T, d_in), row after row.
+                trace.append((base + j, P, d_ins[base + j],
+                              one.reshape(P, d_ins[base + j])))
+        return trace
+
     def _layer_fwd(self, x, i):
         """One layer, forward, with everything the backward needs."""
         c = self.c

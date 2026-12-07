@@ -983,6 +983,15 @@ BOOST_AUTO_TEST_CASE(powv3_panel_is_recomputed)
     BOOST_REQUIRE_EQUAL(recomputed.size(), hit.panel.size());
     BOOST_CHECK(recomputed == hit.panel);
 
+    // The panel of a fixed tile, as a golden value: the SDK's counterpart of
+    // this computation has to reach the same bytes.
+    {
+        std::vector<int8_t> golden;
+        BOOST_REQUIRE(intmodel::PoWPanel(trace, 0, 0, 0, r, golden));
+        BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(golden.data()), golden.size()),
+                          "754d9f0083809e8bf0f7e4ef0d5ebbe34805903a7782a457b4d86da6ef786f42");
+    }
+
     // The check the validator makes: the block's panel is the model's
     // activation panel for this batch.
     std::string why;
