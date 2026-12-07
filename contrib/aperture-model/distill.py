@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The ApertureCoin developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or https://opensource.org/license/mit/.
+"""Build an epoch's assets: the corpus, the student, and the chain's parameters.
+
+The proof of work is the training, and the training needs an epoch: a corpus
+to train on and a student to train (doc/pouw-v3.md). This tool produces all
+three pieces from a teacher model and a prompt set, in the order
+doc/distillation.md gives:
+
+  1. corpus   the teacher's outputs on the prompts, as token sequences,
+              encoded canonically and committed by their Merkle root;
+  2. student  the incumbent trained over that corpus by the round's own loop,
+              saved as an .apm file;
+  3. epoch    the chain parameters that pin both: the corpus's root and
+              length, the student's weights root, the batch size, the seed
+              and the optimizer's constants.
+
+The three are one command each, and each prints what the next one needs:
+
+    python3 distill.py corpus  --teacher T.apm --prompts prompts.txt --out corpus.bin
+    python3 distill.py student --incumbent S0.apm --corpus corpus.bin --out S1.apm
+    python3 distill.py epoch   --corpus corpus.bin --student S1.apm --batch-size 8
+
+The teacher is any model in the integer decoder profile, and the decoding is
+either greedy (the default, fully deterministic) or seeded sampling. The
+corpus is committed by hash rather than regenerated and compared, because a
+teacher's own non-determinism (batching, kernels) is not in the chain's hands.
+
+The student's training is the Python reference round, which is exact but
+slow; the node's `replayround` RPC runs the same loop in C++ when speed
+matters. Both reach the same weights, and that equality is a test.
+"""
+
+import argparse
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from aperture_model import apm  # noqa: E402
+from aperture_model import round as roundmod  # noqa: E402
+from aperture_model.qwen3 import IntModel  # noqa: E402
+
+ONE = 1 << 16
+
+
+def read_prompts(path):
+    """One prompt per line. Blank lines and lines starting with '#' are skipped."""
+    prompts = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            prompts.append(line)
+    return prompts
+
+
+def generate(model, ids, max_new, temperature=0, top_k=0, rng=None):
+    """Continue a token sequence deterministically.
+
+    Greedy when temperature is 0: the token with the largest logit, ties
+    broken by the smaller index (the profile's decode). Otherwise the logits
+    are divided by the temperature and sampled, after a top-k cut, from the
+    seeded generator - which is reproducible on one machine, and is why the
+    corpus is committed by hash rather than regenerated.
+    """
+    ids = list(ids)
+    eos = model.c.get("eos_token_id")
+    max_positions = model.c["max_positions"]
+    out = []
+    for _ in range(max_new):
+        if len(ids) >= max_positions:
+            break
+        logits = model.logits(ids)
+        if temperature <= 0:
+            nxt = int(np.argmax(logits))
+        else:
+            z = logits.astype(np.float64) / (temperature / ONE)
+            if top_k > 0 and top_k < len(z):
+                cut = np.sort(z)[-top_k]
+                z = np.where(z >= cut, z, -np.inf)
+            z -= z.max()
+            p = np.exp(z)
+            p /= p.sum()
+            nxt = int(rng.choice(len(p), p=p))
+        ids.append(nxt)
+        out.append(nxt)
+        if eos is not None and nxt == eos:
+            break
+    return out
+
+
+def cmd_corpus(args):
+    model = IntModel(args.teacher)
+    prompts = read_prompts(args.prompts)
+    if not prompts:
+        sys.exit("the prompt file has no prompts")
+    rng = np.random.default_rng(args.seed)
+    sequences = []
+    for prompt in prompts:
+        ids = list(prompt.encode())
+        if len(ids) >= model.c["max_positions"]:
+            print("skipping a prompt of %d tokens: it does not fit" % len(ids), file=sys.stderr)
+            continue
+        cont = generate(model, ids, args.max_new, args.temperature, args.top_k, rng)
+        seq = ids + cont
+        if len(seq) < 2:
+            continue
+        sequences.append(seq)
+    if not sequences:
+        sys.exit("no prompt produced a trainable sequence")
+    root = roundmod.corpus_root(sequences)
+    with open(args.out, "wb") as f:
+        f.write(roundmod.corpus_encode(sequences))
+    lens = [len(s) for s in sequences]
+    print("corpus: %d sequences, %d-%d tokens, root %s" % (len(sequences), min(lens), max(lens), root.hex()))
+    print("written to %s" % args.out)
+
+
+def cmd_student(args):
+    with open(args.corpus, "rb") as f:
+        sequences = roundmod.corpus_decode(f.read())
+    model = IntModel(args.incumbent)
+    roundmod.run_round(model, sequences, args.lr, args.beta1, args.beta2, args.eps, args.repetitions)
+    tensors = [(name, arr) for name, arr in model.t.items()]
+    root, mid = apm.write(args.out, model.c, tensors)
+    print("student: %d matrices trained over %d sequences x %d repetitions"
+          % (len(roundmod.matrices(model)), len(sequences), args.repetitions))
+    print("weights root %s" % root)
+    print("model id     %s" % mid)
+    print("written to %s" % args.out)
+
+
+def cmd_epoch(args):
+    with open(args.corpus, "rb") as f:
+        sequences = roundmod.corpus_decode(f.read())
+    root = roundmod.corpus_root(sequences)
+    weights = apm.blake3_file(args.student)
+    seed = args.seed if args.seed else os.urandom(32).hex()
+    if len(seed) != 64 or any(c not in "0123456789abcdef" for c in seed.lower()):
+        sys.exit("the seed has to be 32 bytes of hex")
+    if args.batch_size < 1 or args.batch_size > len(sequences):
+        sys.exit("the batch size has to be between 1 and the corpus's %d sequences" % len(sequences))
+    print("        // The epoch: corpus %s (%d sequences), student %s"
+          % (root.hex(), len(sequences), weights))
+    print("        consensus.nPowV3Height = 1;")
+    print("        consensus.nPowV3Rank = %d;" % args.rank)
+    print('        consensus.powV3CorpusRoot = "%s";' % root.hex())
+    print("        consensus.powV3CorpusLen = %d;" % len(sequences))
+    print('        consensus.powV3WeightsRoot = "%s";' % weights)
+    print("        consensus.powV3BatchSize = %d;" % args.batch_size)
+    print('        consensus.powV3Seed = "%s";' % seed)
+    print("        consensus.powV3LrQ16 = %d;" % args.lr)
+    print("        consensus.powV3Beta1Q16 = %d;" % args.beta1)
+    print("        consensus.powV3Beta2Q16 = %d;" % args.beta2)
+    print("        consensus.powV3EpsQ16 = %d;" % args.eps)
+    print()
+    print("# The epoch's corpus file for -powv3corpus: %s" % os.path.abspath(args.corpus))
+    print("# The epoch's student file for -powv3model: %s" % os.path.abspath(args.student))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("corpus", help="the teacher's outputs on the prompts, as a committed corpus")
+    c.add_argument("--teacher", required=True, help="the teacher model (.apm)")
+    c.add_argument("--prompts", required=True, help="one prompt per line")
+    c.add_argument("--out", required=True, help="the corpus file, in its canonical encoding")
+    c.add_argument("--max-new", type=int, default=32, help="the most tokens to generate per prompt")
+    c.add_argument("--temperature", type=int, default=0, help="Q16 sampling temperature (0 = greedy)")
+    c.add_argument("--top-k", type=int, default=0, help="keep the k most likely tokens (0 = all)")
+    c.add_argument("--seed", type=int, default=1, help="the sampling generator's seed")
+    c.set_defaults(fn=cmd_corpus)
+
+    s = sub.add_parser("student", help="train the incumbent over the corpus by the round's loop")
+    s.add_argument("--incumbent", required=True, help="the model a round starts from (.apm)")
+    s.add_argument("--corpus", required=True, help="the corpus file")
+    s.add_argument("--out", required=True, help="the trained student (.apm)")
+    for name, default in (("lr", 4096), ("beta1", 58982), ("beta2", 58982), ("eps", 1)):
+        s.add_argument("--" + name, type=int, default=default, help="Q16, the optimizer's constant")
+    s.add_argument("--repetitions", type=int, default=1, help="passes over the corpus")
+    s.set_defaults(fn=cmd_student)
+
+    e = sub.add_parser("epoch", help="the chain parameters that pin the epoch")
+    e.add_argument("--corpus", required=True, help="the corpus file")
+    e.add_argument("--student", required=True, help="the student (.apm)")
+    e.add_argument("--batch-size", type=int, required=True, help="sequences per block")
+    e.add_argument("--rank", type=int, default=32, help="the ticket rank")
+    e.add_argument("--seed", default="", help="32 bytes of hex (default: a fresh random one)")
+    for name, default in (("lr", 4096), ("beta1", 58982), ("beta2", 58982), ("eps", 1)):
+        e.add_argument("--" + name, type=int, default=default, help="Q16, the optimizer's constant")
+    e.set_defaults(fn=cmd_epoch)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -34,6 +34,16 @@ def blake3_hex(data):
     return _blake3(data).hexdigest()
 
 
+def blake3_bytes(*parts):
+    """BLAKE3 of the concatenation of the parts."""
+    if _blake3 is None:  # pragma: no cover
+        raise ImportError("the blake3 package is required")
+    h = _blake3()
+    for p in parts:
+        h.update(p)
+    return h.digest()
+
+
 def blake3_file(path):
     h = _blake3()
     with open(path, "rb") as f:

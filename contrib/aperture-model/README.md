@@ -13,9 +13,13 @@ Tooling for the model that ApertureCoin's rounds train
 - `aperture_model/round.py`: the round: the corpus, the inputs' canonical
   encoding and the training loop.
 - `aperture_model/powv3.py`: the epoch's spec, the batch and the panel.
+- `distill.py`: builds an epoch's assets - the corpus from a teacher's
+  outputs on a prompt set, the student trained over it, and the chain
+  parameters that pin both (`doc/distillation.md`, `doc/pouw-v3.md`).
 - `test/test_intprofile.py`: golden vectors that every implementation must
   reproduce.
 - `test/test_round.py`, `test/test_roundrun.py`: the round's golden values.
+- `test/test_distill.py`: the epoch builder over the tiny models.
 
 The model's own conversion is not here yet: the epoch's student is a
 distilled model, and the conversion that turns it into the integer profile

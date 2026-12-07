@@ -58,6 +58,12 @@ weeks; the soak below is the long pole.
       if `powLimit` is too easy, the first blocks arrive faster than the
       120 s target until ASERT catches up. Aim for block 1 taking at least
       60 s at the expected launch hash rate.
+- [ ] The epoch is built and announced: the corpus and the student exist,
+      `contrib/aperture-model/distill.py epoch` has emitted the chain
+      parameters, and `CMainParams` carries the corpus root and length, the
+      student's weights root, the batch size, the seed and the optimizer's
+      constants (`doc/pouw-v3.md`, `doc/distillation.md`). Until then a
+      mainnet node refuses to start, which is the honest answer.
 - [ ] The development fund script is set from the key ceremony
       (`doc/devfund-key-ceremony.md`). The unspendable placeholder is gone.
 - [ ] No premine and no special allocations. Genesis pays only the unspendable
