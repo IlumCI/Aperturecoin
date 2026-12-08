@@ -25,6 +25,7 @@ void Registry::Apply(const Delta& delta)
     }
     for (const RoundCommit& commit : delta.committed) {
         RoundRecord& record = m_rounds[commit.round_id];
+        record.round_id = commit.round_id;
         // The first commit of a round is the round's plan: a second commit with
         // another plan would be a second reading of the same round.
         if (!record.committed) {
@@ -36,12 +37,34 @@ void Registry::Apply(const Delta& delta)
     for (const Settlement& settlement : delta.settled) {
         m_families[settlement.family].push_back(settlement);
         RoundRecord& record = m_rounds[settlement.att.round_id];
+        record.round_id = settlement.att.round_id;
         // The first settlement of a round is its result; a conflict is
         // refused by the settlement rule before it reaches the registry.
         if (!record.settled) {
             record.settled = true;
+            record.settle_height = delta.height;
             record.result_root = settlement.att.result_root;
         }
+    }
+    for (const DisputeRecord& dispute : delta.disputes) {
+        RoundRecord& record = m_rounds[dispute.round_id];
+        record.round_id = dispute.round_id;
+        // One dispute per round: the first one names the bond at stake.
+        if (!record.disputed) {
+            record.disputed = true;
+            record.dispute_height = dispute.height;
+            record.dispute_bond = dispute.bond;
+        }
+    }
+    for (const ResolutionRecord& resolution : delta.resolutions) {
+        RoundRecord& record = m_rounds[resolution.round_id];
+        record.round_id = resolution.round_id;
+        if (record.resolved) continue;
+        record.resolved = true;
+        // Overturned when the re-sampled committee reached a different result;
+        // the record then becomes theirs.
+        record.overturned = resolution.att.result_root != record.result_root;
+        if (record.overturned) record.result_root = resolution.att.result_root;
     }
 }
 
@@ -104,6 +127,68 @@ Record BestRecord(const std::vector<Settlement>* history, Metric metric, int64_t
         best.heldout_hash = settlement.att.heldout_hash;
     }
     return best;
+}
+
+bool CheckDispute(const Dispute& dispute, const RoundRecord* round, int height, std::string& why)
+{
+    if (!round || !round->settled) {
+        why = strprintf("round %u has not settled", dispute.round_id);
+        return false;
+    }
+    if (round->disputed) {
+        why = strprintf("round %u is already disputed", dispute.round_id);
+        return false;
+    }
+    if (height <= round->settle_height || height > round->settle_height + DISPUTE_WINDOW) {
+        why = strprintf("the dispute is outside round %u's window", dispute.round_id);
+        return false;
+    }
+    why.clear();
+    return true;
+}
+
+bool CheckResolution(const Resolution& resolution, const RoundRecord* round, const RegistrySnapshot& snapshot,
+                     const uint256& dispute_seed, const std::vector<MemberKey>& first_committee,
+                     size_t committee_size, size_t resolved_threshold, std::string& why)
+{
+    if (!round || !round->disputed) {
+        why = "the round is not disputed";
+        return false;
+    }
+    if (round->resolved) {
+        why = "the round is already resolved";
+        return false;
+    }
+    if (resolution.round_id != round->round_id || resolution.att.round_id != resolution.round_id) {
+        why = "the statement is for another round";
+        return false;
+    }
+    // The re-sample: the same slot method, with the first committee's weight
+    // removed, so a dispute cannot re-draw its own judges.
+    std::vector<uint64_t> bonds;
+    for (const Entry& entry : snapshot.evaluators) {
+        const bool excluded = std::find(first_committee.begin(), first_committee.end(), entry.evaluator.key)
+                              != first_committee.end();
+        bonds.push_back(!excluded && IsVested(entry, snapshot.height, snapshot.vesting_blocks) ? entry.bond_value : 0);
+    }
+    const std::vector<size_t> drawn = SampleCommittee(dispute_seed, bonds, committee_size);
+    if (drawn.size() < resolved_threshold) {
+        why = "the registry cannot supply a committee of the resolution's size";
+        return false;
+    }
+    std::vector<MemberKey> committee;
+    for (size_t i : drawn) committee.push_back(snapshot.evaluators[i].evaluator.key);
+    std::vector<SignedAttestation> matched;
+    if (!MatchSignatures(resolution.att, resolution.sigs, committee, matched)) {
+        why = "a signature matches no drawn member";
+        return false;
+    }
+    if (matched.size() < resolved_threshold) {
+        why = "the re-sampled committee's threshold is not met";
+        return false;
+    }
+    why.clear();
+    return true;
 }
 
 bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Registry& registry, std::string& why)

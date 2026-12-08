@@ -33,6 +33,31 @@ research::Entry EntryAt(const COutPoint& bond, uint64_t value, int height)
     return entry;
 }
 
+// The pinned member and its signature over `Example()`, from the attestation
+// tests (the key is secret bytes 1 repeated 32 times, the signature is the
+// Python reference's).
+const char* const MEMBER_SIG = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec";
+
+research::MemberKey Key()
+{
+    const std::vector<unsigned char> bytes = ParseHex("1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f");
+    uint256 key;
+    std::copy(bytes.begin(), bytes.end(), key.begin());
+    return key;
+}
+
+research::Attestation Example()
+{
+    research::Attestation att;
+    att.round_id = 7;
+    for (size_t i = 0; i < 32; ++i) {
+        att.result_root.begin()[i] = i;
+        att.heldout_hash.begin()[i] = 32 + i;
+    }
+    att.score_q16 = -123456789;
+    return att;
+}
+
 research::Settlement SettlementAt(uint64_t round_id, const uint256& result, int64_t score)
 {
     research::Settlement st;
@@ -185,6 +210,113 @@ BOOST_AUTO_TEST_CASE(a_slashed_bond_is_out_for_good)
     again.added.push_back(EntryAt(bond, 1000, 3));
     registry.Apply(again);
     BOOST_CHECK(registry.Evaluators().empty());
+}
+
+BOOST_AUTO_TEST_CASE(a_dispute_needs_a_settled_round_and_its_window)
+{
+    research::Registry registry;
+    std::string why;
+    research::Dispute dispute;
+    dispute.round_id = 7;
+    BOOST_CHECK(!research::CheckDispute(dispute, registry.Round(7), 10, why));
+    BOOST_CHECK(why.find("has not settled") != std::string::npos);
+
+    research::Delta settled;
+    settled.height = 100;
+    settled.settled.push_back(SettlementAt(7, Hash(1), 0));
+    registry.Apply(settled);
+
+    // The window is (settle height, settle height + 144].
+    BOOST_CHECK(!research::CheckDispute(dispute, registry.Round(7), 100, why));
+    BOOST_CHECK(research::CheckDispute(dispute, registry.Round(7), 101, why));
+    BOOST_CHECK(research::CheckDispute(dispute, registry.Round(7), 100 + research::DISPUTE_WINDOW, why));
+    BOOST_CHECK(!research::CheckDispute(dispute, registry.Round(7), 100 + research::DISPUTE_WINDOW + 1, why));
+
+    research::Delta disputed;
+    disputed.height = 101;
+    disputed.disputes.push_back({7, COutPoint{Hash(9), 0}, 101});
+    registry.Apply(disputed);
+    BOOST_CHECK(!research::CheckDispute(dispute, registry.Round(7), 102, why));
+    BOOST_CHECK(why.find("already disputed") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(the_resample_excludes_the_first_committee)
+{
+    // The pinned member is the only registered evaluator.
+    research::Entry entry;
+    entry.evaluator.key = Key();
+    entry.bond = COutPoint{Hash(1), 0};
+    entry.height = 0;
+    entry.bond_value = 1000;
+    research::RegistrySnapshot snapshot{{entry}, 4032, 4032};
+
+    research::Resolution resolution;
+    resolution.round_id = 7;
+    resolution.att = Example();
+    resolution.sigs.push_back(ParseHex(MEMBER_SIG));
+    const uint256 seed = Hash(77);
+    std::string why;
+
+    research::Registry registry;
+    BOOST_CHECK(!research::CheckResolution(resolution, registry.Round(7), snapshot, seed, {}, 1, 1, why));
+    BOOST_CHECK(why.find("not disputed") != std::string::npos);
+
+    research::Delta settled;
+    settled.height = 100;
+    settled.settled.push_back(SettlementAt(7, Hash(1), 0));
+    registry.Apply(settled);
+    research::Delta disputed;
+    disputed.height = 101;
+    disputed.disputes.push_back({7, COutPoint{Hash(9), 0}, 101});
+    registry.Apply(disputed);
+
+    // The first committee was the pinned member: excluded, no one is left.
+    BOOST_CHECK(!research::CheckResolution(resolution, registry.Round(7), snapshot, seed, std::vector<research::MemberKey>{Key()}, 1, 1, why));
+    BOOST_CHECK(why.find("cannot supply") != std::string::npos);
+    // With the first committee someone else, the pinned member is drawn and signs.
+    uint256 other = Key();
+    other.begin()[0] ^= 1;
+    BOOST_CHECK(research::CheckResolution(resolution, registry.Round(7), snapshot, seed, std::vector<research::MemberKey>{other}, 1, 1, why));
+
+    // A resolution of another round is refused.
+    research::Resolution wrong = resolution;
+    wrong.round_id = 8;
+    wrong.att.round_id = 8;
+    BOOST_CHECK(!research::CheckResolution(wrong, registry.Round(7), snapshot, seed, std::vector<research::MemberKey>{other}, 1, 1, why));
+    BOOST_CHECK(why.find("another round") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_resolution_overturns_or_upholds)
+{
+    research::Registry registry;
+    research::Delta settled;
+    settled.height = 100;
+    settled.settled.push_back(SettlementAt(7, Hash(1), 0));
+    registry.Apply(settled);
+    research::Delta disputed;
+    disputed.height = 101;
+    disputed.disputes.push_back({7, COutPoint{Hash(9), 0}, 101});
+    registry.Apply(disputed);
+
+    // The re-sampled committee reached the same result: upheld.
+    research::Delta upheld;
+    upheld.height = 110;
+    upheld.resolutions.push_back({7, SettlementAt(7, Hash(1), 0).att, 110});
+    registry.Apply(upheld);
+    BOOST_CHECK(registry.Round(7)->resolved);
+    BOOST_CHECK(!registry.Round(7)->overturned);
+    BOOST_CHECK(*registry.RoundResult(7) == Hash(1));
+
+    // A second round, overturned: the record becomes the new result.
+    research::Registry second;
+    second.Apply(settled);
+    second.Apply(disputed);
+    research::Delta overturned;
+    overturned.height = 110;
+    overturned.resolutions.push_back({7, SettlementAt(7, Hash(2), 0).att, 110});
+    second.Apply(overturned);
+    BOOST_CHECK(second.Round(7)->overturned);
+    BOOST_CHECK(*second.RoundResult(7) == Hash(2));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

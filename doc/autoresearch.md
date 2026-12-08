@@ -326,8 +326,19 @@ Built and tested:
   weights root has to be that round's settled result (`powV3RoundId`);
 - **the diligence rule**: the members that were drawn and did not attest are
   slashed out of the registry - their bond is out for good, and it cannot
-  register again. The penalty's *amount* waits on a seizable bond; the
-  exclusion does not.
+  register again;
+- **the bond's seizure**: a bond is a P2WSH over `OP_TRUE`, and the chain's
+  rule is the whole authority over it. A registered bond is spent only as an
+  unbond (after vesting, back to the owner named at registration, less a fee)
+  or as a slash (with proof of equivocation - two conflicting attestations for
+  one round, both signed by the holder - burning at least half). Registration
+  is checked too: the bond output is a bond, and a bond registers once;
+- **the dispute game's rules**: a dispute may be posted inside 144 blocks of a
+  settlement, with a bond of its own; the resolution is the re-sampled
+  committee's - drawn with the dispute block's hash, from the registry at that
+  block, *without* the first committee - and it needs two thirds. The registry
+  records both, and the resolution overturns or upholds the round's record.
+  The losing side's bonds are slashed in the same block.
 
 - **the research pool's accounting** (`src/research/pool.{h,cpp}`): the
   subsidy share, the pool's accrual as a closed form over the halving eras,
@@ -346,8 +357,9 @@ That is the shared design fork, and it is the next piece. The pool is
 therefore **off on mainnet** (`nResearchBasisPoints = 0`) until the payout
 exists: a share nothing can spend is a burn of the issuance, not a pool.
 
-Also not built: the dispute game, the bond's seizure, and the market's
-interface. The family's metric and
+Also not built: a functional test of the dispute game (it needs a registry
+with enough evaluators to fill a 3x committee), the dispute's payout of its own
+bond beyond the slash, and the market's interface. The family's metric and
 margin are the same for every family in this first cut (bits per byte, lower
 is better, the default margin); giving each family its own is a parameter
 table, not a new mechanism.

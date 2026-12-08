@@ -36,6 +36,35 @@
  */
 namespace research {
 
+/** A dispute as the chain records it: the round, the disputer's bond and when. */
+struct DisputeRecord {
+    uint64_t round_id{0};
+    COutPoint bond;
+    int height{0};
+
+    SERIALIZE_METHODS(DisputeRecord, obj) { READWRITE(obj.round_id, obj.bond, obj.height); }
+};
+
+/** A resolution as the chain records it: the re-sampled committee's statement. */
+struct ResolutionRecord {
+    uint64_t round_id{0};
+    Attestation att;
+    int height{0};
+
+    SERIALIZE_METHODS(ResolutionRecord, obj) { READWRITE(obj.round_id, obj.att, obj.height); }
+};
+
+/**
+ * What a block's research content does to the registry: the bonds slashed,
+ * the disputes posted and the resolutions reached. ConnectBlock fills it while
+ * it validates, and ConnectTip stores it as the block's delta.
+ */
+struct Outcome {
+    std::vector<COutPoint> slashed;
+    std::vector<DisputeRecord> disputes;
+    std::vector<ResolutionRecord> resolutions;
+};
+
 /** One block's contribution to the registry. */
 struct Delta {
     /** The block's height, which the round records need. */
@@ -50,10 +79,15 @@ struct Delta {
     std::vector<Settlement> settled;
     /** Bonds whose holders were slashed in this block. */
     std::vector<COutPoint> slashed;
+    /** Disputes posted in this block. */
+    std::vector<DisputeRecord> disputes;
+    /** Resolutions posted in this block. */
+    std::vector<ResolutionRecord> resolutions;
 
     SERIALIZE_METHODS(Delta, obj)
     {
-        READWRITE(obj.height, obj.added, obj.removed, obj.committed, obj.settled, obj.slashed);
+        READWRITE(obj.height, obj.added, obj.removed, obj.committed, obj.settled, obj.slashed,
+                  obj.disputes, obj.resolutions);
     }
 
     bool operator==(const Delta& other) const
@@ -66,15 +100,24 @@ struct Delta {
 
 /** A round's record: its commit, and its settlement once it has one. */
 struct RoundRecord {
+    /** The round's id, which the record is keyed by. */
+    uint64_t round_id{0};
     bool committed{false};
     RoundCommit commit;
     int commit_height{0};
     bool settled{false};
+    int settle_height{0};
     uint256 result_root;
+    bool disputed{false};
+    int dispute_height{0};
+    COutPoint dispute_bond;
+    bool resolved{false};
+    bool overturned{false};
 
     SERIALIZE_METHODS(RoundRecord, obj)
     {
-        READWRITE(obj.committed, obj.commit, obj.commit_height, obj.settled, obj.result_root);
+        READWRITE(obj.round_id, obj.committed, obj.commit, obj.commit_height, obj.settled, obj.settle_height,
+                  obj.result_root, obj.disputed, obj.dispute_height, obj.dispute_bond, obj.resolved, obj.overturned);
     }
 };
 
@@ -156,6 +199,25 @@ bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Reg
  * chain's own record. The signatures are the settlement rule's.
  */
 bool CheckRoundSettlement(const Settlement& settlement, const RoundRecord* round, std::string& why);
+
+/**
+ * Whether a dispute may be posted: the round settled, it has not been
+ * disputed, and the dispute is inside the dispute window.
+ */
+bool CheckDispute(const Dispute& dispute, const RoundRecord* round, int height, std::string& why);
+
+/**
+ * Whether a resolution may be recorded: the round is disputed and unresolved,
+ * the statement is about that round, and the re-sampled committee - drawn with
+ * the dispute's seed, from the snapshot, without the first committee - reaches
+ * two thirds over it.
+ *
+ * `first_committee` is the committee that settled, excluded from the re-sample:
+ * a dispute that could re-draw its own judges would be no dispute.
+ */
+bool CheckResolution(const Resolution& resolution, const RoundRecord* round, const RegistrySnapshot& snapshot,
+                     const uint256& dispute_seed, const std::vector<MemberKey>& first_committee,
+                     size_t committee_size, size_t resolved_threshold, std::string& why);
 
 /**
  * A family's record: the best settled result so far, under the family's

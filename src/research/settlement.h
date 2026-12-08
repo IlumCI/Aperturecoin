@@ -42,6 +42,58 @@ extern const char* const COMMIT_TAG;
 /** The tag of a slash's evidence marker. */
 extern const char* const SLASH_TAG;
 
+/** The tag of a dispute's marker. */
+extern const char* const DISPUTE_TAG;
+
+/** The tag of a resolution's marker. */
+extern const char* const RESOLUTION_TAG;
+
+/**
+ * The blocks a settlement may be disputed in, and the blocks a dispute may
+ * be resolved in (doc/research-market.md, "Round lifecycle").
+ */
+static constexpr int DISPUTE_WINDOW = 144;
+static constexpr int RESOLUTION_WINDOW = 288;
+
+/** The resolution's committee is this many times the settlement's. */
+static constexpr size_t DISPUTE_COMMITTEE_MULTIPLIER = 3;
+
+/**
+ * A dispute: someone with a bond at stake says the settlement is wrong.
+ *
+ * `OP_RETURN "APSD" <round id u64> <bond vout u16>` - the bond is the
+ * disputer's own, an output of the same transaction, and it is what pays if
+ * the dispute fails. The disputer is thereby an evaluator with something to
+ * lose, not a signature over a claim.
+ */
+struct Dispute {
+    uint64_t round_id{0};
+    uint16_t bond_vout{0};
+
+    SERIALIZE_METHODS(Dispute, obj) { READWRITE(obj.round_id, obj.bond_vout); }
+};
+
+CScript MakeDisputeScript(const Dispute& dispute);
+bool ParseDisputeScript(const CScript& script, Dispute& out);
+
+/**
+ * A resolution: the re-sampled committee's statement about the disputed round.
+ *
+ * `OP_RETURN "APSR" <round id u64> <attestation> <count u8> <sig 64>...` -
+ * the same attestation form the settlement uses, over the result the second
+ * committee reached, with its signatures.
+ */
+struct Resolution {
+    uint64_t round_id{0};
+    Attestation att;
+    std::vector<MemberSig> sigs;
+
+    SERIALIZE_METHODS(Resolution, obj) { READWRITE(obj.round_id, obj.att, obj.sigs); }
+};
+
+CScript MakeResolutionScript(const Resolution& resolution);
+bool ParseResolutionScript(const CScript& script, Resolution& out);
+
 /**
  * A round's commit: the plan's commitment, before the round runs.
  *

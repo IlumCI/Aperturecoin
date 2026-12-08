@@ -16,6 +16,8 @@ namespace research {
 const char* const SETTLEMENT_TAG = "APSS";
 const char* const COMMIT_TAG = "APSC";
 const char* const SLASH_TAG = "APSL";
+const char* const DISPUTE_TAG = "APSD";
+const char* const RESOLUTION_TAG = "APSR";
 
 CScript MakeCommitScript(const RoundCommit& commit)
 {
@@ -95,6 +97,67 @@ bool ReadSig(CScript::const_iterator& pc, const CScript& script, MemberSig& out)
 }
 
 } // namespace
+
+CScript MakeDisputeScript(const Dispute& dispute)
+{
+    std::vector<unsigned char> round(8), bond(2);
+    WriteLE64(round.data(), dispute.round_id);
+    WriteLE16(bond.data(), dispute.bond_vout);
+    return CScript() << OP_RETURN << std::vector<unsigned char>(DISPUTE_TAG, DISPUTE_TAG + std::strlen(DISPUTE_TAG))
+                     << round << bond;
+}
+
+bool ParseDisputeScript(const CScript& script, Dispute& out)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != std::strlen(DISPUTE_TAG) ||
+        std::memcmp(data.data(), DISPUTE_TAG, data.size()) != 0) {
+        return false;
+    }
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 8) return false;
+    out.round_id = ReadLE64(data.data());
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 2) return false;
+    out.bond_vout = ReadLE16(data.data());
+    return pc == script.end();
+}
+
+CScript MakeResolutionScript(const Resolution& resolution)
+{
+    std::vector<unsigned char> round(8);
+    WriteLE64(round.data(), resolution.round_id);
+    CScript script = CScript() << OP_RETURN
+                               << std::vector<unsigned char>(RESOLUTION_TAG, RESOLUTION_TAG + std::strlen(RESOLUTION_TAG))
+                               << round << Encode(resolution.att)
+                               << std::vector<unsigned char>{static_cast<unsigned char>(resolution.sigs.size())};
+    for (const MemberSig& sig : resolution.sigs) script << sig;
+    return script;
+}
+
+bool ParseResolutionScript(const CScript& script, Resolution& out)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != std::strlen(RESOLUTION_TAG) ||
+        std::memcmp(data.data(), RESOLUTION_TAG, data.size()) != 0) {
+        return false;
+    }
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 8) return false;
+    out.round_id = ReadLE64(data.data());
+    if (!ReadAttestation(pc, script, out.att)) return false;
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 1) return false;
+    const size_t count = data[0];
+    out.sigs.clear();
+    for (size_t i = 0; i < count; ++i) {
+        if (!ReadSig(pc, script, data)) return false;
+        out.sigs.push_back(data);
+    }
+    return pc == script.end();
+}
 
 bool IsSlashScript(const CScript& script)
 {

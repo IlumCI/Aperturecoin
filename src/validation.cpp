@@ -280,6 +280,42 @@ research::Registry ReplayTo(const CBlockIndex* tip)
     return registry;
 }
 
+/**
+ * The members of a settled round's first committee, and the ones that signed.
+ * The snapshot is the registry at the reveal deadline, and the draw is the
+ * attestation's seed - the same draw the settlement's rule made, redone.
+ */
+bool FirstCommittee(const research::Registry& registry, const research::RoundRecord& round,
+                    const Consensus::Params& params, std::vector<research::MemberKey>& committee,
+                    std::vector<COutPoint>& signer_bonds)
+{
+    const research::Settlement* settled = nullptr;
+    for (const auto& [family, settlements] : registry.Families()) {
+        for (const research::Settlement& st : settlements) {
+            if (st.att.round_id == round.round_id) settled = &st;
+        }
+    }
+    if (!settled) return false;
+    const CBlockIndex* snapshot = ::ChainActive()[round.commit_height + research::REVEAL_WINDOW];
+    if (!snapshot) return false;
+    const research::Registry at = ReplayTo(snapshot);
+    std::vector<research::Entry> entries;
+    for (const auto& [bond, entry] : at.Evaluators()) entries.push_back(entry);
+    const std::vector<size_t> drawn = research::SampleFromRegistry(settled->att.seed, entries, snapshot->nHeight,
+                                                                    params.nCommitteeSize, params.nEvaluatorVesting);
+    committee.clear();
+    for (size_t i : drawn) committee.push_back(entries[i].evaluator.key);
+    std::vector<research::SignedAttestation> matched;
+    if (!research::MatchSignatures(settled->att, settled->sigs, committee, matched)) return false;
+    signer_bonds.clear();
+    for (const research::SignedAttestation& m : matched) {
+        for (const auto& [bond, entry] : at.Evaluators()) {
+            if (entry.evaluator.key == m.key) signer_bonds.push_back(bond);
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 research::Registry GetResearchRegistry(const CBlockIndex* tip)
@@ -2045,7 +2081,7 @@ static int64_t nBlocksTotal = 0;
  *  can fail if those validity checks fail (among other reasons). */
 bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams, bool fJustCheck,
-                  std::vector<COutPoint>* slashed)
+                  research::Outcome* research_out)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
@@ -2133,10 +2169,10 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 // The members that were drawn and stayed silent lose their
                 // bonds (the diligence rule). The bond is matched by key in the
                 // same snapshot the draw used.
-                if (slashed) {
+                if (research_out) {
                     for (const research::MemberKey& key : absent) {
                         for (const auto& [bond, entry] : snapshot_registry.Evaluators()) {
-                            if (entry.evaluator.key == key) slashed->push_back(bond);
+                            if (entry.evaluator.key == key) research_out->slashed.push_back(bond);
                         }
                     }
                 }
@@ -2161,7 +2197,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                     if (spend == research::BondSpend::INVALID) {
                         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-bond-spend", why);
                     }
-                    if (spend == research::BondSpend::SLASH && slashed) slashed->push_back(in.prevout);
+                    if (spend == research::BondSpend::SLASH && research_out) research_out->slashed.push_back(in.prevout);
                 }
             }
             for (uint32_t vout = 0; vout < tx.vout.size(); ++vout) {
@@ -2177,6 +2213,80 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 const COutPoint outpoint(tx.GetHash(), evaluator.bond_vout);
                 if (registry.Evaluators().count(outpoint) || registry.Slashed().count(outpoint)) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-evaluator-registration", "the bond is already registered");
+                }
+            }
+        }
+    }
+
+    // The dispute and its resolution (doc/autoresearch.md): a settled round can
+    // be disputed inside its window, and the dispute is resolved by a committee
+    // re-sampled without the first one. The losing side's bonds are slashed.
+    if (!fJustCheck) {
+        const research::Registry registry = GetResearchRegistry(pindex->pprev);
+        const Consensus::Params& params = chainparams.GetConsensus();
+        for (const auto& ptx : block.vtx) {
+            const CTransaction& tx = *ptx;
+            for (const CTxOut& out : tx.vout) {
+                research::Dispute dispute;
+                if (research::ParseDisputeScript(out.scriptPubKey, dispute)) {
+                    std::string why;
+                    const research::RoundRecord* round = registry.Round(dispute.round_id);
+                    if (!research::CheckDispute(dispute, round, pindex->nHeight, why)) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-dispute", why);
+                    }
+                    if (dispute.bond_vout >= tx.vout.size() ||
+                        tx.vout[dispute.bond_vout].scriptPubKey != research::BondScript()) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-dispute", "the dispute's bond is not a bond");
+                    }
+                    if (research_out) {
+                        research_out->disputes.push_back({dispute.round_id, COutPoint(tx.GetHash(), dispute.bond_vout), pindex->nHeight});
+                    }
+                    continue;
+                }
+                research::Resolution resolution;
+                if (research::ParseResolutionScript(out.scriptPubKey, resolution)) {
+                    std::string why;
+                    const research::RoundRecord* round = registry.Round(resolution.round_id);
+                    if (!round || !round->disputed) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-resolution", "the round is not disputed");
+                    }
+                    if (pindex->nHeight > round->dispute_height + research::RESOLUTION_WINDOW) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-resolution", "the resolution is outside the window");
+                    }
+                    const CBlockIndex* dispute_block = ::ChainActive()[round->dispute_height];
+                    if (!dispute_block) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-resolution", "the dispute's block is not on the chain");
+                    }
+                    // The re-sample's snapshot is the registry at the dispute,
+                    // and its seed is that block's hash: the disputer cannot
+                    // choose the judges, and neither can the submitter.
+                    const research::Registry at = ReplayTo(dispute_block);
+                    research::RegistrySnapshot snapshot;
+                    for (const auto& [bond, entry] : at.Evaluators()) snapshot.evaluators.push_back(entry);
+                    snapshot.height = dispute_block->nHeight;
+                    snapshot.vesting_blocks = params.nEvaluatorVesting;
+                    std::vector<research::MemberKey> first;
+                    std::vector<COutPoint> first_signers;
+                    if (!FirstCommittee(registry, *round, params, first, first_signers)) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-resolution", "the first committee cannot be redone");
+                    }
+                    const size_t resampled = params.nCommitteeSize * research::DISPUTE_COMMITTEE_MULTIPLIER;
+                    const size_t resolved_threshold = resampled * 2 / 3;
+                    if (!research::CheckResolution(resolution, round, snapshot, dispute_block->GetBlockHash(), first,
+                                                   resampled, resolved_threshold, why)) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-resolution", why);
+                    }
+                    if (research_out) {
+                        research_out->resolutions.push_back({resolution.round_id, resolution.att, pindex->nHeight});
+                        if (resolution.att.result_root != round->result_root) {
+                            // Overturned: the members that signed the wrong result pay.
+                            research_out->slashed.insert(research_out->slashed.end(), first_signers.begin(), first_signers.end());
+                        } else {
+                            // Upheld: the dispute's bond pays.
+                            research_out->slashed.push_back(round->dispute_bond);
+                        }
+                    }
+                    continue;
                 }
             }
         }
@@ -2842,16 +2952,16 @@ bool CChainState::ConnectTip(BlockValidationState& state, const CChainParams& ch
         pthisBlock = pblock;
     }
     const CBlock& blockConnecting = *pthisBlock;
-    // The settlement's diligence rule fills this: the bonds of the members that
-    // were drawn and did not attest, which the registry's delta carries.
-    std::vector<COutPoint> slashed;
+    // What the research rules make of this block: the bonds they slash, the
+    // disputes and resolutions they record. The registry's delta carries them.
+    research::Outcome outcome;
     // Apply the block atomically to the chain state.
     int64_t nTime2 = GetTimeMicros(); nTimeReadFromDisk += nTime2 - nTime1;
     int64_t nTime3;
     LogPrint(BCLog::BENCH, "  - Load block from disk: %.2fms [%.2fs]\n", (nTime2 - nTime1) * MILLI, nTimeReadFromDisk * MICRO);
     {
         CCoinsViewCache view(&CoinsTip());
-        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams, false, &slashed);
+        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams, false, &outcome);
         GetMainSignals().BlockChecked(blockConnecting, state);
         if (!rv) {
             if (state.IsInvalid())
@@ -2869,7 +2979,9 @@ bool CChainState::ConnectTip(BlockValidationState& state, const CChainParams& ch
     {
         const research::Registry parent = GetResearchRegistry(pindexNew->pprev);
         research::Delta delta = ResearchDeltaOf(blockConnecting, parent, pindexNew->nHeight);
-        delta.slashed = slashed;
+        delta.slashed = std::move(outcome.slashed);
+        delta.disputes = std::move(outcome.disputes);
+        delta.resolutions = std::move(outcome.resolutions);
         if (!pblocktree->WriteResearchDelta(pindexNew->GetBlockHash(), delta)) {
             return AbortNode(state, "Failed to write the research registry's delta");
         }
