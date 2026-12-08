@@ -103,6 +103,11 @@ class ResearchRegistryTest(BitcoinTestFramework):
         self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att)))])
         node.generatetoaddress(1, addr)
 
+        # A restart comes back before the node has re-activated its tip, so
+        # the chain has to be at the height again before the registry is asked.
+        const_tip = node.getblockcount()
+        self.restart_node(0)
+        self.wait_until(lambda: node.getblockcount() == const_tip)
         state = node.getresearchstate()
         # The RPC prints uint256 values in their display order, which is the
         # reverse of the byte order the attestation encodes.
@@ -122,7 +127,9 @@ class ResearchRegistryTest(BitcoinTestFramework):
 
         self.log.info("The registry is rebuilt from the chain after a restart")
         before = node.getresearchstate()
+        const_tip = node.getblockcount()
         self.restart_node(0)
+        self.wait_until(lambda: self.nodes[0].getblockcount() == const_tip)
         assert_equal(self.nodes[0].getresearchstate(), before)
 
 

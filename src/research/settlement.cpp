@@ -57,14 +57,15 @@ bool ParseSettlementScript(const CScript& script, Settlement& out)
     // Decode the fixed-width fields from the encoding, and refuse anything whose tag or layout
     // is not the canonical one: a parser that accepted a second reading would let two nodes
     // disagree about what was signed.
-    static const char* const TAG = "ApertureAttestation/v1";
+    static const char* const TAG = "ApertureAttestation/v2";
     const size_t tag_len = std::strlen(TAG);
-    if (data.size() != tag_len + 8 + 32 + 8 + 32 || std::memcmp(data.data(), TAG, tag_len) != 0) return false;
+    if (data.size() != tag_len + 8 + 32 + 8 + 32 + 32 || std::memcmp(data.data(), TAG, tag_len) != 0) return false;
     const unsigned char* p = data.data() + tag_len;
     out.att.round_id = ReadLE64(p); p += 8;
     std::copy(p, p + 32, out.att.result_root.begin()); p += 32;
     out.att.score_q16 = static_cast<int64_t>(ReadLE64(p)); p += 8;
-    std::copy(p, p + 32, out.att.heldout_hash.begin());
+    std::copy(p, p + 32, out.att.heldout_hash.begin()); p += 32;
+    std::copy(p, p + 32, out.att.seed.begin());
     // The re-encoding is the check that nothing was dropped or reordered.
     return Encode(out.att) == data;
 }
@@ -139,6 +140,22 @@ bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttes
     }
     why.clear();
     return true;
+}
+
+bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
+                     const RegistrySnapshot& snapshot, size_t k, size_t threshold,
+                     const Record& record, Metric metric, int64_t margin_q16, std::string& why)
+{
+    // The committee is a function of the signed statement and the registry,
+    // not of the signatures: a member cannot add itself by signing.
+    const std::vector<size_t> drawn = SampleFromRegistry(settlement.att.seed, snapshot.evaluators, snapshot.height, k);
+    if (drawn.size() < threshold) {
+        why = "the registry cannot supply a committee of the threshold's size";
+        return false;
+    }
+    std::vector<MemberKey> committee;
+    for (size_t i : drawn) committee.push_back(snapshot.evaluators[i].evaluator.key);
+    return CheckSettlement(settlement, sigs, committee, threshold, record, metric, margin_q16, why);
 }
 
 } // namespace research

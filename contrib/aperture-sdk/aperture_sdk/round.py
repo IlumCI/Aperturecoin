@@ -235,7 +235,7 @@ class Corpus:
 
 
 #: The tag of a committee attestation's canonical encoding.
-ATTESTATION_TAG = b"ApertureAttestation/v1"
+ATTESTATION_TAG = b"ApertureAttestation/v2"
 
 
 class Attestation:
@@ -254,13 +254,14 @@ class Attestation:
     The C++ is `src/research/attestation.{h,cpp}`, and the two implementations
     are checked against the same golden bytes.
     """
-    def __init__(self, round_id, result_root, score_q16, heldout_hash):
+    def __init__(self, round_id, result_root, score_q16, heldout_hash, seed=bytes(32)):
         self.round_id = int(round_id)
         self.result_root = bytes(result_root)
         self.score_q16 = int(score_q16)
         self.heldout_hash = bytes(heldout_hash)
-        if len(self.result_root) != HASH_LEN or len(self.heldout_hash) != HASH_LEN:
-            raise ValueError("the roots must be %d bytes" % HASH_LEN)
+        self.seed = bytes(seed)
+        if len(self.result_root) != HASH_LEN or len(self.heldout_hash) != HASH_LEN or len(self.seed) != HASH_LEN:
+            raise ValueError("the roots and the seed must be %d bytes" % HASH_LEN)
 
     def encode(self):
         """The canonical encoding: the tag, then every field, fixed width."""
@@ -268,7 +269,8 @@ class Attestation:
                 + struct.pack("<Q", self.round_id)
                 + self.result_root
                 + struct.pack("<q", self.score_q16)
-                + self.heldout_hash)
+                + self.heldout_hash
+                + self.seed)
 
     def commitment(self):
         """The commitment the members sign: BLAKE3 of the encoding."""
@@ -276,8 +278,9 @@ class Attestation:
         return blake3(self.encode()).digest()
 
     def __repr__(self):
-        return "Attestation(round_id=%d, result_root=%s..., score_q16=%d, heldout_hash=%s...)" % (
-            self.round_id, self.result_root[:8].hex(), self.score_q16, self.heldout_hash[:8].hex())
+        return "Attestation(round_id=%d, result_root=%s..., score_q16=%d, heldout_hash=%s..., seed=%s...)" % (
+            self.round_id, self.result_root[:8].hex(), self.score_q16, self.heldout_hash[:8].hex(),
+            self.seed[:8].hex())
 
 
 class RoundCommit:
@@ -377,7 +380,7 @@ def parse_settlement(script):
         raw = read_push()
     except (ValueError, struct.error):
         return None
-    if off != len(script) or len(raw) != len(ATTESTATION_TAG) + 8 + HASH_LEN + 8 + HASH_LEN:
+    if off != len(script) or len(raw) != len(ATTESTATION_TAG) + 8 + HASH_LEN + 8 + HASH_LEN + HASH_LEN:
         return None
     if raw[:len(ATTESTATION_TAG)] != ATTESTATION_TAG:
         return None
@@ -385,8 +388,9 @@ def parse_settlement(script):
     round_id = struct.unpack_from("<Q", raw, p)[0]; p += 8
     result_root = raw[p:p + HASH_LEN]; p += HASH_LEN
     score = struct.unpack_from("<q", raw, p)[0]; p += 8
-    heldout = raw[p:p + HASH_LEN]
-    att = Attestation(round_id, result_root, score, heldout)
+    heldout = raw[p:p + HASH_LEN]; p += HASH_LEN
+    seed = raw[p:p + HASH_LEN]
+    att = Attestation(round_id, result_root, score, heldout, seed)
     if att.encode() != raw:
         return None
     return family, att

@@ -44,10 +44,15 @@ struct Attestation {
     int64_t score_q16{0};
     /** The held-out set the score was measured on. */
     uint256 heldout_hash;
+    /**
+     * The round's seed. The committee is sampled from the registry with it,
+     * so a verifier can reproduce the draw from the signed statement alone.
+     */
+    uint256 seed;
 
     SERIALIZE_METHODS(Attestation, obj)
     {
-        READWRITE(obj.round_id, obj.result_root, obj.score_q16, obj.heldout_hash);
+        READWRITE(obj.round_id, obj.result_root, obj.score_q16, obj.heldout_hash, obj.seed);
     }
 };
 

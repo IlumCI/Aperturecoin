@@ -46,7 +46,7 @@ research::Attestation Example()
 }
 
 const char* const MEMBER_KEY = "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f";
-const char* const MEMBER_SIG = "0e43f1b2162d266178810ad2d2fb77525fb20e1703b506add1941aeb4379d66b0e8d9acc6c4447f4ee15a95fa5ac436a978d42bab962ab9d84326b462da90b3d";
+const char* const MEMBER_SIG = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec";
 
 research::MemberKey Key()
 {
@@ -82,11 +82,12 @@ BOOST_AUTO_TEST_CASE(the_marker_is_an_op_return)
     // The exact bytes, shared with the SDK's twin (aperture_sdk.round):
     // the two implementations have to agree on what the statement is.
     BOOST_CHECK_EQUAL(HexStr(script),
-                      "6a044150535304030000004c6641706572747572654174746573746174696f6e2f7631"
+                      "6a044150535304030000004c8641706572747572654174746573746174696f6e2f7632"
                       "0700000000000000"
                       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
                       "eb32a4f8ffffffff"
-                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+                      "0000000000000000000000000000000000000000000000000000000000000000");
 }
 
 BOOST_AUTO_TEST_CASE(the_marker_round_trips)
@@ -248,6 +249,53 @@ BOOST_AUTO_TEST_CASE(the_premium_moves_fees_to_the_junior)
     // Less junior capital earns less, premium or not.
     const research::TrancheFees small = research::SplitFees(fees, 10, 990, 2000);
     BOOST_CHECK(small.junior < f.junior);
+}
+
+BOOST_AUTO_TEST_CASE(the_committee_is_drawn_from_the_registry)
+{
+    // The snapshot: one evaluator, vested, with a bond.
+    research::Entry entry;
+    entry.evaluator.key = Key();
+    entry.bond = COutPoint{uint256S("0x0000000000000000000000000000000000000000000000000000000000000001"), 0};
+    entry.height = 0;
+    entry.bond_value = 1000;
+
+    research::Settlement settlement;
+    settlement.family = 0;
+    settlement.att = Example();
+
+    std::string why;
+    research::Record none;
+    // The attestation's seed (all zeroes in Example) draws the committee from
+    // the snapshot, and the member that signed it is the one drawn.
+    const research::RegistrySnapshot vested{{entry}, research::VESTING_BLOCKS};
+    BOOST_CHECK(research::CheckSettlement(settlement, {Signed()}, vested, 1, 1, none,
+                                          research::Metric::LOWER_IS_BETTER, 1, why));
+    // An unvested bond cannot form the committee, so there is no one to sign.
+    const research::RegistrySnapshot unvested{{entry}, 0};
+    BOOST_CHECK(!research::CheckSettlement(settlement, {Signed()}, unvested, 1, 1, none,
+                                           research::Metric::LOWER_IS_BETTER, 1, why));
+    BOOST_CHECK_EQUAL(why, "the registry cannot supply a committee of the threshold's size");
+    // A signature from a key that is not the drawn one does not count: the
+    // member cannot add itself by signing.
+    research::SignedAttestation outsider = Signed();
+    outsider.key.begin()[0] ^= 1;
+    BOOST_CHECK(!research::CheckSettlement(settlement, {outsider}, vested, 1, 1, none,
+                                           research::Metric::LOWER_IS_BETTER, 1, why));
+}
+
+BOOST_AUTO_TEST_CASE(the_registry_marker_from_the_chain_parses)
+{
+    // The exact output the functional test put in a block.
+    const std::vector<unsigned char> bytes = ParseHex(
+        "6a044150535304000000004c8641706572747572654174746573746174696f6e2f76320700000000"
+        "000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1feb32a4f8ff"
+        "ffffff202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000"
+        "000000000000000000000000000000000000000000000000000000");
+    research::Settlement out;
+    BOOST_REQUIRE(research::ParseSettlementScript(CScript(bytes.begin(), bytes.end()), out));
+    BOOST_CHECK_EQUAL(out.family, 0U);
+    BOOST_CHECK_EQUAL(out.att.round_id, 7U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

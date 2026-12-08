@@ -6,6 +6,7 @@
 #define BITCOIN_RESEARCH_SETTLEMENT_H
 
 #include <research/attestation.h>
+#include <research/evaluator.h>
 #include <script/script.h>
 #include <serialize.h>
 #include <uint256.h>
@@ -159,6 +160,25 @@ int64_t DiligenceSlash(uint64_t stake, int64_t bps = DILIGENCE_SLASH_BPS);
  */
 bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
                      const std::vector<MemberKey>& committee, size_t threshold,
+                     const Record& record, Metric metric, int64_t margin_q16, std::string& why);
+
+/** The evaluator registry as a verifier of a settlement sees it. */
+struct RegistrySnapshot {
+    std::vector<Entry> evaluators;
+    int height{0};
+};
+
+/**
+ * The chain-level rule: the committee is sampled from the snapshot with the
+ * attestation's own seed, and then the committee's threshold and the record's
+ * margin apply.
+ *
+ * The seed is inside the signed statement, so anyone who has the snapshot can
+ * reproduce the draw: the committee that signed is the one the rule names, and
+ * neither the submitter nor the members choose it.
+ */
+bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
+                     const RegistrySnapshot& snapshot, size_t k, size_t threshold,
                      const Record& record, Metric metric, int64_t margin_q16, std::string& why);
 
 } // namespace research
