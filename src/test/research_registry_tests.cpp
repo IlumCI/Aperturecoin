@@ -36,7 +36,7 @@ research::Entry EntryAt(const COutPoint& bond, uint64_t value, int height)
 // The pinned member and its signature over `Example()`, from the attestation
 // tests (the key is secret bytes 1 repeated 32 times, the signature is the
 // Python reference's).
-const char* const MEMBER_SIG = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec";
+const char* const MEMBER_SIG = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b";
 
 research::MemberKey Key()
 {

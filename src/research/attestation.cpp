@@ -16,7 +16,7 @@ namespace research {
 
 namespace {
 
-const char* const ATTESTATION_TAG = "ApertureAttestation/v2";
+const char* const ATTESTATION_TAG = "ApertureAttestation/v3";
 const char* const COMMITTEE_TAG = "ApertureCommittee/v1";
 
 void PushU64(std::vector<unsigned char>& out, uint64_t v)
@@ -52,6 +52,8 @@ std::vector<unsigned char> Encode(const Attestation& att)
     PushU64(out, static_cast<uint64_t>(att.score_q16));
     out.insert(out.end(), att.heldout_hash.begin(), att.heldout_hash.end());
     out.insert(out.end(), att.seed.begin(), att.seed.end());
+    out.insert(out.end(), att.submitter_hash.begin(), att.submitter_hash.end());
+    out.insert(out.end(), att.committee_hash.begin(), att.committee_hash.end());
     return out;
 }
 

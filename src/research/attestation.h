@@ -49,10 +49,19 @@ struct Attestation {
      * so a verifier can reproduce the draw from the signed statement alone.
      */
     uint256 seed;
+    /**
+     * The payout commitments: BLAKE3 of the script the submitter and the
+     * committee are paid to. The scripts themselves travel with the
+     * settlement (they are not signed), so a settlement cannot pay anyone
+     * the committee did not agree to - the rule hashes what it pays.
+     */
+    uint256 submitter_hash;
+    uint256 committee_hash;
 
     SERIALIZE_METHODS(Attestation, obj)
     {
-        READWRITE(obj.round_id, obj.result_root, obj.score_q16, obj.heldout_hash, obj.seed);
+        READWRITE(obj.round_id, obj.result_root, obj.score_q16, obj.heldout_hash, obj.seed,
+                  obj.submitter_hash, obj.committee_hash);
     }
 };
 

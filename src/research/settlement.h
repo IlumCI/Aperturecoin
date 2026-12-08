@@ -148,8 +148,15 @@ struct Settlement {
      * verifier matches each signature to the drawn members.
      */
     std::vector<MemberSig> sigs;
+    /**
+     * The scripts the reward is paid to. They are not signed - the attestation
+     * carries their hashes - but the rule refuses any script that does not
+     * hash to what the committee signed, so they cannot be redirected.
+     */
+    std::vector<unsigned char> submitter;
+    std::vector<unsigned char> committee;
 
-    SERIALIZE_METHODS(Settlement, obj) { READWRITE(obj.family, obj.att, obj.sigs); }
+    SERIALIZE_METHODS(Settlement, obj) { READWRITE(obj.family, obj.att, obj.sigs, obj.submitter, obj.committee); }
 };
 
 /**

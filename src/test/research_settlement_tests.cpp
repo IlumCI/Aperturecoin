@@ -46,7 +46,7 @@ research::Attestation Example()
 }
 
 const char* const MEMBER_KEY = "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f";
-const char* const MEMBER_SIG = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec";
+const char* const MEMBER_SIG = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b";
 
 research::MemberKey Key()
 {
@@ -82,13 +82,12 @@ BOOST_AUTO_TEST_CASE(the_marker_is_an_op_return)
     // The exact bytes, shared with the SDK's twin (aperture_sdk.round):
     // the two implementations have to agree on what the statement is.
     BOOST_CHECK_EQUAL(HexStr(script),
-                      "6a044150535304030000004c8641706572747572654174746573746174696f6e2f7632"
-                      "0700000000000000"
-                      "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                      "eb32a4f8ffffffff"
-                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
-                      "0000000000000000000000000000000000000000000000000000000000000000"
-                      "0100");
+                                            "6a044150535304030000004cc641706572747572654174746573746174696f6e2f76330700000000"
+                      "000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1feb32a4f8ff"
+                      "ffffff202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000"
+                      "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                      "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                      "000000000000000000000001000000");
 }
 
 BOOST_AUTO_TEST_CASE(the_marker_round_trips)
@@ -220,10 +219,12 @@ BOOST_AUTO_TEST_CASE(the_registry_marker_from_the_chain_parses)
     // The exact output the functional test put in a block: family 0, the
     // attestation of round 7, no signatures.
     const std::vector<unsigned char> bytes = ParseHex(
-        "6a044150535304000000004c8641706572747572654174746573746174696f6e2f76320700000000"
+        "6a044150535304000000004cc641706572747572654174746573746174696f6e2f76330700000000"
         "0000007ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6eb32a4f8ff"
         "ffffff202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000"
-        "0000000000000000000000000000000000000000000000000000000100");
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        "000000000000000000000001000000");
     research::Settlement out;
     BOOST_REQUIRE(research::ParseSettlementScript(CScript(bytes.begin(), bytes.end()), out));
     BOOST_CHECK_EQUAL(out.family, 0U);
@@ -269,8 +270,8 @@ BOOST_AUTO_TEST_CASE(the_equivocation_is_proven)
 {
     // Two attestations for round 7 that differ only in the score, each signed
     // by the first member (the Python reference makes the signatures).
-    const char* const SIG_A = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec";
-    const char* const SIG_B = "df6e731797ef042838c0bf47a07aab380d02a169a36042c4064f9c239ebe8e8f182e30f841f67a29c4be8b3ef34f7cbc2678971d3d6b05ce6bb10051931b8583";
+    const char* const SIG_A = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b";
+    const char* const SIG_B = "f95746454e7f03e4ff7518367a2a15ca18bffb0b17b8979b176b000f4ad5f86ce787c262760111ca9042aafc84b27772096e8795784722916de1dd302eebc4df";
     research::SlashEvidence evidence;
     evidence.a = Example();
     evidence.b = Example();

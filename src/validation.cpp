@@ -2132,48 +2132,91 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     // beats the family's record by the margin (doc/autoresearch.md). The
     // registry is the connected chain's, so this is skipped when a template is
     // only being checked.
-    if (!fJustCheck) {
-        std::string why;
-        const research::Registry registry = GetResearchRegistry(pindex->pprev);
+    // The settlements in this block: their payouts are part of the coinbase's
+    // value, so they are computed for a template check too (the miner's
+    // coinbase carries them). The same function builds the miner's coinbase.
+    CAmount paid_from_pool = 0;
+    std::vector<std::pair<research::Settlement, research::Payout>> settlements;
+    {
+        std::vector<research::Settlement> found;
         for (const auto& ptx : block.vtx) {
             for (const CTxOut& out : ptx->vout) {
                 research::Settlement settlement;
-                if (!research::ParseSettlementScript(out.scriptPubKey, settlement)) continue;
-                const research::RoundRecord* round = registry.Round(settlement.att.round_id);
-                if (!research::CheckRoundSettlement(settlement, round, why)) {
-                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
-                }
-                const int snapshot_height = round->commit_height + research::REVEAL_WINDOW;
-                const CBlockIndex* snapshot_index = ::ChainActive()[snapshot_height];
-                if (!snapshot_index || snapshot_height >= pindex->nHeight) {
-                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
-                                         "the reveal deadline has not passed");
-                }
-                research::RegistrySnapshot snapshot;
-                // The registry has to outlive the loop: a reference to a member of a
-                // temporary is not lifetime-extended by the range-for.
-                const research::Registry snapshot_registry = ReplayTo(snapshot_index);
-                for (const auto& [outpoint, entry] : snapshot_registry.Evaluators()) snapshot.evaluators.push_back(entry);
-                snapshot.height = snapshot_height;
-                snapshot.vesting_blocks = chainparams.GetConsensus().nEvaluatorVesting;
+                if (research::ParseSettlementScript(out.scriptPubKey, settlement)) found.push_back(std::move(settlement));
+            }
+        }
+        // The registry is only touched when there is something to pay: a chain
+        // without settlements (a unit test's, a young chain's) does not need it.
+        if (!found.empty()) {
+            research::PayoutRules rules;
+            rules.family_weight_bps = chainparams.GetConsensus().nFamilyWeightBps;
+            rules.delta_ref_q16 = chainparams.GetConsensus().nDeltaRefQ16;
+            rules.committee_bps = research::COMMITTEE_SHARE_BPS;
+            const research::Registry registry = GetResearchRegistry(pindex->pprev);
+            std::string why;
+            for (const research::Settlement& settlement : found) {
                 const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
-                                                                      research::Metric::LOWER_IS_BETTER,
-                                                                      research::DEFAULT_MARGIN_Q16);
-                std::vector<research::MemberKey> absent;
-                if (!research::CheckSettlement(settlement, snapshot, chainparams.GetConsensus().nCommitteeSize,
-                                               chainparams.GetConsensus().nCommitteeThreshold, record,
-                                               research::Metric::LOWER_IS_BETTER, research::DEFAULT_MARGIN_Q16, why,
-                                               &absent)) {
-                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
+                                                                     rules.metric, research::DEFAULT_MARGIN_Q16);
+                const CAmount budget = research::EpochBudget(pindex->nHeight, chainparams.GetConsensus(),
+                                                             registry.Paid() + paid_from_pool);
+                research::Payout payout;
+                if (!research::ComputePayout(settlement, record, budget, rules, payout, why)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-payout", why);
                 }
-                // The members that were drawn and stayed silent lose their
-                // bonds (the diligence rule). The bond is matched by key in the
-                // same snapshot the draw used.
-                if (research_out) {
-                    for (const research::MemberKey& key : absent) {
-                        for (const auto& [bond, entry] : snapshot_registry.Evaluators()) {
-                            if (entry.evaluator.key == key) research_out->slashed.push_back(bond);
-                        }
+                paid_from_pool += payout.total;
+                settlements.emplace_back(settlement, std::move(payout));
+            }
+        }
+    }
+
+    if (!fJustCheck) {
+        std::string why;
+        const research::Registry registry = GetResearchRegistry(pindex->pprev);
+        for (const auto& [settlement, payout] : settlements) {
+            const research::RoundRecord* round = registry.Round(settlement.att.round_id);
+            if (!research::CheckRoundSettlement(settlement, round, why)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
+            }
+            const int snapshot_height = round->commit_height + research::REVEAL_WINDOW;
+            const CBlockIndex* snapshot_index = ::ChainActive()[snapshot_height];
+            if (!snapshot_index || snapshot_height >= pindex->nHeight) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
+                                     "the reveal deadline has not passed");
+            }
+            research::RegistrySnapshot snapshot;
+            // The registry has to outlive the loop: a reference to a member of a
+            // temporary is not lifetime-extended by the range-for.
+            const research::Registry snapshot_registry = ReplayTo(snapshot_index);
+            for (const auto& [outpoint, entry] : snapshot_registry.Evaluators()) snapshot.evaluators.push_back(entry);
+            snapshot.height = snapshot_height;
+            snapshot.vesting_blocks = chainparams.GetConsensus().nEvaluatorVesting;
+            const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
+                                                                  research::Metric::LOWER_IS_BETTER,
+                                                                  research::DEFAULT_MARGIN_Q16);
+            std::vector<research::MemberKey> absent;
+            if (!research::CheckSettlement(settlement, snapshot, chainparams.GetConsensus().nCommitteeSize,
+                                           chainparams.GetConsensus().nCommitteeThreshold, record,
+                                           research::Metric::LOWER_IS_BETTER, research::DEFAULT_MARGIN_Q16, why,
+                                           &absent)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
+            }
+            for (const auto& [script, amount] : payout.outputs) {
+                CAmount paid = 0;
+                for (const CTxOut& out : block.vtx[0]->vout) {
+                    if (out.scriptPubKey == CScript(script.begin(), script.end())) paid += out.nValue;
+                }
+                if (paid < amount) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-payout",
+                                         "the settlement is not paid by the coinbase");
+                }
+            }
+            // The members that were drawn and stayed silent lose their
+            // bonds (the diligence rule). The bond is matched by key in the
+            // same snapshot the draw used.
+            if (research_out) {
+                for (const research::MemberKey& key : absent) {
+                    for (const auto& [bond, entry] : snapshot_registry.Evaluators()) {
+                        if (entry.evaluator.key == key) research_out->slashed.push_back(bond);
                     }
                 }
             }
@@ -2533,8 +2576,11 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
 
     // The research share is not the miner's to claim: it accrues to the pool
     // (doc/research-market.md, "Research Pool").
+    // The pool's payout is created by the coinbase too: the research share was
+    // set aside, and a settlement releases it.
     const CAmount nSubsidy = GetBlockSubsidy(pindex->nHeight, chainparams.GetConsensus());
-    CAmount blockReward = nFees + nSubsidy - research::ResearchShare(nSubsidy, chainparams.GetConsensus().nResearchBasisPoints);
+    CAmount blockReward = nFees + nSubsidy - research::ResearchShare(nSubsidy, chainparams.GetConsensus().nResearchBasisPoints)
+                          + paid_from_pool;
     if (block.vtx[0]->GetValueOut() > blockReward) {
         LogPrintf("ERROR: ConnectBlock(): coinbase pays too much (actual=%d vs limit=%d)\n", block.vtx[0]->GetValueOut(), blockReward);
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount");

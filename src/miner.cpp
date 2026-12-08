@@ -219,6 +219,44 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         coinbaseTx.vout[0].nValue -= nDevFund;
         coinbaseTx.vout.emplace_back(nDevFund, CScript(script.begin(), script.end()));
     }
+    // The research pool's payout: a settlement in this block releases it, and
+    // the coinbase pays the scripts the committee signed. The validator
+    // computes the same payout with the same function, so a block the miner
+    // builds is a block the node accepts.
+    bool has_settlement = false;
+    for (const auto& tx : pblock->vtx) {
+        if (!tx) continue;
+        for (const CTxOut& out : tx->vout) {
+            research::Settlement settlement;
+            if (research::ParseSettlementScript(out.scriptPubKey, settlement)) has_settlement = true;
+        }
+    }
+    if (has_settlement) {
+        const research::Registry registry = GetResearchRegistry(::ChainActive().Tip());
+        research::PayoutRules rules;
+        rules.family_weight_bps = chainparams.GetConsensus().nFamilyWeightBps;
+        rules.delta_ref_q16 = chainparams.GetConsensus().nDeltaRefQ16;
+        rules.committee_bps = research::COMMITTEE_SHARE_BPS;
+        CAmount paid = 0;
+        for (const auto& tx : pblock->vtx) {
+            // vtx[0] is the coinbase's placeholder until it is built below.
+            if (!tx) continue;
+            for (const CTxOut& out : tx->vout) {
+                research::Settlement settlement;
+                if (!research::ParseSettlementScript(out.scriptPubKey, settlement)) continue;
+                const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
+                                                                     rules.metric, research::DEFAULT_MARGIN_Q16);
+                const CAmount budget = research::EpochBudget(nHeight, chainparams.GetConsensus(), registry.Paid() + paid);
+                research::Payout payout;
+                std::string why;
+                if (!research::ComputePayout(settlement, record, budget, rules, payout, why)) continue;
+                for (const auto& [script, amount] : payout.outputs) {
+                    coinbaseTx.vout.emplace_back(amount, CScript(script.begin(), script.end()));
+                }
+                paid += payout.total;
+            }
+        }
+    }
     coinbaseTx.vin[0].scriptSig = CScript() << nHeight << OP_0;
     pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
     if (fPowV3) {

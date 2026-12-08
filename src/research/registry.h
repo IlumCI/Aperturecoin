@@ -83,11 +83,13 @@ struct Delta {
     std::vector<DisputeRecord> disputes;
     /** Resolutions posted in this block. */
     std::vector<ResolutionRecord> resolutions;
+    /** The pool this block paid out, in satoshis. */
+    CAmount paid{0};
 
     SERIALIZE_METHODS(Delta, obj)
     {
         READWRITE(obj.height, obj.added, obj.removed, obj.committed, obj.settled, obj.slashed,
-                  obj.disputes, obj.resolutions);
+                  obj.disputes, obj.resolutions, obj.paid);
     }
 
     bool operator==(const Delta& other) const
@@ -158,11 +160,15 @@ public:
 
     size_t RoundsSettled() const { return m_rounds.size(); }
 
+    /** What the pool has paid out so far: its budget is a function of it. */
+    CAmount Paid() const { return m_paid; }
+
 private:
     std::map<COutPoint, Entry> m_evaluators;
     std::set<COutPoint> m_slashed;
     std::map<uint64_t, RoundRecord> m_rounds;
     std::map<FamilyId, std::vector<Settlement>> m_families;
+    CAmount m_paid{0};
 };
 
 /**

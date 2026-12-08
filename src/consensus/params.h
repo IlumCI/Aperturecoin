@@ -101,6 +101,10 @@ struct Params {
      * not a pool.
      */
     int64_t nResearchBasisPoints{0};
+    /** A family's share of an epoch's pool, in basis points. */
+    int64_t nFamilyWeightBps{10000};
+    /** The relative improvement that earns a family's whole share, Q16. */
+    int64_t nDeltaRefQ16{1 << 16};
     /**
      * The committee's size and the number of signatures a settlement needs
      * (doc/autoresearch.md). They are chain parameters because the

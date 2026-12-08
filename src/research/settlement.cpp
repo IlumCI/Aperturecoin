@@ -54,6 +54,7 @@ CScript MakeSettlementScript(const Settlement& settlement)
                                << family << att
                                << std::vector<unsigned char>{static_cast<unsigned char>(settlement.sigs.size())};
     for (const MemberSig& sig : settlement.sigs) script << sig;
+    script << settlement.submitter << settlement.committee;
     return script;
 }
 
@@ -75,7 +76,7 @@ bool ReadAttestation(CScript::const_iterator& pc, const CScript& script, Attesta
     if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4) return false;
     const std::vector<unsigned char> canonical = Encode(out);
     if (data.size() != canonical.size()) return false;
-    static const char* const TAG = "ApertureAttestation/v2";
+    static const char* const TAG = "ApertureAttestation/v3";
     const size_t tag_len = std::strlen(TAG);
     if (std::memcmp(data.data(), TAG, tag_len) != 0) return false;
     const unsigned char* p = data.data() + tag_len;
@@ -251,15 +252,17 @@ bool ParseSettlementScript(const CScript& script, Settlement& out)
     // Decode the fixed-width fields from the encoding, and refuse anything whose tag or layout
     // is not the canonical one: a parser that accepted a second reading would let two nodes
     // disagree about what was signed.
-    static const char* const TAG = "ApertureAttestation/v2";
+    static const char* const TAG = "ApertureAttestation/v3";
     const size_t tag_len = std::strlen(TAG);
-    if (data.size() != tag_len + 8 + 32 + 8 + 32 + 32 || std::memcmp(data.data(), TAG, tag_len) != 0) return false;
+    if (data.size() != tag_len + 8 + 32 + 8 + 32 + 32 + 32 + 32 || std::memcmp(data.data(), TAG, tag_len) != 0) return false;
     const unsigned char* p = data.data() + tag_len;
     out.att.round_id = ReadLE64(p); p += 8;
     std::copy(p, p + 32, out.att.result_root.begin()); p += 32;
     out.att.score_q16 = static_cast<int64_t>(ReadLE64(p)); p += 8;
     std::copy(p, p + 32, out.att.heldout_hash.begin()); p += 32;
-    std::copy(p, p + 32, out.att.seed.begin());
+    std::copy(p, p + 32, out.att.seed.begin()); p += 32;
+    std::copy(p, p + 32, out.att.submitter_hash.begin()); p += 32;
+    std::copy(p, p + 32, out.att.committee_hash.begin());
     // The re-encoding is the check that nothing was dropped or reordered.
     if (Encode(out.att) != data) return false;
     // The signatures: a count, then that many 64-byte pushes, and nothing else.
@@ -270,6 +273,10 @@ bool ParseSettlementScript(const CScript& script, Settlement& out)
         if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 64) return false;
         out.sigs.push_back(data);
     }
+    if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4) return false;
+    out.submitter = data;
+    if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4) return false;
+    out.committee = data;
     return pc == script.end();
 }
 

@@ -60,8 +60,8 @@ REVEAL_WINDOW = 100
 #: Two conflicting attestations of round 7, both signed by the key of
 #: secret bytes 1 repeated 32 times (the Python reference makes them; the C++
 #: unit test verifies them).
-SIG_A = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec"
-SIG_B = "df6e731797ef042838c0bf47a07aab380d02a169a36042c4064f9c239ebe8e8f182e30f841f67a29c4be8b3ef34f7cbc2678971d3d6b05ce6bb10051931b8583"
+SIG_A = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b"
+SIG_B = "f95746454e7f03e4ff7518367a2a15ca18bffb0b17b8979b176b000f4ad5f86ce787c262760111ca9042aafc84b27772096e8795784722916de1dd302eebc4df"
 
 
 class ResearchRegistryTest(BitcoinTestFramework):
@@ -70,7 +70,7 @@ class ResearchRegistryTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         # The bond vests in two blocks: the vesting period is a chain
         # parameter, and the real one is 4,032 blocks.
-        self.extra_args = [["-powv3vesting=2", "-powv3committee=2", "-powv3threshold=1"]]
+        self.extra_args = [["-powv3vesting=2", "-powv3committee=2", "-powv3threshold=1", "-researchbps=1000"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -163,9 +163,11 @@ class ResearchRegistryTest(BitcoinTestFramework):
         node.generatetoaddress(REVEAL_WINDOW, addr)
 
         self.log.info("A round settles, signed by the committee the registry gives")
-        att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)))
+        committee_script = CScript(bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"]))
+        att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)),
+                          submitter_hash=blake3(owner), committee_hash=blake3(committee_script))
         sig = sign_schnorr(key.get_bytes(), blake3(att.encode()))
-        self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att, [sig])))])
+        self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att, [sig], owner, committee_script)))])
         node.generatetoaddress(1, addr)
 
         const_tip = node.getblockcount()
@@ -188,6 +190,51 @@ class ResearchRegistryTest(BitcoinTestFramework):
         # good, and the signer stays.
         state = node.getresearchstate()
         assert_equal([e["key"] for e in state["evaluators"]], [xonly.hex()])
+
+        self.log.info("A second round improves the record, and the coinbase pays it")
+        self.send_outputs(node, [CTxOut(0, CScript(RoundCommit(8, commitment).marker_script()))])
+        node.generatetoaddress(REVEAL_WINDOW + 1, addr)
+        att2 = Attestation(8, bytes.fromhex(STUDENT_ROOT), -200000000, bytes(range(32, 64)),
+                           submitter_hash=blake3(owner), committee_hash=blake3(committee_script))
+        sig2 = sign_schnorr(key.get_bytes(), blake3(att2.encode()))
+        self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att2, [sig2], owner, committee_script)))])
+        height = node.getblockcount() + 1
+        node.generatetoaddress(1, addr)
+
+        # The pool's budget and this round's reward, computed independently
+        # of the node's closed form: the accrual is 10% of each block's
+        # subsidy, summed era by era (regtest halves every 150 blocks), and
+        # the budget is min(20% of the balance, twice the previous epoch's
+        # accrual).
+        COIN = 100000000
+        HALVING = 150
+
+        def accrued(h):
+            total, frm = 0, 1
+            while frm <= h:
+                era = frm // HALVING
+                end = min(h, (era + 1) * HALVING - 1)
+                total += ((50 * COIN) >> era) * 1000 // 10000 * (end - frm + 1)
+                frm = end + 1
+            return total
+
+        budget = min(accrued(height) * 2000 // 10000, 2 * (accrued(height) - accrued(max(0, height - 2016))))
+        improvement = (att.score_q16 - att2.score_q16) * 65536 // abs(att.score_q16)
+        reward = min(budget, budget * improvement // 65536)
+        committee_share = reward * 1000 // 10000
+        submitter_share = reward - committee_share
+        coinbase = node.getrawtransaction(node.getblock(node.getbestblockhash())["tx"][0], True,
+                                          node.getbestblockhash())
+        paid = {}
+        for out in coinbase["vout"]:
+            paid[out["scriptPubKey"]["hex"]] = paid.get(out["scriptPubKey"]["hex"], 0) + int(out["value"] * COIN)
+        # The payout is exactly the rule's, and it did not come out of the
+        # miner: the owner's script is also the miner's, so its total is the
+        # payout plus the miner's own coinbase output.
+        assert_equal(paid.get(committee_script.hex()), committee_share)
+        miner_part = int(coinbase["vout"][0]["value"] * COIN)
+        assert miner_part > 0
+        assert_equal(paid.get(owner.hex()), submitter_share + miner_part)
 
         self.log.info("The bond is unbonded, and the evaluator leaves the registry")
         self.spend_bond(node, txid, bond_vout, [CTxOut(BOND - 1000, owner)])
@@ -224,7 +271,7 @@ class ResearchRegistryTest(BitcoinTestFramework):
 
         self.log.info("An epoch that names an unsettled round is refused")
         activation = const_tip + 10
-        self.restart_node(0, extra_args=["-powv3height=%d" % activation, "-powv3roundid=8"])
+        self.restart_node(0, extra_args=["-powv3height=%d" % activation, "-powv3roundid=9"])
         node = self.nodes[0]
         node.generatetoaddress(activation - node.getblockcount() - 1, addr)
         # generatetoaddress stops quietly when a block cannot be made, so the

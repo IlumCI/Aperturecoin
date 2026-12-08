@@ -114,9 +114,10 @@ class ResearchDisputeTest(BitcoinTestFramework):
 
         self.log.info("The settlement: two drawn, one signs")
         drawn = sample_committee(bytes(32), bonds, COMMITTEE)
-        att = Attestation(7, FIRST_RESULT, -100, HELDOUT)
+        payout = CScript(bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"]))
+        att = Attestation(7, FIRST_RESULT, -100, HELDOUT, submitter_hash=blake3(payout), committee_hash=blake3(payout))
         sig = sign_schnorr(by_xonly[order[drawn[0]]].get_bytes(), blake3(att.encode()))
-        self.send_marker(node, [CTxOut(0, CScript(self.settlement_script(0, att, [sig])))])
+        self.send_marker(node, [CTxOut(0, CScript(self.settlement_script(0, att, [sig], payout, payout)))])
         node.generatetoaddress(1, addr)
         state = node.getresearchstate()
         assert_equal(state["rounds"][0]["result"], FIRST_RESULT[::-1].hex())
@@ -166,9 +167,9 @@ class ResearchDisputeTest(BitcoinTestFramework):
         assert node.gettxout(dispute_txid, dispute_bond_vout) is not None
 
     @staticmethod
-    def settlement_script(family, att, sigs):
+    def settlement_script(family, att, sigs, submitter=b"", committee=b""):
         from aperture_sdk.round import settlement_script
-        return settlement_script(family, att, sigs)
+        return settlement_script(family, att, sigs, submitter, committee)
 
 
 if __name__ == '__main__':

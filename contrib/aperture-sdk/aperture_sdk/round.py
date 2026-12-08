@@ -235,7 +235,7 @@ class Corpus:
 
 
 #: The tag of a committee attestation's canonical encoding.
-ATTESTATION_TAG = b"ApertureAttestation/v2"
+ATTESTATION_TAG = b"ApertureAttestation/v3"
 
 
 class Attestation:
@@ -254,14 +254,19 @@ class Attestation:
     The C++ is `src/research/attestation.{h,cpp}`, and the two implementations
     are checked against the same golden bytes.
     """
-    def __init__(self, round_id, result_root, score_q16, heldout_hash, seed=bytes(32)):
+    def __init__(self, round_id, result_root, score_q16, heldout_hash, seed=bytes(32),
+                 submitter_hash=bytes(32), committee_hash=bytes(32)):
         self.round_id = int(round_id)
         self.result_root = bytes(result_root)
         self.score_q16 = int(score_q16)
         self.heldout_hash = bytes(heldout_hash)
         self.seed = bytes(seed)
-        if len(self.result_root) != HASH_LEN or len(self.heldout_hash) != HASH_LEN or len(self.seed) != HASH_LEN:
-            raise ValueError("the roots and the seed must be %d bytes" % HASH_LEN)
+        #: The payout commitments: BLAKE3 of the submitter's and the committee's scripts.
+        self.submitter_hash = bytes(submitter_hash)
+        self.committee_hash = bytes(committee_hash)
+        for v in (self.result_root, self.heldout_hash, self.seed, self.submitter_hash, self.committee_hash):
+            if len(v) != HASH_LEN:
+                raise ValueError("the roots and the seed must be %d bytes" % HASH_LEN)
 
     def encode(self):
         """The canonical encoding: the tag, then every field, fixed width."""
@@ -270,7 +275,9 @@ class Attestation:
                 + self.result_root
                 + struct.pack("<q", self.score_q16)
                 + self.heldout_hash
-                + self.seed)
+                + self.seed
+                + self.submitter_hash
+                + self.committee_hash)
 
     def commitment(self):
         """The commitment the members sign: BLAKE3 of the encoding."""
@@ -333,7 +340,7 @@ def _push(data):
     return bytes([0x4c, len(data)]) + data
 
 
-def settlement_script(family, attestation, sigs=()):
+def settlement_script(family, attestation, sigs=(), submitter=b"", committee=b""):
     """The settlement's marker: `OP_RETURN "APSS" <family u32 LE> <attestation> <count> <sig>...`.
 
     Everything after the OP_RETURN is a push, so the output is provably
@@ -348,6 +355,8 @@ def settlement_script(family, attestation, sigs=()):
            + _push(bytes([len(sigs)])))
     for sig in sigs:
         out += _push(bytes(sig))
+    out += _push(bytes(submitter))
+    out += _push(bytes(committee))
     return out
 
 
@@ -386,9 +395,11 @@ def parse_settlement(script):
         raw = read_push()
         count = read_push()[0]
         sigs = [read_push() for _ in range(count)]
+        submitter = read_push()
+        committee = read_push()
     except (ValueError, IndexError, struct.error):
         return None
-    if off != len(script) or len(raw) != len(ATTESTATION_TAG) + 8 + HASH_LEN + 8 + HASH_LEN + HASH_LEN:
+    if off != len(script) or len(raw) != len(ATTESTATION_TAG) + 8 + HASH_LEN + 8 + HASH_LEN + HASH_LEN + 2 * HASH_LEN:
         return None
     if raw[:len(ATTESTATION_TAG)] != ATTESTATION_TAG:
         return None
@@ -397,13 +408,15 @@ def parse_settlement(script):
     result_root = raw[p:p + HASH_LEN]; p += HASH_LEN
     score = struct.unpack_from("<q", raw, p)[0]; p += 8
     heldout = raw[p:p + HASH_LEN]; p += HASH_LEN
-    seed = raw[p:p + HASH_LEN]
-    att = Attestation(round_id, result_root, score, heldout, seed)
+    seed = raw[p:p + HASH_LEN]; p += HASH_LEN
+    submitter_hash = raw[p:p + HASH_LEN]; p += HASH_LEN
+    committee_hash = raw[p:p + HASH_LEN]
+    att = Attestation(round_id, result_root, score, heldout, seed, submitter_hash, committee_hash)
     if att.encode() != raw:
         return None
     if any(len(sig) != 64 for sig in sigs):
         return None
-    return family, att, sigs
+    return family, att, sigs, submitter, committee
 
 
 #: The tag of an evaluator's registration marker.

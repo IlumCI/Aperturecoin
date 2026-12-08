@@ -23,6 +23,7 @@ void Registry::Apply(const Delta& delta)
     for (const COutPoint& bond : delta.removed) {
         m_evaluators.erase(bond);
     }
+    m_paid += delta.paid;
     for (const RoundCommit& commit : delta.committed) {
         RoundRecord& record = m_rounds[commit.round_id];
         record.round_id = commit.round_id;

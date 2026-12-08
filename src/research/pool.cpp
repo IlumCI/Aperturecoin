@@ -6,6 +6,8 @@
 
 #include <algorithm>
 
+#include <crypto/blake3/blake3.h>
+
 namespace research {
 
 namespace {
@@ -84,6 +86,37 @@ CAmount CommitteeShare(CAmount reward, int64_t committee_bps)
 {
     if (reward <= 0 || committee_bps <= 0) return 0;
     return static_cast<CAmount>(__int128{reward} * committee_bps / 10000);
+}
+
+uint256 HashScript(const std::vector<unsigned char>& script)
+{
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, script.data(), script.size());
+    uint256 out;
+    blake3_hasher_finalize(&h, out.begin(), out.size());
+    return out;
+}
+
+bool ComputePayout(const Settlement& settlement, const Record& record, CAmount budget,
+                   const PayoutRules& rules, Payout& out, std::string& why)
+{
+    out = Payout();
+    const uint256 submitter_hash = HashScript(settlement.submitter);
+    const uint256 committee_hash = HashScript(settlement.committee);
+    if (submitter_hash != settlement.att.submitter_hash || committee_hash != settlement.att.committee_hash) {
+        why = "the payout scripts are not the ones the committee signed";
+        return false;
+    }
+    const int64_t improvement = RelativeImprovement(record.score_q16, settlement.att.score_q16, rules.metric);
+    const CAmount reward = RoundReward(budget, rules.family_weight_bps, improvement, rules.delta_ref_q16);
+    const CAmount committee = CommitteeShare(reward, rules.committee_bps);
+    const CAmount submitter = reward - committee;
+    if (submitter > 0) out.outputs.emplace_back(settlement.submitter, submitter);
+    if (committee > 0) out.outputs.emplace_back(settlement.committee, committee);
+    out.total = reward;
+    why.clear();
+    return true;
 }
 
 } // namespace research

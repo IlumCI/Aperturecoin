@@ -8,6 +8,7 @@
 #include <amount.h>
 #include <consensus/params.h>
 #include <research/metric.h>
+#include <research/settlement.h>
 
 #include <cstdint>
 
@@ -74,6 +75,36 @@ CAmount RoundReward(CAmount budget, int64_t family_weight_bps, int64_t delta_q16
 
 /** The committee's part of a reward, in satoshis. */
 CAmount CommitteeShare(CAmount reward, int64_t committee_bps);
+
+/** BLAKE3 of a script, as the attestation commits to it. */
+uint256 HashScript(const std::vector<unsigned char>& script);
+
+/** The family's numbers, as the payout uses them. */
+struct PayoutRules {
+    int64_t family_weight_bps{10000};
+    int64_t delta_ref_q16{1 << 16};
+    int64_t committee_bps{1000};
+    Metric metric{Metric::LOWER_IS_BETTER};
+};
+
+/** What one settlement pays, and to whom. */
+struct Payout {
+    std::vector<std::pair<std::vector<unsigned char>, CAmount>> outputs;
+    CAmount total{0};
+};
+
+/**
+ * A settlement's payout, from the record it beats and the epoch's budget.
+ *
+ * The scripts the settlement carries have to be the ones the committee signed
+ * (their hashes are in the attestation), the reward is the family's share of
+ * the budget scaled by the relative improvement, and it is split between the
+ * submitter and the committee. The miner builds its coinbase from this, and
+ * the validator checks the coinbase against it - one function, so the two
+ * cannot disagree about what a settlement pays.
+ */
+bool ComputePayout(const Settlement& settlement, const Record& record, CAmount budget,
+                   const PayoutRules& rules, Payout& out, std::string& why);
 
 } // namespace research
 

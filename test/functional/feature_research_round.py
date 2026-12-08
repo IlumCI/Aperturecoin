@@ -55,28 +55,34 @@ class ResearchRoundTest(BitcoinTestFramework):
         att = Attestation(7, bytes(range(32)), -123456789, bytes(range(32, 64)))
         self.log.info("The attestation encoding is canonical")
         assert_equal(att.encode().hex(),
-                     "41706572747572654174746573746174696f6e2f7632"
-                     "0700000000000000"
-                     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                     "eb32a4f8ffffffff"
-                     "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
-                     "0000000000000000000000000000000000000000000000000000000000000000")
-        assert_equal(att.commitment().hex(),
-                     "9eecd030c67316c2c2ed16d6e002f5c3af23632150babeaa2c1388c0e82533d7")
-        self.log.info("The settlement's marker is the node's")
-        script = settlement_script(3, att)
-        assert_equal(script.hex(),
-                     "6a044150535304030000004c8641706572747572654174746573746174696f6e2f7632"
+                     "41706572747572654174746573746174696f6e2f7633"
                      "0700000000000000"
                      "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
                      "eb32a4f8ffffffff"
                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
                      "0000000000000000000000000000000000000000000000000000000000000000"
-                     "0100")
-        family, parsed, sigs = parse_settlement(script)
+                     "0000000000000000000000000000000000000000000000000000000000000000"
+                     "0000000000000000000000000000000000000000000000000000000000000000")
+        assert_equal(att.commitment().hex(),
+                     "e3c3e94610aebb27e6f2591d5e9bdd2bd5c89cd482d30ba99eb02d14d589a1e2")
+        self.log.info("The settlement's marker is the node's")
+        script = settlement_script(3, att)
+        assert_equal(script.hex(),
+                     "6a044150535304030000004cc641706572747572654174746573746174696f6e2f7633"
+                     "0700000000000000"
+                     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                     "eb32a4f8ffffffff"
+                     "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+                     "0000000000000000000000000000000000000000000000000000000000000000"
+                     "0000000000000000000000000000000000000000000000000000000000000000"
+                     "0000000000000000000000000000000000000000000000000000000000000000"
+                     "01000000")
+        family, parsed, sigs, submitter, committee = parse_settlement(script)
         assert_equal(family, 3)
         assert_equal(parsed.encode(), att.encode())
         assert_equal(sigs, [])
+        assert_equal(submitter, b"")
+        assert_equal(committee, b"")
         # A trailing byte is a second reading, so it is refused.
         assert_equal(parse_settlement(script + b"\x00"), None)
 
