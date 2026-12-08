@@ -95,6 +95,14 @@ struct Params {
     /** ApertureMatMul proof-of-work matrix dimension (see doc/matmulpow.md) */
     unsigned int nMatMulDim;
     /**
+     * The research round whose accepted result is the epoch's student
+     * (doc/autoresearch.md, "How a promotion happens"). Zero is the chain's
+     * first epoch, which no round produced: its student is pinned directly.
+     * When it is not zero, the node checks that the round settled to the
+     * epoch's weights root before the epoch activates.
+     */
+    uint64_t powV3RoundId{0};
+    /**
      * ApertureMatMul v3 (doc/pouw-v3.md): from this height every header
      * carries the epoch's spec and a ticket over the recomputed activation
      * panel, and every block carries the batch of corpus sequences the miner

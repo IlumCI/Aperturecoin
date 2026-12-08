@@ -2059,6 +2059,22 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         return error("%s: Consensus::CheckBlock: %s", __func__, state.ToString());
     }
 
+    // The epoch's student: if the epoch names a round, the student's weights
+    // root has to be that round's settled result (doc/autoresearch.md, "How a
+    // promotion happens"). The check runs where the epoch starts, against the
+    // registry before the block, and never for the first epoch, which no round
+    // produced. fJustCheck skips it: the registry is the connected chain's, and
+    // a template is assembled before it is connected.
+    if (!fJustCheck && pindex->nHeight == chainparams.GetConsensus().nPowV3Height &&
+        chainparams.GetConsensus().powV3RoundId != 0) {
+        const research::Registry registry = GetResearchRegistry(pindex->pprev);
+        std::string why;
+        if (!research::CheckEpochStudent(chainparams.GetConsensus().powV3RoundId,
+                                         uint256(ParseHex(chainparams.GetConsensus().powV3WeightsRoot)), registry, why)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-epoch", why);
+        }
+    }
+
     // verify that the view's current state corresponds to the previous block
     uint256 hashPrevBlock = pindex->pprev == nullptr ? uint256() : pindex->pprev->GetBlockHash();
     assert(hashPrevBlock == view.GetBestBlock());

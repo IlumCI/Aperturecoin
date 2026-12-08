@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string>
 #include <vector>
 
 /**
@@ -101,6 +102,17 @@ private:
  * result for a round.
  */
 bool Replay(const std::vector<uint256>& hashes, const std::function<bool(const uint256&, Delta&)>& read, Registry& out);
+
+/**
+ * Whether the epoch's student is the round's accepted result.
+ *
+ * Round zero is the chain's first epoch: no round produced it, so its
+ * student is pinned directly and nothing is checked. Any other epoch names a
+ * round, and the student's weights root has to be that round's settled
+ * result - the registry is what makes the epoch's student a fact rather than
+ * a declaration.
+ */
+bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Registry& registry, std::string& why);
 
 } // namespace research
 

@@ -101,4 +101,22 @@ BOOST_AUTO_TEST_CASE(a_missing_delta_is_a_failure)
     BOOST_CHECK(!research::Replay({Hash(1)}, [](const uint256&, research::Delta&) { return false; }, registry));
 }
 
+BOOST_AUTO_TEST_CASE(the_epoch_student_is_the_round_result)
+{
+    research::Delta d;
+    d.settled.push_back(SettlementAt(7, Hash(42), 0));
+    research::Registry registry;
+    registry.Apply(d);
+    std::string why;
+    // The first epoch is pinned directly: no round produced it.
+    BOOST_CHECK(research::CheckEpochStudent(0, Hash(99), registry, why));
+    // A named round has to have settled to the epoch's weights root.
+    BOOST_CHECK(research::CheckEpochStudent(7, Hash(42), registry, why));
+    BOOST_CHECK(!research::CheckEpochStudent(7, Hash(43), registry, why));
+    BOOST_CHECK(why.find("is not round") != std::string::npos);
+    // And a round that has not settled cannot be the epoch's student.
+    BOOST_CHECK(!research::CheckEpochStudent(8, Hash(42), registry, why));
+    BOOST_CHECK(why.find("has not settled") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

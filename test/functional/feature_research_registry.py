@@ -17,7 +17,10 @@ What is checked here:
   recorded;
 - the bond is spent and the evaluator leaves the registry;
 - the registry is rebuilt from the chain after a restart - it is a cache of a
-  fold, not state that has to survive.
+  fold, not state that has to survive;
+- the epoch's student is checked against the registry: an epoch that names a
+  round is refused unless that round settled to the epoch's weights root
+  (the automatic promotion, doc/autoresearch.md).
 """
 
 import os
@@ -32,9 +35,13 @@ from aperture_sdk.round import (  # noqa: E402
 from test_framework.messages import CTransaction, CTxOut, FromHex, ToHex  # noqa: E402
 from test_framework.script import CScript, OP_RETURN  # noqa: E402
 from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
-from test_framework.util import assert_equal  # noqa: E402
+from test_framework.util import assert_equal, assert_raises_rpc_error  # noqa: E402
 
 BOND = 1 * 100000000
+
+# The regtest epoch's student (the built-in tiny decoder, seed 1): the round's
+# settlement below names it as its result, so the epoch check can succeed.
+STUDENT_ROOT = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6"
 
 
 class ResearchRegistryTest(BitcoinTestFramework):
@@ -99,7 +106,7 @@ class ResearchRegistryTest(BitcoinTestFramework):
         assert_equal(entry["height"], node.getblockcount())
 
         self.log.info("A round settles, and its result is recorded")
-        att = Attestation(7, bytes(range(32)), -123456789, bytes(range(32, 64)))
+        att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)))
         self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att)))])
         node.generatetoaddress(1, addr)
 
@@ -111,7 +118,7 @@ class ResearchRegistryTest(BitcoinTestFramework):
         state = node.getresearchstate()
         # The RPC prints uint256 values in their display order, which is the
         # reverse of the byte order the attestation encodes.
-        assert_equal(state["rounds"], [{"round": 7, "result": bytes(range(32))[::-1].hex()}])
+        assert_equal(state["rounds"], [{"round": 7, "result": bytes.fromhex(STUDENT_ROOT)[::-1].hex()}])
         assert_equal(len(state["families"]), 1)
         assert_equal(state["families"][0]["family"], 0)
         settlement = state["families"][0]["settlements"][0]
@@ -131,6 +138,32 @@ class ResearchRegistryTest(BitcoinTestFramework):
         self.restart_node(0)
         self.wait_until(lambda: self.nodes[0].getblockcount() == const_tip)
         assert_equal(self.nodes[0].getresearchstate(), before)
+
+        self.log.info("An epoch that names an unsettled round is refused")
+        # Activate v3 at 120 naming round 8, which never settled: block 120 cannot
+        # be produced, because the epoch's student would be a declaration.
+        self.restart_node(0, extra_args=["-powv3height=120", "-powv3roundid=8"])
+        node = self.nodes[0]
+        node.generatetoaddress(120 - const_tip - 1, addr)
+        assert_equal(node.getblockcount(), 119)
+        # generatetoaddress stops quietly when a block cannot be made, so the
+        # rejection is read from the log and the height.
+        with node.assert_debug_log(["bad-powv3-epoch"]):
+            node.generatetoaddress(1, addr)
+        assert_equal(node.getblockcount(), 119)
+        self.stop_node(0)
+
+        self.log.info("An epoch that names the settled round activates")
+        self.start_node(0, extra_args=["-powv3height=120", "-powv3roundid=7"])
+        node = self.nodes[0]
+        self.wait_until(lambda: node.getblockcount() == 119)
+        # A fresh payout address: the refused block is marked invalid in the
+        # block index, and an identical block would be refused for that reason,
+        # not for the epoch's.
+        node.generatetoaddress(1, node.getnewaddress())
+        assert_equal(node.getblockcount(), 120)
+        # From there the proof of work is the training.
+        assert_equal(bool(node.getblockheader(node.getbestblockhash())["version"] & 0x100), True)
 
 
 if __name__ == '__main__':

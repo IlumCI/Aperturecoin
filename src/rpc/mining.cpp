@@ -1164,6 +1164,7 @@ static RPCHelpMan getblocktemplate()
         UniValue v3(UniValue::VOBJ);
         v3.pushKV("spec_root", HexStr(pblock->powv3.spec_root));
         v3.pushKV("rank", (int)consensusParams.nPowV3Rank);
+        v3.pushKV("round_id", (int64_t)consensusParams.powV3RoundId);
         UniValue batch(UniValue::VARR);
         if (batches.size() == 1) {
             for (const intmodel::PoWBatchEntry& e : batches[0].entries) {

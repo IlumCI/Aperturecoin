@@ -442,6 +442,12 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         consensus.nPowV3Height = static_cast<int>(height);
     }
 
+    if (args.IsArgSet("-powv3roundid")) {
+        const int64_t round = args.GetArg("-powv3roundid", 0);
+        if (round < 0) throw std::runtime_error(strprintf("ApertureMatMul v3 round id %ld is out of valid range.", round));
+        consensus.powV3RoundId = static_cast<uint64_t>(round);
+    }
+
     if (!args.IsArgSet("-vbparams")) return;
 
     for (const std::string& strDeployment : args.GetArgs("-vbparams")) {

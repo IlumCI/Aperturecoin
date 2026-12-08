@@ -4,6 +4,8 @@
 
 #include <research/registry.h>
 
+#include <tinyformat.h>
+
 namespace research {
 
 void Registry::Apply(const Delta& delta)
@@ -42,6 +44,26 @@ bool Replay(const std::vector<uint256>& hashes, const std::function<bool(const u
         if (!read(hash, delta)) return false;
         out.Apply(delta);
     }
+    return true;
+}
+
+bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Registry& registry, std::string& why)
+{
+    if (round_id == 0) {
+        why = "the first epoch is pinned directly";
+        return true;
+    }
+    const uint256* result = registry.RoundResult(round_id);
+    if (!result) {
+        why = strprintf("round %u has not settled", round_id);
+        return false;
+    }
+    if (*result != weights_root) {
+        why = strprintf("the epoch's student %s is not round %u's result %s",
+                        weights_root.GetHex(), round_id, result->GetHex());
+        return false;
+    }
+    why.clear();
     return true;
 }
 
