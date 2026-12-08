@@ -71,10 +71,12 @@ bool IsStandard(const CScript& scriptPubKey, TxoutType& whichType)
             return false;
         if (m < 1 || m > n)
             return false;
-    } else if (whichType == TxoutType::NULL_DATA && research::IsSettlementScript(scriptPubKey)) {
-        // A round's settlement is the market's statement; it carries the
-        // attestation, so it is longer than the data-carrier default.
-        return scriptPubKey.size() <= research::MAX_STANDARD_SETTLEMENT_SIZE;
+    } else if (whichType == TxoutType::NULL_DATA &&
+               (research::IsSettlementScript(scriptPubKey) || research::IsSlashScript(scriptPubKey))) {
+        // The market's markers - a settlement's attestation and signatures, a
+        // slash's evidence - are statements the chain has to see, so they are
+        // longer than the data-carrier default and are exempted from it.
+        return scriptPubKey.size() <= research::MAX_STANDARD_RESEARCH_MARKER_SIZE;
     } else if (whichType == TxoutType::NULL_DATA &&
                (!fAcceptDatacarrier || scriptPubKey.size() > nMaxDatacarrierBytes)) {
           return false;

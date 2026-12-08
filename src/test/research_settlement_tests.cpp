@@ -265,4 +265,45 @@ BOOST_AUTO_TEST_CASE(the_committee_is_drawn_from_the_registry)
                                            research::Metric::LOWER_IS_BETTER, 1, why));
 }
 
+BOOST_AUTO_TEST_CASE(the_equivocation_is_proven)
+{
+    // Two attestations for round 7 that differ only in the score, each signed
+    // by the first member (the Python reference makes the signatures).
+    const char* const SIG_A = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec";
+    const char* const SIG_B = "df6e731797ef042838c0bf47a07aab380d02a169a36042c4064f9c239ebe8e8f182e30f841f67a29c4be8b3ef34f7cbc2678971d3d6b05ce6bb10051931b8583";
+    research::SlashEvidence evidence;
+    evidence.a = Example();
+    evidence.b = Example();
+    evidence.b.score_q16 += 1;
+    evidence.sig_a = ParseHex(SIG_A);
+    evidence.sig_b = ParseHex(SIG_B);
+    std::string why;
+    BOOST_CHECK(research::CheckEquivocation(Key(), evidence, why));
+
+    // The marker round-trips.
+    research::SlashEvidence parsed;
+    BOOST_REQUIRE(research::ParseSlashScript(research::MakeSlashScript(evidence), parsed));
+    BOOST_CHECK(research::CheckEquivocation(Key(), parsed, why));
+    // A trailing byte is a second reading.
+    CScript trailing = research::MakeSlashScript(evidence);
+    trailing << std::vector<unsigned char>{0};
+    BOOST_CHECK(!research::ParseSlashScript(trailing, parsed));
+
+    // The same statement twice is not equivocation.
+    research::SlashEvidence same = evidence;
+    same.b = same.a;
+    BOOST_CHECK(!research::CheckEquivocation(Key(), same, why));
+    BOOST_CHECK_EQUAL(why, "the attestations are the same statement");
+    // Different rounds are not either.
+    research::SlashEvidence other_round = evidence;
+    other_round.b.round_id = 8;
+    BOOST_CHECK(!research::CheckEquivocation(Key(), other_round, why));
+    BOOST_CHECK_EQUAL(why, "the attestations are for different rounds");
+    // And a signature that is not the member's is refused.
+    research::SlashEvidence forged = evidence;
+    forged.sig_b[0] ^= 1;
+    BOOST_CHECK(!research::CheckEquivocation(Key(), forged, why));
+    BOOST_CHECK_EQUAL(why, "the second signature is not the member's");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

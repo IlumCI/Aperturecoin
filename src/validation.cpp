@@ -2144,6 +2144,45 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         }
     }
 
+    // The bond: a registered bond can only be spent by an unbond after vesting,
+    // or by a proven slash, and a registration names a real bond. The bond's
+    // script is OP_TRUE, so this rule is the whole authority over it.
+    if (!fJustCheck) {
+        const research::Registry registry = GetResearchRegistry(pindex->pprev);
+        const int vesting = chainparams.GetConsensus().nEvaluatorVesting;
+        for (const auto& ptx : block.vtx) {
+            const CTransaction& tx = *ptx;
+            if (!tx.IsCoinBase()) {
+                for (const CTxIn& in : tx.vin) {
+                    const auto it = registry.Evaluators().find(in.prevout);
+                    if (it == registry.Evaluators().end()) continue;
+                    std::string why;
+                    const research::BondSpend spend = research::CheckBondSpend(tx, it->second, pindex->nHeight, vesting, why);
+                    if (spend == research::BondSpend::INVALID) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-bond-spend", why);
+                    }
+                    if (spend == research::BondSpend::SLASH && slashed) slashed->push_back(in.prevout);
+                }
+            }
+            for (uint32_t vout = 0; vout < tx.vout.size(); ++vout) {
+                research::Evaluator evaluator;
+                if (!research::ParseRegistrationScript(tx.vout[vout].scriptPubKey, evaluator)) continue;
+                if (evaluator.bond_vout >= tx.vout.size()) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-evaluator-registration", "the bond's output does not exist");
+                }
+                const CTxOut& bond = tx.vout[evaluator.bond_vout];
+                if (bond.scriptPubKey != research::BondScript() || bond.nValue <= 0) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-evaluator-registration", "the bond output is not a bond");
+                }
+                const COutPoint outpoint(tx.GetHash(), evaluator.bond_vout);
+                if (registry.Evaluators().count(outpoint) || registry.Slashed().count(outpoint)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-evaluator-registration", "the bond is already registered");
+                }
+            }
+        }
+    }
+
+
 
     // verify that the view's current state corresponds to the previous block
     uint256 hashPrevBlock = pindex->pprev == nullptr ? uint256() : pindex->pprev->GetBlockHash();

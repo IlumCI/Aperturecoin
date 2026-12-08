@@ -15,6 +15,7 @@ namespace research {
 
 const char* const SETTLEMENT_TAG = "APSS";
 const char* const COMMIT_TAG = "APSC";
+const char* const SLASH_TAG = "APSL";
 
 CScript MakeCommitScript(const RoundCommit& commit)
 {
@@ -52,6 +53,95 @@ CScript MakeSettlementScript(const Settlement& settlement)
                                << std::vector<unsigned char>{static_cast<unsigned char>(settlement.sigs.size())};
     for (const MemberSig& sig : settlement.sigs) script << sig;
     return script;
+}
+
+CScript MakeSlashScript(const SlashEvidence& evidence)
+{
+    return CScript() << OP_RETURN
+                     << std::vector<unsigned char>(SLASH_TAG, SLASH_TAG + std::strlen(SLASH_TAG))
+                     << Encode(evidence.a) << evidence.sig_a
+                     << Encode(evidence.b) << evidence.sig_b;
+}
+
+namespace {
+
+/** Read one attestation from a fixed-width push, and refuse a second reading. */
+bool ReadAttestation(CScript::const_iterator& pc, const CScript& script, Attestation& out)
+{
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4) return false;
+    const std::vector<unsigned char> canonical = Encode(out);
+    if (data.size() != canonical.size()) return false;
+    static const char* const TAG = "ApertureAttestation/v2";
+    const size_t tag_len = std::strlen(TAG);
+    if (std::memcmp(data.data(), TAG, tag_len) != 0) return false;
+    const unsigned char* p = data.data() + tag_len;
+    out.round_id = ReadLE64(p); p += 8;
+    std::copy(p, p + 32, out.result_root.begin()); p += 32;
+    out.score_q16 = static_cast<int64_t>(ReadLE64(p)); p += 8;
+    std::copy(p, p + 32, out.heldout_hash.begin()); p += 32;
+    std::copy(p, p + 32, out.seed.begin());
+    return Encode(out) == data;
+}
+
+bool ReadSig(CScript::const_iterator& pc, const CScript& script, MemberSig& out)
+{
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode > OP_PUSHDATA4 || data.size() != 64) return false;
+    out = data;
+    return true;
+}
+
+} // namespace
+
+bool IsSlashScript(const CScript& script)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    return script.GetOp(pc, opcode, data) && opcode == data.size() &&
+           data.size() == std::strlen(SLASH_TAG) &&
+           std::memcmp(data.data(), SLASH_TAG, data.size()) == 0;
+}
+
+bool ParseSlashScript(const CScript& script, SlashEvidence& out)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != std::strlen(SLASH_TAG) ||
+        std::memcmp(data.data(), SLASH_TAG, data.size()) != 0) {
+        return false;
+    }
+    if (!ReadAttestation(pc, script, out.a) || !ReadSig(pc, script, out.sig_a)) return false;
+    if (!ReadAttestation(pc, script, out.b) || !ReadSig(pc, script, out.sig_b)) return false;
+    return pc == script.end();
+}
+
+bool CheckEquivocation(const MemberKey& key, const SlashEvidence& evidence, std::string& why)
+{
+    if (evidence.a.round_id != evidence.b.round_id) {
+        why = "the attestations are for different rounds";
+        return false;
+    }
+    if (Commitment(evidence.a) == Commitment(evidence.b)) {
+        why = "the attestations are the same statement";
+        return false;
+    }
+    if (!VerifyMember(key, Commitment(evidence.a), evidence.sig_a)) {
+        why = "the first signature is not the member's";
+        return false;
+    }
+    if (!VerifyMember(key, Commitment(evidence.b), evidence.sig_b)) {
+        why = "the second signature is not the member's";
+        return false;
+    }
+    why.clear();
+    return true;
 }
 
 bool IsSettlementScript(const CScript& script)

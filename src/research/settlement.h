@@ -39,6 +39,9 @@ extern const char* const SETTLEMENT_TAG;
 /** The tag of a round's commit marker. */
 extern const char* const COMMIT_TAG;
 
+/** The tag of a slash's evidence marker. */
+extern const char* const SLASH_TAG;
+
 /**
  * A round's commit: the plan's commitment, before the round runs.
  *
@@ -109,8 +112,11 @@ CScript MakeSettlementScript(const Settlement& settlement);
  */
 bool IsSettlementScript(const CScript& script);
 
-/** The largest settlement marker the policy relays: the attestation and up to 64 signatures. */
-static constexpr unsigned int MAX_STANDARD_SETTLEMENT_SIZE = 4096;
+/** Whether the script is a slash's evidence marker, by its prefix alone. */
+bool IsSlashScript(const CScript& script);
+
+/** The largest research marker the policy relays: the settlement's signatures, or the slash's evidence. */
+static constexpr unsigned int MAX_STANDARD_RESEARCH_MARKER_SIZE = 4096;
 
 /**
  * The blocks between a round's commit and its reveal deadline
@@ -155,6 +161,32 @@ static constexpr int64_t COMMITTEE_SHARE_BPS = 1000;
 
 /** The diligence penalty on a stake: `bps` of it, rounded down. */
 int64_t DiligenceSlash(uint64_t stake, int64_t bps = DILIGENCE_SLASH_BPS);
+
+/**
+ * The evidence of equivocation: two conflicting attestations for one round,
+ * each signed by the same member.
+ *
+ * The chain can prove this one fault completely - two signatures by one key
+ * over two different statements about the same round - which is why it is the
+ * fault a bond is seized for first.
+ */
+struct SlashEvidence {
+    Attestation a, b;
+    MemberSig sig_a, sig_b;
+
+    SERIALIZE_METHODS(SlashEvidence, obj) { READWRITE(obj.a, obj.b, obj.sig_a, obj.sig_b); }
+};
+
+/** The evidence marker: `OP_RETURN "APSL" <att a> <sig a> <att b> <sig b>`. */
+CScript MakeSlashScript(const SlashEvidence& evidence);
+bool ParseSlashScript(const CScript& script, SlashEvidence& out);
+
+/**
+ * Whether the evidence proves that `key` equivocated: the two attestations
+ * are for the same round, they differ, and both signatures are the key's.
+ * `why` says which part failed.
+ */
+bool CheckEquivocation(const MemberKey& key, const SlashEvidence& evidence, std::string& why);
 
 /** Pair each signature with the committee member that made it. */
 bool MatchSignatures(const Attestation& att, const std::vector<MemberSig>& sigs,

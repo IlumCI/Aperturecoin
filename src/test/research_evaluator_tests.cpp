@@ -24,6 +24,7 @@ research::Evaluator Example()
     const std::vector<unsigned char> key = ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     std::copy(key.begin(), key.end(), e.key.begin());
     e.classes = 0x0005; // two hardware classes
+    e.owner = std::vector<unsigned char>{0x51}; // OP_TRUE, a stand-in for a payout script
     return e;
 }
 
@@ -49,6 +50,7 @@ BOOST_AUTO_TEST_CASE(the_registration_round_trips)
     BOOST_CHECK(parsed.key == evaluator.key);
     BOOST_CHECK_EQUAL(parsed.classes, evaluator.classes);
     BOOST_CHECK_EQUAL(parsed.bond_vout, evaluator.bond_vout);
+    BOOST_CHECK(parsed.owner == evaluator.owner);
 
     // A trailing byte is a second reading, so it is refused.
     CScript trailing = script;

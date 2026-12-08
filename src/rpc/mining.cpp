@@ -531,6 +531,7 @@ static RPCHelpMan getresearchstate()
         e.pushKV("key", HexStr(Span<const unsigned char>(entry.evaluator.key.begin(), entry.evaluator.key.end())));
         e.pushKV("classes", (int64_t)entry.evaluator.classes);
         e.pushKV("bond", strprintf("%s:%u", bond.hash.GetHex(), bond.n));
+        e.pushKV("owner", HexStr(entry.evaluator.owner));
         e.pushKV("value", (int64_t)entry.bond_value);
         e.pushKV("height", entry.height);
         evaluators.push_back(e);

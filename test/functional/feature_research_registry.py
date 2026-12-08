@@ -34,13 +34,17 @@ from decimal import Decimal
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
 from aperture_sdk.round import (  # noqa: E402
-    Attestation, RoundCommit, evaluator_registration_script, settlement_script,
+    Attestation, RoundCommit, evaluator_registration_script, settlement_script, slash_script,
 )
+
+from hashlib import sha256  # noqa: E402
 
 from test_framework.blake3 import blake3  # noqa: E402
 from test_framework.key import ECKey, sign_schnorr  # noqa: E402
-from test_framework.messages import CTransaction, CTxOut, FromHex, ToHex  # noqa: E402
-from test_framework.script import CScript, OP_RETURN  # noqa: E402
+from test_framework.messages import (  # noqa: E402
+    CTransaction, CTxIn, CTxInWitness, CTxOut, COutPoint, FromHex, ToHex,
+)
+from test_framework.script import CScript, OP_0, OP_RETURN  # noqa: E402
 from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
 from test_framework.util import assert_equal  # noqa: E402
 
@@ -52,6 +56,12 @@ STUDENT_ROOT = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6
 
 #: The node's REVEAL_WINDOW (src/research/settlement.h).
 REVEAL_WINDOW = 100
+
+#: Two conflicting attestations of round 7, both signed by the key of
+#: secret bytes 1 repeated 32 times (the Python reference makes them; the C++
+#: unit test verifies them).
+SIG_A = "7e0e7425bc5fc30d1ac08950e3dd35a18cd390e4a1a2f1bf4c20d1892e5af7ae36db82b0a62df0b2e9c01bfd8b1cd268e2f64acec50a7ae9023fbae4510109ec"
+SIG_B = "df6e731797ef042838c0bf47a07aab380d02a169a36042c4064f9c239ebe8e8f182e30f841f67a29c4be8b3ef34f7cbc2678971d3d6b05ce6bb10051931b8583"
 
 
 class ResearchRegistryTest(BitcoinTestFramework):
@@ -65,7 +75,21 @@ class ResearchRegistryTest(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
-    def register(self, node, key, bond_script):
+    @staticmethod
+    def bond_script():
+        """P2WSH over OP_TRUE: the bond's script, which defers to consensus."""
+        return CScript([OP_0, sha256(b"\x51").digest()])
+
+    def spend_bond(self, node, txid, bond_vout, outputs):
+        """Spend a bond with its OP_TRUE witness and the given outputs."""
+        tx = CTransaction()
+        tx.vin = [CTxIn(COutPoint(int(txid, 16), bond_vout))]
+        tx.vout = outputs
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [b"\x51"]
+        return node.sendrawtransaction(ToHex(tx))
+
+    def register(self, node, key, bond_script, owner):
         """Register an evaluator: the marker, its bond, and a lock on the bond.
 
         Returns (txid, bond vout, the bond's outpoint string).
@@ -81,7 +105,7 @@ class ResearchRegistryTest(BitcoinTestFramework):
         marker_vout = next(i for i, o in enumerate(raw.vout)
                            if o.nValue == 0 and o.scriptPubKey == CScript([OP_RETURN]))
         raw.vout[marker_vout].scriptPubKey = CScript(evaluator_registration_script(
-            key.get_pubkey().get_bytes()[1:], 5, bond_vout))
+            key.get_pubkey().get_bytes()[1:], 5, bond_vout, owner))
         signed = node.signrawtransactionwithwallet(ToHex(raw))
         txid = node.sendrawtransaction(signed["hex"])
         # Keep the bond out of the wallet's coin selection: it is not a coin
@@ -112,9 +136,10 @@ class ResearchRegistryTest(BitcoinTestFramework):
         key.generate()
         second.generate()
         xonly = key.get_pubkey().get_bytes()[1:]
-        bond_script = CScript(bytes.fromhex(node.getaddressinfo(addr)["scriptPubKey"]))
-        txid, bond_vout, bond = self.register(node, key, bond_script)
-        self.register(node, second, bond_script)
+        bond_script = self.bond_script()
+        owner = CScript(bytes.fromhex(node.getaddressinfo(addr)["scriptPubKey"]))
+        txid, bond_vout, bond = self.register(node, key, bond_script, owner)
+        self.register(node, second, bond_script, owner)
         node.generatetoaddress(1, addr)
 
         state = node.getresearchstate()
@@ -164,11 +189,31 @@ class ResearchRegistryTest(BitcoinTestFramework):
         state = node.getresearchstate()
         assert_equal([e["key"] for e in state["evaluators"]], [xonly.hex()])
 
-        self.log.info("The bond is spent, and the evaluator leaves the registry")
-        raw = node.createrawtransaction([{"txid": txid, "vout": bond_vout}], [{addr: Decimal("0.999")}])
-        node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
+        self.log.info("The bond is unbonded, and the evaluator leaves the registry")
+        self.spend_bond(node, txid, bond_vout, [CTxOut(BOND - 1000, owner)])
         node.generatetoaddress(1, addr)
         assert_equal(node.getresearchstate()["evaluators"], [])
+
+        self.log.info("A bond is slashed by proven equivocation")
+        # The third evaluator's key is the one the evidence's signatures are
+        # from: the secret key is bytes 1 repeated 32 times.
+        equivocator = ECKey()
+        equivocator.set(bytes([1]) * 32, True)
+        slash_txid, slash_vout, _ = self.register(node, equivocator, bond_script, owner)
+        node.generatetoaddress(1, addr)
+        att_a = Attestation(7, bytes(range(32)), -123456789, bytes(range(32, 64)))
+        att_b = Attestation(7, bytes(range(32)), -123456788, bytes(range(32, 64)))
+        sig_a = bytes.fromhex(SIG_A)
+        sig_b = bytes.fromhex(SIG_B)
+        # The evidence marker carries half the bond as its value: an OP_RETURN
+        # output's coins are burned. The rest is the slasher's bounty.
+        self.spend_bond(node, slash_txid, slash_vout, [
+            CTxOut(BOND // 2, CScript(slash_script(att_a, sig_a, att_b, sig_b))),
+            CTxOut(BOND // 2 - 1000, owner),
+        ])
+        node.generatetoaddress(1, addr)
+        state = node.getresearchstate()
+        assert_equal([e["key"] for e in state["evaluators"]], [])
 
         self.log.info("The registry is rebuilt from the chain after a restart")
         before = node.getresearchstate()

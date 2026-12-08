@@ -410,17 +410,19 @@ def parse_settlement(script):
 EVALUATOR_TAG = b"APEV"
 
 
-def evaluator_registration_script(key, classes, bond_vout):
-    """An evaluator's registration: `OP_RETURN "APEV" <key> <classes> <bond vout>`.
+def evaluator_registration_script(key, classes, bond_vout, owner):
+    """An evaluator's registration: `OP_RETURN "APEV" <key> <classes> <bond vout> <owner>`.
 
     Provably unspendable. The bond is the registration transaction's output at
-    `bond_vout`, and it is the evaluator's stake in the committee. The C++ is
+    `bond_vout` (a P2WSH over OP_TRUE, so the chain's rule is the authority
+    over it), and `owner` is the script the bond returns to. The C++ is
     `research::MakeRegistrationScript` (src/research/evaluator.cpp).
     """
     return (bytes([OP_RETURN]) + _push(EVALUATOR_TAG)
             + _push(bytes(key))
             + _push(struct.pack("<H", int(classes)))
-            + _push(struct.pack("<H", int(bond_vout))))
+            + _push(struct.pack("<H", int(bond_vout)))
+            + _push(bytes(owner)))
 
 
 def parse_evaluator_registration(script):
@@ -453,11 +455,29 @@ def parse_evaluator_registration(script):
         key = read_push()
         classes = struct.unpack("<H", read_push())[0]
         bond_vout = struct.unpack("<H", read_push())[0]
+        owner = read_push()
     except (ValueError, struct.error):
         return None
-    if off != len(script) or len(key) != 32:
+    if off != len(script) or len(key) != 32 or not owner:
         return None
-    return key, classes, bond_vout
+    return key, classes, bond_vout, owner
+
+
+#: The tag of a slash's evidence marker.
+SLASH_TAG = b"APSL"
+
+
+def slash_script(att_a, sig_a, att_b, sig_b):
+    """The evidence of equivocation: two conflicting attestations, both signed.
+
+    `OP_RETURN "APSL" <att a> <sig a> <att b> <sig b>`. The chain checks that
+    the two attestations are for one round, differ, and carry the bond
+    holder's signatures; the marker itself is unspendable, and its value (if
+    any) is burned.
+    """
+    return (bytes([OP_RETURN]) + _push(SLASH_TAG)
+            + _push(att_a.encode()) + _push(bytes(sig_a))
+            + _push(att_b.encode()) + _push(bytes(sig_b)))
 
 
 def find_commits(output_scripts):
