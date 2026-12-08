@@ -1,23 +1,67 @@
-ApertureCoin agent SDK
-======================
+aperture-sdk
+============
 
-This is a reference Python SDK for agent-facing features. It builds and signs
-the transactions the node's 0.21 wallet cannot, namely Taproot script paths.
-It reuses the repository's BIP340/BIP341 and serialization code in
-`test/functional/test_framework`, so it runs from a repository checkout:
+The Python interface to ApertureCoin's market: the primitives the chain's
+rules are written against, and the command line that drives them. The C++ is
+normative (`src/research`, `src/model`); everything here is a second
+implementation, so the two disagree if either is wrong.
 
-```python
-import sys; sys.path.insert(0, "contrib/aperture-sdk")
-from aperture_sdk.mandate import Mandate
+The modules
+-----------
+
+| Module | What it is |
+|---|---|
+| `aperture_sdk.round` | A round: its inputs' canonical encoding, the commit, the attestation the committee signs, and every marker (commit `APSC`, settlement `APSS`, slash `APSL`, dispute `APSD`, resolution `APSR`) with their parsers. Also the committee draw (`sample_committee`). |
+| `aperture_sdk.evaluator` | The bond's script (P2WSH over `OP_TRUE`) and the payout commitments. |
+| `aperture_sdk.htlc` | The hash time-locked contract a GLaDOS <-> SCIENCE swap settles with: the tapscript, its parser, and both witnesses. |
+| `aperture_sdk.tx` | A minimal transaction codec, so a tool can patch a marker into a wallet-funded transaction. |
+| `aperture_sdk.powv3` | The epoch's spec, the batch and the panel - the proof of work's data. |
+| `aperture_sdk.market` | The compute market: jobs, credits, orders and settlement (doc/compute-market.md). |
+| `aperture_sdk.auction` | The sealed-order batch auction (doc/batch-auctions.md). |
+| `aperture_sdk.payments` | Refundable escrow and atomic pay-for-result (doc/agent-payments.md). |
+| `aperture_sdk.x402` | The HTTP 402 payment flow. |
+| `aperture_sdk.mandate` | Agent mandates: a bounded spending budget (doc/agent-mandates.md). |
+| `aperture_sdk.scriptnum` | The script number encoding (CScriptNum). |
+
+Every encoding here is fixed width or length-prefixed, so it has exactly one
+reading, and every parser refuses a second one.
+
+The market's command line
+-------------------------
+
+`aperture_market.py` runs a round's lifecycle against a node's RPC. It needs a
+node with a wallet, and the markers are the ones the chain's rules parse.
+
+```
+# the registry at the tip
+aperture_market.py --user ... --password ... state
+
+# an evaluator bonds SCIENCE and declares its hardware classes
+aperture_market.py register --key <x-only hex> --classes 5 --bond 100000000 --owner <address>
+
+# a proposer commits a round's plan
+aperture_market.py commit --round 7 --inputs <32-byte commitment>
+
+# the committee's settlement
+aperture_market.py settle --round 7 --result <hex> --score <q16> --heldout <hex> --seed <hex> \
+    --submitter-script <hex> --committee-script <hex> --sig <hex> --sig <hex> ...
+
+# a dispute, and the re-sampled committee's resolution
+aperture_market.py dispute --round 7 --bond 100000000
+aperture_market.py resolve --round 7 --result <hex> --score <q16> --heldout <hex> --seed <hex> \
+    --submitter-script <hex> --committee-script <hex> --sig <hex> ...
 ```
 
-| Module | Purpose | Documentation |
-|---|---|---|
-| `aperture_sdk.mandate` | Consensus-enforced agent spending mandates | `doc/agent-mandates.md` |
-| `aperture_sdk.payments` | Atomic pay-for-result contract and refundable escrow | `doc/agent-payments.md` |
-| `aperture_sdk.x402` | HTTP 402 quote, fund and recover flow | `contrib/aperture-pay/README.md` |
-| `aperture_sdk.auction` | Sealed batch-auction orders, uniform clearing price | `doc/batch-auctions.md` |
-| `aperture_sdk.scriptnum` | Minimal script number encoding | |
+Each command builds the marker transaction, has the wallet fund and sign it,
+and broadcasts it. The signatures are the committee's, made off line: the tool
+never holds an evaluator's key.
 
-The Python secp256k1 code is not constant-time. Use it for reference and
-testing only; production agents should sign with libsecp256k1.
+Installing
+----------
+
+```
+pip install -r requirements.txt   # numpy, tokenizers, blake3
+```
+
+Only the commitments need `blake3`; the markers and the transaction codec use
+the standard library.
