@@ -35,6 +35,29 @@ using FamilyId = uint32_t;
 /** The tag of the settlement's marker. */
 extern const char* const SETTLEMENT_TAG;
 
+/** The tag of a round's commit marker. */
+extern const char* const COMMIT_TAG;
+
+/**
+ * A round's commit: the plan's commitment, before the round runs.
+ *
+ * The submitter commits `OP_RETURN "APSC" <round_id u64 LE> <inputs commitment>`.
+ * Everything after the OP_RETURN is a push, so the output is provably
+ * unspendable - an output that could be spent would let the commitment be put
+ * back into the chain's data, which would make the commit meaningless.
+ */
+struct RoundCommit {
+    uint64_t round_id{0};
+    uint256 inputs_commitment;
+
+    SERIALIZE_METHODS(RoundCommit, obj) { READWRITE(obj.round_id, obj.inputs_commitment); }
+};
+
+CScript MakeCommitScript(const RoundCommit& commit);
+
+/** Read a commit marker. Returns false if the script is not exactly one of ours. */
+bool ParseCommitScript(const CScript& script, RoundCommit& out);
+
 /** Which way the family's metric improves. */
 enum class Metric { LOWER_IS_BETTER, HIGHER_IS_BETTER };
 
@@ -117,36 +140,6 @@ static constexpr int64_t DEFAULT_MARGIN_Q16 = 3277;
 
 /** The committee's share of a round's reward, in basis points. */
 static constexpr int64_t COMMITTEE_SHARE_BPS = 1000;
-
-/** The junior tranche's risk premium over the senior, in basis points. */
-static constexpr int64_t JUNIOR_PREMIUM_BPS = 2000;
-
-/** How a slash falls on the two tranches. */
-struct TrancheSplit {
-    uint64_t junior_lost{0};
-    uint64_t senior_lost{0};
-};
-
-/**
- * The loss of a slash: the junior tranche takes the first loss, the senior
- * the rest. That order is the whole point of tranching - the capital closest
- * to the operator's decisions pays for them first, and senior capital is only
- * exposed once the junior is gone.
- */
-TrancheSplit SplitSlash(uint64_t junior, uint64_t senior, uint64_t slash);
-
-/** How a round's fee share falls on the two tranches. */
-struct TrancheFees {
-    uint64_t junior{0};
-    uint64_t senior{0};
-};
-
-/**
- * The fee split: proportional to capital, with the junior's risk premium
- * moved from the senior's part to the junior's. The junior is paid for being
- * first in the loss queue; the senior is paid for being last.
- */
-TrancheFees SplitFees(uint64_t fees, uint64_t junior, uint64_t senior, int64_t junior_premium_bps);
 
 /** The diligence penalty on a stake: `bps` of it, rounded down. */
 int64_t DiligenceSlash(uint64_t stake, int64_t bps = DILIGENCE_SLASH_BPS);

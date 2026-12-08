@@ -37,22 +37,40 @@ namespace research {
 
 /** One block's contribution to the registry. */
 struct Delta {
+    /** The block's height, which the round records need. */
+    int height{0};
     /** Evaluator registrations, with the bond's value read from the block. */
     std::vector<Entry> added;
     /** Bonds spent in this block: the entry leaves the registry. */
     std::vector<COutPoint> removed;
+    /** Round commits in this block, in block order. */
+    std::vector<RoundCommit> committed;
     /** Settlements in this block, in block order. */
     std::vector<Settlement> settled;
 
     SERIALIZE_METHODS(Delta, obj)
     {
-        READWRITE(obj.added, obj.removed, obj.settled);
+        READWRITE(obj.height, obj.added, obj.removed, obj.committed, obj.settled);
     }
 
     bool operator==(const Delta& other) const
     {
-        return added == other.added && removed == other.removed &&
-               settled.size() == other.settled.size();
+        return height == other.height && added == other.added && removed == other.removed &&
+               committed.size() == other.committed.size() && settled.size() == other.settled.size();
+    }
+};
+
+/** A round's record: its commit, and its settlement once it has one. */
+struct RoundRecord {
+    bool committed{false};
+    RoundCommit commit;
+    int commit_height{0};
+    bool settled{false};
+    uint256 result_root;
+
+    SERIALIZE_METHODS(RoundRecord, obj)
+    {
+        READWRITE(obj.committed, obj.commit, obj.commit_height, obj.settled, obj.result_root);
     }
 };
 
@@ -73,14 +91,17 @@ public:
     /** The result a round settled to, or nullptr if it has not settled. */
     const uint256* RoundResult(uint64_t round_id) const;
 
+    /** A round's record, or nullptr if the round was never committed. */
+    const RoundRecord* Round(uint64_t round_id) const;
+
     /** The settlements of one family, in chain order. */
     const std::vector<Settlement>* Settlements(FamilyId family) const;
 
     /** The registered evaluators at the height. */
     const std::map<COutPoint, Entry>& Evaluators() const { return m_evaluators; }
 
-    /** Every round settled so far, by id. */
-    const std::map<uint64_t, uint256>& Rounds() const { return m_rounds; }
+    /** Every round seen so far, by id. */
+    const std::map<uint64_t, RoundRecord>& Rounds() const { return m_rounds; }
 
     /** Every family's settlements, in chain order. */
     const std::map<FamilyId, std::vector<Settlement>>& Families() const { return m_families; }
@@ -89,7 +110,7 @@ public:
 
 private:
     std::map<COutPoint, Entry> m_evaluators;
-    std::map<uint64_t, uint256> m_rounds;
+    std::map<uint64_t, RoundRecord> m_rounds;
     std::map<FamilyId, std::vector<Settlement>> m_families;
 };
 
@@ -113,6 +134,20 @@ bool Replay(const std::vector<uint256>& hashes, const std::function<bool(const u
  * a declaration.
  */
 bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Registry& registry, std::string& why);
+
+/**
+ * Whether a settlement may be recorded against a round's record.
+ *
+ * Two rules, both of which a record that is only appended to could get wrong:
+ * the round has to have been committed (a settlement of a round nobody
+ * planned is a settlement of nothing), and it may settle once (a second
+ * settlement would pay twice, and a second one with another result is an
+ * equivocation). `round` is the record the registry has, or null.
+ *
+ * This is not the committee's check: it is what can be decided from the
+ * chain's own record. The signatures are the settlement rule's.
+ */
+bool CheckRoundSettlement(const Settlement& settlement, const RoundRecord* round, std::string& why);
 
 } // namespace research
 

@@ -463,10 +463,12 @@ static RPCHelpMan getresearchstate()
         {},
         RPCResult{RPCResult::Type::OBJ, "", "",
             {
-                {RPCResult::Type::ARR, "rounds", "settled rounds",
+                {RPCResult::Type::ARR, "rounds", "the rounds committed or settled",
                     {{RPCResult::Type::OBJ, "", "",
                         {{RPCResult::Type::NUM, "round", "the round id"},
-                         {RPCResult::Type::STR_HEX, "result", "the result root it settled to"}}}}},
+                         {RPCResult::Type::STR_HEX, "inputs_commitment", /* optional */ true, "the committed plan"},
+                         {RPCResult::Type::NUM, "commit_height", /* optional */ true, "the commit's height"},
+                         {RPCResult::Type::STR_HEX, "result", /* optional */ true, "the result root it settled to"}}}}},
                 {RPCResult::Type::ARR, "families", "settlements per family",
                     {{RPCResult::Type::OBJ, "", "",
                         {{RPCResult::Type::NUM, "family", "the family id"},
@@ -493,10 +495,14 @@ static RPCHelpMan getresearchstate()
 
     // Every collection is reported in key order, so the output is canonical.
     UniValue rounds(UniValue::VARR);
-    for (const auto& [id, root] : registry.Rounds()) {
+    for (const auto& [id, record] : registry.Rounds()) {
         UniValue r(UniValue::VOBJ);
         r.pushKV("round", (int64_t)id);
-        r.pushKV("result", root.GetHex());
+        if (record.committed) {
+            r.pushKV("inputs_commitment", record.commit.inputs_commitment.GetHex());
+            r.pushKV("commit_height", record.commit_height);
+        }
+        if (record.settled) r.pushKV("result", record.result_root.GetHex());
         rounds.push_back(r);
     }
     result.pushKV("rounds", rounds);

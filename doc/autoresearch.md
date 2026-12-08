@@ -142,14 +142,14 @@ attestations in the chain's data, and a dispute's loss is the settlement's
 own record. So seizure is a consensus rule, and the design choice is not
 *whether* but *over what capital and with what fault rules*.
 
-**The option adopted: the stacked bond.** Four layers, each covering a
+**The option adopted: the stacked bond.** Three layers, each covering a
 different part of the risk, and each with a reason:
 
 | Layer | What | Why |
 |---|---|---|
 | **Diligence** | a sampled member must attest by the deadline or lose a fraction of its stake | the verifier's dilemma: without it the 7-member committee is 1-2 members in practice |
 | **Self-bond** | a small, chain-tracked bond, seized for faults consensus proves (equivocation now, a dispute loss later) | the only seizure that is a check on everyone, and small keeps evaluating open to anyone |
-| **Underwriting** | delegated capital, *unique* stake per commitment, tranched: the evaluator's self-bond is the junior (first loss), the holders' capital the senior; the junior earns the risk premium | prices the risk instead of assuming it; gives SCI holders a yield; the tranche order puts the first loss on whoever made the decisions |
+| ~~**Underwriting**~~ | **dropped (owner, 2026-12-07): skip yield, keep earning** | a passive yield from an operator's work is the investment-contract shape, and the chain earns from work instead: mining, evaluation fees, the dev fund, market making |
 | **Holdback** | the evaluator's unvested payouts are forfeitable | security that grows with the market's success without more capital |
 
 **The sizing rule** follows from the literature rather than from taste: the
@@ -186,10 +186,13 @@ own asset, and the honest statement of it is that the security scales with
 the chain's success - which is also the reason it is credible: an
 underwriter is buying the thing it is securing.
 
-**Legal.** Underwriting is the most securities-like arrangement of the
-options: passive holders earning yield from a protocol's activity. That is
-a consideration for the owner's counsel, not a technical fact, and it is
-named here so it is not discovered later.
+**Legal.** Underwriting was the most securities-like arrangement of the
+options - passive holders earning yield from a protocol's activity - and the
+owner's decision to drop it removes that question. What remains is earned
+income: mining, the evaluator's fee for work it performs, the dev fund and
+market making. The GLaDOS buyback stays a private, discretionary purchase
+rather than a published promise, because a promise of price support is the
+investment-contract shape it would otherwise take.
 
 The objects
 -----------

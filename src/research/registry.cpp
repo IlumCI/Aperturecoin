@@ -16,15 +16,36 @@ void Registry::Apply(const Delta& delta)
     for (const COutPoint& bond : delta.removed) {
         m_evaluators.erase(bond);
     }
+    for (const RoundCommit& commit : delta.committed) {
+        RoundRecord& record = m_rounds[commit.round_id];
+        // The first commit of a round is the round's plan: a second commit with
+        // another plan would be a second reading of the same round.
+        if (!record.committed) {
+            record.committed = true;
+            record.commit = commit;
+            record.commit_height = delta.height;
+        }
+    }
     for (const Settlement& settlement : delta.settled) {
         m_families[settlement.family].push_back(settlement);
+        RoundRecord& record = m_rounds[settlement.att.round_id];
         // The first settlement of a round is its result; a conflict is
         // refused by the settlement rule before it reaches the registry.
-        m_rounds.emplace(settlement.att.round_id, settlement.att.result_root);
+        if (!record.settled) {
+            record.settled = true;
+            record.result_root = settlement.att.result_root;
+        }
     }
 }
 
 const uint256* Registry::RoundResult(uint64_t round_id) const
+{
+    const auto it = m_rounds.find(round_id);
+    if (it == m_rounds.end() || !it->second.settled) return nullptr;
+    return &it->second.result_root;
+}
+
+const RoundRecord* Registry::Round(uint64_t round_id) const
 {
     const auto it = m_rounds.find(round_id);
     return it == m_rounds.end() ? nullptr : &it->second;
@@ -44,6 +65,22 @@ bool Replay(const std::vector<uint256>& hashes, const std::function<bool(const u
         if (!read(hash, delta)) return false;
         out.Apply(delta);
     }
+    return true;
+}
+
+bool CheckRoundSettlement(const Settlement& settlement, const RoundRecord* round, std::string& why)
+{
+    if (!round || !round->committed) {
+        why = strprintf("round %u was not committed", settlement.att.round_id);
+        return false;
+    }
+    if (round->settled) {
+        why = round->result_root == settlement.att.result_root
+            ? strprintf("round %u has already settled", settlement.att.round_id)
+            : strprintf("round %u settled to another result", settlement.att.round_id);
+        return false;
+    }
+    why.clear();
     return true;
 }
 

@@ -13,6 +13,32 @@
 namespace research {
 
 const char* const SETTLEMENT_TAG = "APSS";
+const char* const COMMIT_TAG = "APSC";
+
+CScript MakeCommitScript(const RoundCommit& commit)
+{
+    std::vector<unsigned char> round(8);
+    WriteLE64(round.data(), commit.round_id);
+    return CScript() << OP_RETURN << std::vector<unsigned char>(COMMIT_TAG, COMMIT_TAG + std::strlen(COMMIT_TAG))
+                     << round << std::vector<unsigned char>(commit.inputs_commitment.begin(), commit.inputs_commitment.end());
+}
+
+bool ParseCommitScript(const CScript& script, RoundCommit& out)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != std::strlen(COMMIT_TAG) ||
+        std::memcmp(data.data(), COMMIT_TAG, data.size()) != 0) {
+        return false;
+    }
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 8) return false;
+    out.round_id = ReadLE64(data.data());
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 32) return false;
+    std::copy(data.begin(), data.end(), out.inputs_commitment.begin());
+    return pc == script.end();
+}
 
 CScript MakeSettlementScript(const Settlement& settlement)
 {
@@ -96,30 +122,6 @@ std::vector<MemberKey> AbsentMembers(const std::vector<MemberKey>& committee,
 int64_t DiligenceSlash(uint64_t stake, int64_t bps)
 {
     return static_cast<int64_t>((__uint128_t{stake} * static_cast<uint64_t>(bps)) / 10000);
-}
-
-TrancheSplit SplitSlash(uint64_t junior, uint64_t senior, uint64_t slash)
-{
-    TrancheSplit out;
-    out.junior_lost = std::min(junior, slash);
-    out.senior_lost = std::min(senior, slash - out.junior_lost);
-    return out;
-}
-
-TrancheFees SplitFees(uint64_t fees, uint64_t junior, uint64_t senior, int64_t junior_premium_bps)
-{
-    TrancheFees out;
-    const uint64_t total = junior + senior;
-    if (total == 0) return out;
-    // The junior's fraction is its capital share scaled by the premium,
-    // capped at the whole fee (a premium larger than the pool cannot make the
-    // junior's share exceed 100%). The senior takes the rest, so the split
-    // never creates or destroys a satoshi.
-    const __uint128_t weighted = __uint128_t{junior} * uint64_t(10000 + std::max<int64_t>(0, junior_premium_bps));
-    const __uint128_t bps = std::min<__uint128_t>(weighted * 10000 / (__uint128_t{total} * 10000), 10000);
-    out.junior = fees * static_cast<uint64_t>(bps) / 10000;
-    out.senior = fees - out.junior;
-    return out;
 }
 
 bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,

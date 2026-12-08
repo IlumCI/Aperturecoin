@@ -228,6 +228,7 @@ const CBlockIndex* g_research_tip{nullptr};
 research::Delta ResearchDeltaOf(const CBlock& block, const research::Registry& parent, int height)
 {
     research::Delta delta;
+    delta.height = height;
     for (const auto& ptx : block.vtx) {
         const CTransaction& tx = *ptx;
         if (!tx.IsCoinBase()) {
@@ -245,6 +246,11 @@ research::Delta ResearchDeltaOf(const CBlock& block, const research::Registry& p
                 entry.height = height;
                 if (entry.bond.n < tx.vout.size()) entry.bond_value = tx.vout[entry.bond.n].nValue;
                 delta.added.push_back(entry);
+                continue;
+            }
+            research::RoundCommit commit;
+            if (research::ParseCommitScript(script, commit)) {
+                delta.committed.push_back(commit);
                 continue;
             }
             research::Settlement settlement;

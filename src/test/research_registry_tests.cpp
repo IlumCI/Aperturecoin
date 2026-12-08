@@ -51,14 +51,21 @@ BOOST_AUTO_TEST_CASE(the_fold_applies_in_order)
     std::map<uint256, research::Delta> deltas;
 
     research::Delta add;
+    add.height = 10;
     add.added.push_back(EntryAt(bond, 1000, 10));
     deltas[Hash(10)] = add;
 
     research::Delta settle;
+    settle.height = 11;
+    research::RoundCommit commit;
+    commit.round_id = 7;
+    commit.inputs_commitment = Hash(77);
+    settle.committed.push_back(commit);
     settle.settled.push_back(SettlementAt(7, Hash(42), -5));
     deltas[Hash(11)] = settle;
 
     research::Delta spend;
+    spend.height = 12;
     spend.removed.push_back(bond);
     deltas[Hash(12)] = spend;
 
@@ -79,11 +86,18 @@ BOOST_AUTO_TEST_CASE(the_fold_applies_in_order)
     BOOST_REQUIRE(registry.Settlements(0));
     BOOST_CHECK_EQUAL(registry.Settlements(0)->size(), 1U);
     BOOST_CHECK(registry.Settlements(1) == nullptr);
+    // The round's record keeps the plan it was committed to, and its height.
+    BOOST_REQUIRE(registry.Round(7));
+    BOOST_CHECK(registry.Round(7)->committed);
+    BOOST_CHECK(registry.Round(7)->commit.inputs_commitment == Hash(77));
+    BOOST_CHECK_EQUAL(registry.Round(7)->commit_height, 11);
+    BOOST_CHECK(registry.Round(8) == nullptr);
 }
 
 BOOST_AUTO_TEST_CASE(the_first_settlement_of_a_round_is_its_result)
 {
     research::Delta d;
+    d.height = 1;
     d.settled.push_back(SettlementAt(3, Hash(1), 0));
     d.settled.push_back(SettlementAt(3, Hash(2), 0)); // a conflict the rule refuses upstream
     research::Registry registry;
@@ -117,6 +131,34 @@ BOOST_AUTO_TEST_CASE(the_epoch_student_is_the_round_result)
     // And a round that has not settled cannot be the epoch's student.
     BOOST_CHECK(!research::CheckEpochStudent(8, Hash(42), registry, why));
     BOOST_CHECK(why.find("has not settled") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_settlement_needs_a_committed_round_and_settles_once)
+{
+    research::Registry registry;
+    research::Delta d;
+    d.height = 5;
+    research::RoundCommit commit;
+    commit.round_id = 7;
+    d.committed.push_back(commit);
+    registry.Apply(d);
+    std::string why;
+
+    // Committed and unsettled: it may settle.
+    BOOST_CHECK(research::CheckRoundSettlement(SettlementAt(7, Hash(1), 0), registry.Round(7), why));
+    // A round nobody committed cannot settle.
+    BOOST_CHECK(!research::CheckRoundSettlement(SettlementAt(8, Hash(1), 0), registry.Round(8), why));
+    BOOST_CHECK(why.find("was not committed") != std::string::npos);
+
+    research::Delta settle;
+    settle.height = 6;
+    settle.settled.push_back(SettlementAt(7, Hash(1), 0));
+    registry.Apply(settle);
+    // Settled once: a second settlement is refused, the same result or not.
+    BOOST_CHECK(!research::CheckRoundSettlement(SettlementAt(7, Hash(1), 0), registry.Round(7), why));
+    BOOST_CHECK(why.find("already settled") != std::string::npos);
+    BOOST_CHECK(!research::CheckRoundSettlement(SettlementAt(7, Hash(2), 0), registry.Round(7), why));
+    BOOST_CHECK(why.find("another result") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

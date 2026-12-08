@@ -29,7 +29,7 @@ from decimal import Decimal
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk"))
 from aperture_sdk.round import (  # noqa: E402
-    Attestation, evaluator_registration_script, settlement_script,
+    Attestation, RoundCommit, evaluator_registration_script, settlement_script,
 )
 
 from test_framework.messages import CTransaction, CTxOut, FromHex, ToHex  # noqa: E402
@@ -105,6 +105,15 @@ class ResearchRegistryTest(BitcoinTestFramework):
         assert_equal(entry["value"], BOND)
         assert_equal(entry["height"], node.getblockcount())
 
+        self.log.info("A round commits its plan")
+        commitment = bytes(range(32))
+        self.send_outputs(node, [CTxOut(0, CScript(RoundCommit(7, commitment).marker_script()))])
+        node.generatetoaddress(1, addr)
+        record = next(r for r in node.getresearchstate()["rounds"] if r["round"] == 7)
+        assert_equal(record["inputs_commitment"], commitment[::-1].hex())
+        assert_equal(record["commit_height"], node.getblockcount())
+        assert "result" not in record
+
         self.log.info("A round settles, and its result is recorded")
         att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)))
         self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att)))])
@@ -118,7 +127,10 @@ class ResearchRegistryTest(BitcoinTestFramework):
         state = node.getresearchstate()
         # The RPC prints uint256 values in their display order, which is the
         # reverse of the byte order the attestation encodes.
-        assert_equal(state["rounds"], [{"round": 7, "result": bytes.fromhex(STUDENT_ROOT)[::-1].hex()}])
+        record = state["rounds"][0]
+        assert_equal(record["round"], 7)
+        assert_equal(record["result"], bytes.fromhex(STUDENT_ROOT)[::-1].hex())
+        assert_equal(record["inputs_commitment"], commitment[::-1].hex())
         assert_equal(len(state["families"]), 1)
         assert_equal(state["families"][0]["family"], 0)
         settlement = state["families"][0]["settlements"][0]
