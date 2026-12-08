@@ -166,6 +166,8 @@ BITCOIN_CORE_H = \
   research/attestation.h \
   research/settlement.h \
   research/evaluator.h \
+  research/metric.h \
+  research/pool.h \
   research/registry.h \
   model/roundmodel.h \
   net.h \
@@ -516,6 +518,7 @@ libbitcoin_common_a_SOURCES = \
   research/attestation.cpp \
   research/settlement.cpp \
   research/evaluator.cpp \
+  research/pool.cpp \
   research/registry.cpp \
   model/roundmodel.cpp \
   base58.cpp \

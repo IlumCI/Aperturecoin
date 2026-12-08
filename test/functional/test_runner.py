@@ -230,6 +230,7 @@ BASE_SCRIPTS = [
     'feature_mandate.py',
     'feature_agent_payments.py',
     'feature_research_round.py',
+    'feature_research_pool.py',
     'feature_research_registry.py',
     'feature_replay_round.py',
     'feature_batch_auction.py',

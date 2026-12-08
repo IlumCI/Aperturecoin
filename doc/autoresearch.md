@@ -325,8 +325,25 @@ Built and tested:
 - **the epoch's student check**: if the epoch names a round, the student's
   weights root has to be that round's settled result (`powV3RoundId`).
 
-Not built: the payout rule and the per-epoch pool limit, the dispute game,
-the bond's seizure, and the market's interface. The family's metric and
+- **the research pool's accounting** (`src/research/pool.{h,cpp}`): the
+  subsidy share, the pool's accrual as a closed form over the halving eras,
+  its balance, the per-epoch budget `min(20% of the balance, twice the
+  previous epoch's accrual)`, the relative improvement and the reward
+  formula. The coinbase cannot claim the share, and the miner and the
+  validator agree on that by construction (a functional test mines a block
+  under a 10% share and checks the coinbase pays 45 of 50 SCIENCE).
+
+Not built: **paying out of the pool**. The pool's balance is virtual - the
+share is never created as a coin - so a payout either has to mint in a
+non-coinbase transaction (an exemption to value conservation) or the pool has
+to hold real UTXOs that a settlement spends. Both need the same thing the
+bond needs: a consensus-tracked output whose spends ConnectBlock validates.
+That is the shared design fork, and it is the next piece. The pool is
+therefore **off on mainnet** (`nResearchBasisPoints = 0`) until the payout
+exists: a share nothing can spend is a burn of the issuance, not a pool.
+
+Also not built: the dispute game, the bond's seizure, and the market's
+interface. The family's metric and
 margin are the same for every family in this first cut (bits per byte, lower
 is better, the default margin); giving each family its own is a parameter
 table, not a new mechanism.

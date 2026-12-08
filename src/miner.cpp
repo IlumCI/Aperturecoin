@@ -5,6 +5,8 @@
 
 #include <miner.h>
 
+#include <research/pool.h>
+
 #include <crypto/matmulpow_ticket.h>
 #include <crypto/matmulpow_ticket_kernel.h>
 #include <arith_uint256.h>
@@ -209,7 +211,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     coinbaseTx.vin[0].prevout.SetNull();
     coinbaseTx.vout.resize(1);
     coinbaseTx.vout[0].scriptPubKey = scriptPubKeyIn;
-    coinbaseTx.vout[0].nValue = nFees + GetBlockSubsidy(nHeight, chainparams.GetConsensus());
+    coinbaseTx.vout[0].nValue = nFees + GetBlockSubsidy(nHeight, chainparams.GetConsensus())
+        - research::ResearchShare(GetBlockSubsidy(nHeight, chainparams.GetConsensus()), chainparams.GetConsensus().nResearchBasisPoints);
     const CAmount nDevFund = GetDevFundAmount(nHeight, chainparams.GetConsensus());
     if (nDevFund > 0) {
         const std::vector<uint8_t>& script = chainparams.GetConsensus().devFundScript;

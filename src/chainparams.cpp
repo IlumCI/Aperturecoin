@@ -456,6 +456,12 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         consensus.nCommitteeThreshold = static_cast<uint32_t>(threshold);
     }
 
+    if (args.IsArgSet("-researchbps")) {
+        const int64_t bps = args.GetArg("-researchbps", consensus.nResearchBasisPoints);
+        if (bps < 0 || bps > 10000) throw std::runtime_error(strprintf("The research share %ld is out of range.", bps));
+        consensus.nResearchBasisPoints = bps;
+    }
+
     if (args.IsArgSet("-powv3vesting")) {
         const int64_t vesting = args.GetArg("-powv3vesting", consensus.nEvaluatorVesting);
         if (vesting < 0 || vesting > std::numeric_limits<int>::max()) {

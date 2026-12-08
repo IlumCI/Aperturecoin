@@ -95,6 +95,13 @@ struct Params {
     /** ApertureMatMul proof-of-work matrix dimension (see doc/matmulpow.md) */
     unsigned int nMatMulDim;
     /**
+     * The subsidy's share that accrues to the research pool, in basis points
+     * (doc/research-market.md, "Research Pool"). Zero until the payout rule
+     * exists: a share that nothing can spend would be a burn of the issuance,
+     * not a pool.
+     */
+    int64_t nResearchBasisPoints{0};
+    /**
      * The committee's size and the number of signatures a settlement needs
      * (doc/autoresearch.md). They are chain parameters because the
      * committee is the settlement's trust base: changing either changes the

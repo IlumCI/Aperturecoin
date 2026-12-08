@@ -7,6 +7,7 @@
 
 #include <research/attestation.h>
 #include <research/evaluator.h>
+#include <research/metric.h>
 #include <script/script.h>
 #include <serialize.h>
 #include <uint256.h>
@@ -57,9 +58,6 @@ CScript MakeCommitScript(const RoundCommit& commit);
 
 /** Read a commit marker. Returns false if the script is not exactly one of ours. */
 bool ParseCommitScript(const CScript& script, RoundCommit& out);
-
-/** Which way the family's metric improves. */
-enum class Metric { LOWER_IS_BETTER, HIGHER_IS_BETTER };
 
 /** A family's record: its best settled result so far. */
 struct Record {
