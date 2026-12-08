@@ -149,6 +149,13 @@ bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Reg
  */
 bool CheckRoundSettlement(const Settlement& settlement, const RoundRecord* round, std::string& why);
 
+/**
+ * A family's record: the best settled result so far, under the family's
+ * metric and margin. A history with nothing in it is a record that does not
+ * exist, which any score beats.
+ */
+Record BestRecord(const std::vector<Settlement>* history, Metric metric, int64_t margin_q16);
+
 } // namespace research
 
 #endif // BITCOIN_RESEARCH_REGISTRY_H

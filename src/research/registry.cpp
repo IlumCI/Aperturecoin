@@ -84,6 +84,21 @@ bool CheckRoundSettlement(const Settlement& settlement, const RoundRecord* round
     return true;
 }
 
+Record BestRecord(const std::vector<Settlement>* history, Metric metric, int64_t margin_q16)
+{
+    Record best;
+    if (!history) return best;
+    for (const Settlement& settlement : *history) {
+        if (!BeatsRecord(best, settlement.att.score_q16, metric, margin_q16)) continue;
+        best.exists = true;
+        best.round_id = settlement.att.round_id;
+        best.result_root = settlement.att.result_root;
+        best.score_q16 = settlement.att.score_q16;
+        best.heldout_hash = settlement.att.heldout_hash;
+    }
+    return best;
+}
+
 bool CheckEpochStudent(uint64_t round_id, const uint256& weights_root, const Registry& registry, std::string& why)
 {
     if (round_id == 0) {

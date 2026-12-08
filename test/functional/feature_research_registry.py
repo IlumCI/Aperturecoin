@@ -13,16 +13,21 @@ What is checked here:
 
 - an evaluator's registration (`APEV` marker plus its bond) appears in the
   registry, with the bond's outpoint and value;
-- a round's settlement (`APSS` marker) appears, and the round's result is
-  recorded;
+- a round commits its plan (`APSC`), and the record keeps it with its height;
+- a settlement (`APSS`) is accepted only when the committee drawn from the
+  registry at the reveal deadline signed it - the positive case, with a real
+  BIP340 signature - and its result is recorded;
 - the bond is spent and the evaluator leaves the registry;
-- the registry is rebuilt from the chain after a restart - it is a cache of a
-  fold, not state that has to survive;
+- the registry is rebuilt from the chain after a restart;
 - the epoch's student is checked against the registry: an epoch that names a
-  round is refused unless that round settled to the epoch's weights root
-  (the automatic promotion, doc/autoresearch.md).
+  round is refused unless that round settled to the epoch's weights root.
+
+The regtest parameters are small on purpose: one evaluator, a committee of
+one, a threshold of one and a two-block vesting, so the whole rule runs in a
+few blocks.
 """
 
+import hashlib
 import os
 import sys
 from decimal import Decimal
@@ -32,22 +37,30 @@ from aperture_sdk.round import (  # noqa: E402
     Attestation, RoundCommit, evaluator_registration_script, settlement_script,
 )
 
+from test_framework.blake3 import blake3  # noqa: E402
+from test_framework.key import ECKey, sign_schnorr  # noqa: E402
 from test_framework.messages import CTransaction, CTxOut, FromHex, ToHex  # noqa: E402
 from test_framework.script import CScript, OP_RETURN  # noqa: E402
 from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
-from test_framework.util import assert_equal, assert_raises_rpc_error  # noqa: E402
+from test_framework.util import assert_equal  # noqa: E402
 
 BOND = 1 * 100000000
 
-# The regtest epoch's student (the built-in tiny decoder, seed 1): the round's
-# settlement below names it as its result, so the epoch check can succeed.
+#: The regtest epoch's student (the built-in tiny decoder, seed 1): the round's
+#: settlement names it as its result, so the epoch check can succeed.
 STUDENT_ROOT = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6"
+
+#: The node's REVEAL_WINDOW (src/research/settlement.h).
+REVEAL_WINDOW = 100
 
 
 class ResearchRegistryTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+        # The bond vests in two blocks: the vesting period is a chain
+        # parameter, and the real one is 4,032 blocks.
+        self.extra_args = [["-powv3vesting=2", "-powv3committee=1", "-powv3threshold=1"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -71,7 +84,9 @@ class ResearchRegistryTest(BitcoinTestFramework):
         node.generatetoaddress(110, addr)
 
         self.log.info("An evaluator registers with a bond")
-        key = bytes(range(32))
+        key = ECKey()
+        key.generate()
+        xonly = key.get_pubkey().get_bytes()[1:]
         bond_script = CScript(bytes.fromhex(node.getaddressinfo(addr)["scriptPubKey"]))
         # The bond's output index is not known before funding: the wallet puts
         # the change where it likes. So the marker is patched in after funding,
@@ -82,12 +97,9 @@ class ResearchRegistryTest(BitcoinTestFramework):
         funded = node.fundrawtransaction(ToHex(tx))
         raw = FromHex(CTransaction(), funded["hex"])
         bond_vout = next(i for i, o in enumerate(raw.vout) if o.nValue == BOND and o.scriptPubKey == bond_script)
-        # The change's position is the wallet's choice, so the marker is found
-        # by identity: patching index 0 would overwrite the change when the
-        # wallet puts it first, leaving two OP_RETURNs.
         marker_vout = next(i for i, o in enumerate(raw.vout)
                            if o.nValue == 0 and o.scriptPubKey == CScript([OP_RETURN]))
-        raw.vout[marker_vout].scriptPubKey = CScript(evaluator_registration_script(key, 5, bond_vout))
+        raw.vout[marker_vout].scriptPubKey = CScript(evaluator_registration_script(xonly, 5, bond_vout))
         signed = node.signrawtransactionwithwallet(ToHex(raw))
         txid = node.sendrawtransaction(signed["hex"])
         node.generatetoaddress(1, addr)
@@ -99,7 +111,7 @@ class ResearchRegistryTest(BitcoinTestFramework):
         state = node.getresearchstate()
         assert_equal(len(state["evaluators"]), 1)
         entry = state["evaluators"][0]
-        assert_equal(entry["key"], key.hex())
+        assert_equal(entry["key"], xonly.hex())
         assert_equal(entry["classes"], 5)
         assert_equal(entry["bond"], bond)
         assert_equal(entry["value"], BOND)
@@ -114,19 +126,19 @@ class ResearchRegistryTest(BitcoinTestFramework):
         assert_equal(record["commit_height"], node.getblockcount())
         assert "result" not in record
 
-        self.log.info("A round settles, and its result is recorded")
+        self.log.info("The reveal deadline passes")
+        node.generatetoaddress(REVEAL_WINDOW, addr)
+
+        self.log.info("A round settles, signed by the committee the registry gives")
         att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)))
-        self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att)))])
+        sig = sign_schnorr(key.get_bytes(), blake3(att.encode()))
+        self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att, [sig])))])
         node.generatetoaddress(1, addr)
 
-        # A restart comes back before the node has re-activated its tip, so
-        # the chain has to be at the height again before the registry is asked.
         const_tip = node.getblockcount()
         self.restart_node(0)
         self.wait_until(lambda: node.getblockcount() == const_tip)
         state = node.getresearchstate()
-        # The RPC prints uint256 values in their display order, which is the
-        # reverse of the byte order the attestation encodes.
         record = state["rounds"][0]
         assert_equal(record["round"], 7)
         assert_equal(record["result"], bytes.fromhex(STUDENT_ROOT)[::-1].hex())
@@ -152,28 +164,23 @@ class ResearchRegistryTest(BitcoinTestFramework):
         assert_equal(self.nodes[0].getresearchstate(), before)
 
         self.log.info("An epoch that names an unsettled round is refused")
-        # Activate v3 at 120 naming round 8, which never settled: block 120 cannot
-        # be produced, because the epoch's student would be a declaration.
-        self.restart_node(0, extra_args=["-powv3height=120", "-powv3roundid=8"])
+        activation = const_tip + 10
+        self.restart_node(0, extra_args=["-powv3height=%d" % activation, "-powv3roundid=8"])
         node = self.nodes[0]
-        node.generatetoaddress(120 - const_tip - 1, addr)
-        assert_equal(node.getblockcount(), 119)
+        node.generatetoaddress(activation - node.getblockcount() - 1, addr)
         # generatetoaddress stops quietly when a block cannot be made, so the
         # rejection is read from the log and the height.
         with node.assert_debug_log(["bad-powv3-epoch"]):
-            node.generatetoaddress(1, addr)
-        assert_equal(node.getblockcount(), 119)
+            node.generatetoaddress(1, node.getnewaddress())
+        assert_equal(node.getblockcount(), activation - 1)
         self.stop_node(0)
 
         self.log.info("An epoch that names the settled round activates")
-        self.start_node(0, extra_args=["-powv3height=120", "-powv3roundid=7"])
+        self.start_node(0, extra_args=["-powv3height=%d" % activation, "-powv3roundid=7"])
         node = self.nodes[0]
-        self.wait_until(lambda: node.getblockcount() == 119)
-        # A fresh payout address: the refused block is marked invalid in the
-        # block index, and an identical block would be refused for that reason,
-        # not for the epoch's.
+        self.wait_until(lambda: node.getblockcount() == activation - 1)
         node.generatetoaddress(1, node.getnewaddress())
-        assert_equal(node.getblockcount(), 120)
+        assert_equal(node.getblockcount(), activation)
         # From there the proof of work is the training.
         assert_equal(bool(node.getblockheader(node.getbestblockhash())["version"] & 0x100), True)
 

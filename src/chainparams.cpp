@@ -442,6 +442,28 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         consensus.nPowV3Height = static_cast<int>(height);
     }
 
+    if (args.IsArgSet("-powv3committee")) {
+        const int64_t size = args.GetArg("-powv3committee", consensus.nCommitteeSize);
+        if (size < 1 || size > 64) throw std::runtime_error(strprintf("Committee size %ld is out of range.", size));
+        consensus.nCommitteeSize = static_cast<uint32_t>(size);
+    }
+
+    if (args.IsArgSet("-powv3threshold")) {
+        const int64_t threshold = args.GetArg("-powv3threshold", consensus.nCommitteeThreshold);
+        if (threshold < 1 || threshold > static_cast<int64_t>(consensus.nCommitteeSize)) {
+            throw std::runtime_error(strprintf("Committee threshold %ld is out of range.", threshold));
+        }
+        consensus.nCommitteeThreshold = static_cast<uint32_t>(threshold);
+    }
+
+    if (args.IsArgSet("-powv3vesting")) {
+        const int64_t vesting = args.GetArg("-powv3vesting", consensus.nEvaluatorVesting);
+        if (vesting < 0 || vesting > std::numeric_limits<int>::max()) {
+            throw std::runtime_error(strprintf("Evaluator vesting %ld is out of range.", vesting));
+        }
+        consensus.nEvaluatorVesting = static_cast<uint32_t>(vesting);
+    }
+
     if (args.IsArgSet("-powv3roundid")) {
         const int64_t round = args.GetArg("-powv3roundid", 0);
         if (round < 0) throw std::runtime_error(strprintf("ApertureMatMul v3 round id %ld is out of valid range.", round));

@@ -82,16 +82,22 @@ struct Record {
     }
 };
 
-/** A settlement's statement: the family, and the attestation the committee signed. */
+/** A settlement's statement: the family, the attestation, and the committee's signatures. */
 struct Settlement {
     FamilyId family{0};
     Attestation att;
+    /**
+     * The committee's signatures over the attestation's commitment. The
+     * signers are not named: the committee is drawn from the registry, so a
+     * verifier matches each signature to the drawn members.
+     */
+    std::vector<MemberSig> sigs;
 
-    SERIALIZE_METHODS(Settlement, obj) { READWRITE(obj.family, obj.att); }
+    SERIALIZE_METHODS(Settlement, obj) { READWRITE(obj.family, obj.att, obj.sigs); }
 };
 
 /**
- * The marker: `OP_RETURN "APSS" <family u32 LE> <attestation encoding>`.
+ * The marker: `OP_RETURN "APSS" <family u32 LE> <attestation> <count u8> <sig 64>...`.
  *
  * Everything after the OP_RETURN is a push, so the output is provably
  * unspendable.
@@ -105,8 +111,16 @@ CScript MakeSettlementScript(const Settlement& settlement);
  */
 bool IsSettlementScript(const CScript& script);
 
-/** The largest settlement marker the policy relays. */
-static constexpr unsigned int MAX_STANDARD_SETTLEMENT_SIZE = 256;
+/** The largest settlement marker the policy relays: the attestation and up to 64 signatures. */
+static constexpr unsigned int MAX_STANDARD_SETTLEMENT_SIZE = 4096;
+
+/**
+ * The blocks between a round's commit and its reveal deadline
+ * (doc/research-market.md, "Round lifecycle"). The committee's registry
+ * snapshot is taken at the reveal deadline, so this number is what decides
+ * which registered evaluators a round can draw from.
+ */
+static constexpr int REVEAL_WINDOW = 100;
 
 /** Read the marker. Returns false if the script is not exactly one of ours. */
 bool ParseSettlementScript(const CScript& script, Settlement& out);
@@ -144,6 +158,10 @@ static constexpr int64_t COMMITTEE_SHARE_BPS = 1000;
 /** The diligence penalty on a stake: `bps` of it, rounded down. */
 int64_t DiligenceSlash(uint64_t stake, int64_t bps = DILIGENCE_SLASH_BPS);
 
+/** Pair each signature with the committee member that made it. */
+bool MatchSignatures(const Attestation& att, const std::vector<MemberSig>& sigs,
+                     const std::vector<MemberKey>& committee, std::vector<SignedAttestation>& out);
+
 /**
  * The whole rule, composed: the committee's threshold over the attestation,
  * and the attestation's score beating the record by the margin.
@@ -159,6 +177,8 @@ bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttes
 struct RegistrySnapshot {
     std::vector<Entry> evaluators;
     int height{0};
+    /** The vesting period the chain enforces at that height. */
+    int vesting_blocks{4032};
 };
 
 /**
@@ -170,7 +190,7 @@ struct RegistrySnapshot {
  * reproduce the draw: the committee that signed is the one the rule names, and
  * neither the submitter nor the members choose it.
  */
-bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
+bool CheckSettlement(const Settlement& settlement,
                      const RegistrySnapshot& snapshot, size_t k, size_t threshold,
                      const Record& record, Metric metric, int64_t margin_q16, std::string& why);
 

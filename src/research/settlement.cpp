@@ -7,6 +7,7 @@
 #include <crypto/common.h>
 
 #include <algorithm>
+#include <set>
 #include <cstring>
 #include <string>
 
@@ -45,8 +46,12 @@ CScript MakeSettlementScript(const Settlement& settlement)
     const std::vector<unsigned char> att = Encode(settlement.att);
     std::vector<unsigned char> family(4);
     WriteLE32(family.data(), settlement.family);
-    return CScript() << OP_RETURN << std::vector<unsigned char>(SETTLEMENT_TAG, SETTLEMENT_TAG + std::strlen(SETTLEMENT_TAG))
-                     << family << att;
+    CScript script = CScript() << OP_RETURN
+                               << std::vector<unsigned char>(SETTLEMENT_TAG, SETTLEMENT_TAG + std::strlen(SETTLEMENT_TAG))
+                               << family << att
+                               << std::vector<unsigned char>{static_cast<unsigned char>(settlement.sigs.size())};
+    for (const MemberSig& sig : settlement.sigs) script << sig;
+    return script;
 }
 
 bool IsSettlementScript(const CScript& script)
@@ -79,7 +84,6 @@ bool ParseSettlementScript(const CScript& script, Settlement& out)
     // different length is a different statement, not a different encoding of the same one.
     const std::vector<unsigned char> canonical = Encode(out.att);
     if (data.size() != canonical.size()) return false;
-    if (pc != script.end()) return false;
     // Decode the fixed-width fields from the encoding, and refuse anything whose tag or layout
     // is not the canonical one: a parser that accepted a second reading would let two nodes
     // disagree about what was signed.
@@ -93,7 +97,16 @@ bool ParseSettlementScript(const CScript& script, Settlement& out)
     std::copy(p, p + 32, out.att.heldout_hash.begin()); p += 32;
     std::copy(p, p + 32, out.att.seed.begin());
     // The re-encoding is the check that nothing was dropped or reordered.
-    return Encode(out.att) == data;
+    if (Encode(out.att) != data) return false;
+    // The signatures: a count, then that many 64-byte pushes, and nothing else.
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 1) return false;
+    const size_t count = data[0];
+    out.sigs.clear();
+    for (size_t i = 0; i < count; ++i) {
+        if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 64) return false;
+        out.sigs.push_back(data);
+    }
+    return pc == script.end();
 }
 
 bool BeatsRecord(const Record& record, int64_t score_q16, Metric metric, int64_t margin_q16)
@@ -124,6 +137,31 @@ int64_t DiligenceSlash(uint64_t stake, int64_t bps)
     return static_cast<int64_t>((__uint128_t{stake} * static_cast<uint64_t>(bps)) / 10000);
 }
 
+bool MatchSignatures(const Attestation& att, const std::vector<MemberSig>& sigs,
+                     const std::vector<MemberKey>& committee, std::vector<SignedAttestation>& out)
+{
+    out.clear();
+    const uint256 msg = Commitment(att);
+    std::set<MemberKey> counted;
+    for (const MemberSig& sig : sigs) {
+        bool matched = false;
+        for (const MemberKey& key : committee) {
+            if (counted.count(key)) continue;
+            if (VerifyMember(key, msg, sig)) {
+                counted.insert(key);
+                out.push_back(SignedAttestation{key, sig});
+                matched = true;
+                break;
+            }
+        }
+        // A signature that matches no drawn member is malformed: the committee
+        // is a function of the registry and the seed, so there is no one else
+        // it could be.
+        if (!matched) return false;
+    }
+    return true;
+}
+
 bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
                      const std::vector<MemberKey>& committee, size_t threshold,
                      const Record& record, Metric metric, int64_t margin_q16, std::string& why)
@@ -144,20 +182,27 @@ bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttes
     return true;
 }
 
-bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttestation>& sigs,
+bool CheckSettlement(const Settlement& settlement,
                      const RegistrySnapshot& snapshot, size_t k, size_t threshold,
                      const Record& record, Metric metric, int64_t margin_q16, std::string& why)
 {
     // The committee is a function of the signed statement and the registry,
-    // not of the signatures: a member cannot add itself by signing.
-    const std::vector<size_t> drawn = SampleFromRegistry(settlement.att.seed, snapshot.evaluators, snapshot.height, k);
+    // not of the signatures: a member cannot add itself by signing. The
+    // snapshot's order is the registry's, which every node agrees on.
+    const std::vector<size_t> drawn = SampleFromRegistry(settlement.att.seed, snapshot.evaluators, snapshot.height, k,
+                                                         snapshot.vesting_blocks);
     if (drawn.size() < threshold) {
         why = "the registry cannot supply a committee of the threshold's size";
         return false;
     }
     std::vector<MemberKey> committee;
     for (size_t i : drawn) committee.push_back(snapshot.evaluators[i].evaluator.key);
-    return CheckSettlement(settlement, sigs, committee, threshold, record, metric, margin_q16, why);
+    std::vector<SignedAttestation> matched;
+    if (!MatchSignatures(settlement.att, settlement.sigs, committee, matched)) {
+        why = "a signature matches no drawn member";
+        return false;
+    }
+    return CheckSettlement(settlement, matched, committee, threshold, record, metric, margin_q16, why);
 }
 
 } // namespace research

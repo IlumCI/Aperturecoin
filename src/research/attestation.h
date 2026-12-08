@@ -32,8 +32,8 @@ namespace research {
 /** A committee member's x-only public key, in the byte order it is serialized in. */
 using MemberKey = uint256;
 
-/** A member's BIP340 signature, 64 bytes. */
-using MemberSig = std::array<unsigned char, 64>;
+/** A member's BIP340 signature: 64 bytes, which every reader of it enforces. */
+using MemberSig = std::vector<unsigned char>;
 
 /** What every committee member signs. */
 struct Attestation {

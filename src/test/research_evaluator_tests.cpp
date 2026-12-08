@@ -64,9 +64,9 @@ BOOST_AUTO_TEST_CASE(the_registration_round_trips)
 BOOST_AUTO_TEST_CASE(the_bond_vests)
 {
     const research::Entry entry = EntryAt(1000, 100);
-    BOOST_CHECK(!research::IsVested(entry, 100));
-    BOOST_CHECK(!research::IsVested(entry, 100 + research::VESTING_BLOCKS - 1));
-    BOOST_CHECK(research::IsVested(entry, 100 + research::VESTING_BLOCKS));
+    BOOST_CHECK(!research::IsVested(entry, 100, 4032));
+    BOOST_CHECK(!research::IsVested(entry, 100 + 4032 - 1, 4032));
+    BOOST_CHECK(research::IsVested(entry, 100 + 4032, 4032));
 }
 
 BOOST_AUTO_TEST_CASE(an_unvested_bond_is_never_sampled)
@@ -75,13 +75,13 @@ BOOST_AUTO_TEST_CASE(an_unvested_bond_is_never_sampled)
     const std::vector<research::Entry> entries{EntryAt(1000, 0), EntryAt(1000, 0), EntryAt(1000, 0)};
     // At height 0 nothing has vested, so the sample is empty rather than a
     // committee of unbacked identities.
-    BOOST_CHECK(research::SampleFromRegistry(seed, entries, 0, 2).empty());
+    BOOST_CHECK(research::SampleFromRegistry(seed, entries, 0, 2, 4032).empty());
     // After the vesting period all three are eligible.
-    const std::vector<size_t> committee = research::SampleFromRegistry(seed, entries, research::VESTING_BLOCKS, 2);
+    const std::vector<size_t> committee = research::SampleFromRegistry(seed, entries, 4032, 2, 4032);
     BOOST_REQUIRE_EQUAL(committee.size(), 2);
     BOOST_CHECK(std::adjacent_find(committee.begin(), committee.end()) == committee.end());
     // Deterministic.
-    BOOST_CHECK(research::SampleFromRegistry(seed, entries, research::VESTING_BLOCKS, 2) == committee);
+    BOOST_CHECK(research::SampleFromRegistry(seed, entries, 4032, 2, 4032) == committee);
 }
 
 BOOST_AUTO_TEST_CASE(the_entry_serializes)

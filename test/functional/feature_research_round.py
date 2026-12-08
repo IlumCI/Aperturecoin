@@ -71,10 +71,12 @@ class ResearchRoundTest(BitcoinTestFramework):
                      "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
                      "eb32a4f8ffffffff"
                      "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
-                     "0000000000000000000000000000000000000000000000000000000000000000")
-        family, parsed = parse_settlement(script)
+                     "0000000000000000000000000000000000000000000000000000000000000000"
+                     "0100")
+        family, parsed, sigs = parse_settlement(script)
         assert_equal(family, 3)
         assert_equal(parsed.encode(), att.encode())
+        assert_equal(sigs, [])
         # A trailing byte is a second reading, so it is refused.
         assert_equal(parse_settlement(script + b"\x00"), None)
 

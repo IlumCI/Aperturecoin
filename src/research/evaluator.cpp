@@ -44,16 +44,17 @@ bool ParseRegistrationScript(const CScript& script, Evaluator& out)
     return pc == script.end();
 }
 
-bool IsVested(const Entry& entry, int height)
+bool IsVested(const Entry& entry, int height, int vesting_blocks)
 {
-    return height >= entry.height + VESTING_BLOCKS;
+    return height >= entry.height + vesting_blocks;
 }
 
-std::vector<size_t> SampleFromRegistry(const uint256& seed, const std::vector<Entry>& entries, int height, size_t k)
+std::vector<size_t> SampleFromRegistry(const uint256& seed, const std::vector<Entry>& entries, int height, size_t k,
+                                      int vesting_blocks)
 {
     std::vector<uint64_t> bonds(entries.size(), 0);
     for (size_t i = 0; i < entries.size(); ++i) {
-        if (IsVested(entries[i], height)) bonds[i] = entries[i].bond_value;
+        if (IsVested(entries[i], height, vesting_blocks)) bonds[i] = entries[i].bond_value;
     }
     return SampleCommittee(seed, bonds, k);
 }

@@ -36,7 +36,7 @@ research::MemberKey Key(const std::string& hex)
     std::copy(bytes.begin(), bytes.end(), key.begin());
     return key;
 }
-research::MemberSig Sig(const std::string& hex) { return Fixed<64>(hex); }
+research::MemberSig Sig(const std::string& hex) { return ParseHex(hex); }
 
 /**
  * Seven members' x-only public keys and their BIP340 signatures over the

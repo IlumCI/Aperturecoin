@@ -51,9 +51,6 @@ CScript MakeRegistrationScript(const Evaluator& evaluator);
 /** Read the marker. Returns false if the script is not exactly one of ours. */
 bool ParseRegistrationScript(const CScript& script, Evaluator& out);
 
-/** An evaluator is samplable only after its bond has vested this many blocks. */
-static constexpr int VESTING_BLOCKS = 4032;
-
 /** One registration: the evaluator, the bond behind it, and when it was made. */
 struct Entry {
     Evaluator evaluator;
@@ -75,7 +72,7 @@ struct Entry {
 };
 
 /** Whether the entry may be sampled at `height`: its bond has vested. */
-bool IsVested(const Entry& entry, int height);
+bool IsVested(const Entry& entry, int height, int vesting_blocks);
 
 /**
  * Sample `k` evaluators from a registry snapshot, weighted by vested bond.
@@ -84,7 +81,8 @@ bool IsVested(const Entry& entry, int height);
  * itself is SampleCommittee's - the same slot method the settlement's key set
  * comes from, so the committee that signs is the one the sampling rule names.
  */
-std::vector<size_t> SampleFromRegistry(const uint256& seed, const std::vector<Entry>& entries, int height, size_t k);
+std::vector<size_t> SampleFromRegistry(const uint256& seed, const std::vector<Entry>& entries, int height, size_t k,
+                                      int vesting_blocks);
 
 } // namespace research
 

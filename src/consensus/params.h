@@ -95,6 +95,21 @@ struct Params {
     /** ApertureMatMul proof-of-work matrix dimension (see doc/matmulpow.md) */
     unsigned int nMatMulDim;
     /**
+     * The committee's size and the number of signatures a settlement needs
+     * (doc/autoresearch.md). They are chain parameters because the
+     * committee is the settlement's trust base: changing either changes the
+     * chain's security assumption, so it is a release's decision, not a
+     * node's.
+     */
+    uint32_t nCommitteeSize{7};
+    uint32_t nCommitteeThreshold{5};
+    /**
+     * The blocks an evaluator's bond vests over before it can be sampled, and
+     * the unbonding period. It is what stops a committee from being drawn from
+     * identities that have not backed their claim.
+     */
+    uint32_t nEvaluatorVesting{4032};
+    /**
      * The research round whose accepted result is the epoch's student
      * (doc/autoresearch.md, "How a promotion happens"). Zero is the chain's
      * first epoch, which no round produced: its student is pinned directly.

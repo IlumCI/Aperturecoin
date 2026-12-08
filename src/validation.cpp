@@ -262,6 +262,25 @@ research::Delta ResearchDeltaOf(const CBlock& block, const research::Registry& p
 
 } // namespace
 
+namespace {
+
+/** The fold up to a block, with no cache: for a registry at a past height. */
+research::Registry ReplayTo(const CBlockIndex* tip)
+{
+    std::vector<uint256> hashes;
+    for (const CBlockIndex* p = tip; p && p->pprev; p = p->pprev) hashes.push_back(p->GetBlockHash());
+    std::reverse(hashes.begin(), hashes.end());
+    research::Registry registry;
+    if (!research::Replay(hashes, [](const uint256& hash, research::Delta& delta) {
+            return pblocktree && pblocktree->ReadResearchDelta(hash, delta);
+        }, registry)) {
+        throw std::runtime_error("the research registry cannot be rebuilt: a block's delta is missing");
+    }
+    return registry;
+}
+
+} // namespace
+
 research::Registry GetResearchRegistry(const CBlockIndex* tip)
 {
     std::lock_guard<std::mutex> lock(g_research_mutex);
@@ -278,18 +297,7 @@ research::Registry GetResearchRegistry(const CBlockIndex* tip)
     }
     // The genesis is the registry's empty base: it is never connected, so it has
     // no delta, and the fold starts after it.
-    std::vector<uint256> hashes;
-    for (const CBlockIndex* p = tip; p && p->pprev; p = p->pprev) hashes.push_back(p->GetBlockHash());
-    std::reverse(hashes.begin(), hashes.end());
-    research::Registry registry;
-    if (!research::Replay(hashes, [](const uint256& hash, research::Delta& delta) {
-            return pblocktree && pblocktree->ReadResearchDelta(hash, delta);
-        }, registry)) {
-        // A block without a delta is a failure, not an empty block: a registry
-        // that skipped one would record the wrong result for a round.
-        throw std::runtime_error("the research registry cannot be rebuilt: a block's delta is missing");
-    }
-    g_research_registry = std::move(registry);
+    g_research_registry = ReplayTo(tip);
     g_research_tip = tip;
     return g_research_registry;
 }
@@ -2080,6 +2088,48 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-epoch", why);
         }
     }
+
+    // A settlement: the round was committed, the reveal deadline has passed,
+    // the committee drawn from the registry at the deadline signed it, and it
+    // beats the family's record by the margin (doc/autoresearch.md). The
+    // registry is the connected chain's, so this is skipped when a template is
+    // only being checked.
+    if (!fJustCheck) {
+        std::string why;
+        const research::Registry registry = GetResearchRegistry(pindex->pprev);
+        for (const auto& ptx : block.vtx) {
+            for (const CTxOut& out : ptx->vout) {
+                research::Settlement settlement;
+                if (!research::ParseSettlementScript(out.scriptPubKey, settlement)) continue;
+                const research::RoundRecord* round = registry.Round(settlement.att.round_id);
+                if (!research::CheckRoundSettlement(settlement, round, why)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
+                }
+                const int snapshot_height = round->commit_height + research::REVEAL_WINDOW;
+                const CBlockIndex* snapshot_index = ::ChainActive()[snapshot_height];
+                if (!snapshot_index || snapshot_height >= pindex->nHeight) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
+                                         "the reveal deadline has not passed");
+                }
+                research::RegistrySnapshot snapshot;
+                // The registry has to outlive the loop: a reference to a member of a
+                // temporary is not lifetime-extended by the range-for.
+                const research::Registry snapshot_registry = ReplayTo(snapshot_index);
+                for (const auto& [outpoint, entry] : snapshot_registry.Evaluators()) snapshot.evaluators.push_back(entry);
+                snapshot.height = snapshot_height;
+                snapshot.vesting_blocks = chainparams.GetConsensus().nEvaluatorVesting;
+                const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
+                                                                      research::Metric::LOWER_IS_BETTER,
+                                                                      research::DEFAULT_MARGIN_Q16);
+                if (!research::CheckSettlement(settlement, snapshot, chainparams.GetConsensus().nCommitteeSize,
+                                               chainparams.GetConsensus().nCommitteeThreshold, record,
+                                               research::Metric::LOWER_IS_BETTER, research::DEFAULT_MARGIN_Q16, why)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
+                }
+            }
+        }
+    }
+
 
     // verify that the view's current state corresponds to the previous block
     uint256 hashPrevBlock = pindex->pprev == nullptr ? uint256() : pindex->pprev->GetBlockHash();

@@ -333,23 +333,29 @@ def _push(data):
     return bytes([0x4c, len(data)]) + data
 
 
-def settlement_script(family, attestation):
-    """The settlement's marker: `OP_RETURN "APSS" <family u32 LE> <attestation>`.
+def settlement_script(family, attestation, sigs=()):
+    """The settlement's marker: `OP_RETURN "APSS" <family u32 LE> <attestation> <count> <sig>...`.
 
     Everything after the OP_RETURN is a push, so the output is provably
     unspendable and the statement cannot be spent back into the chain's data.
+    The signatures are the committee's, over the attestation's commitment; the
+    signers are not named, because the committee is drawn from the registry.
     The C++ is `research::MakeSettlementScript` (src/research/settlement.cpp).
     """
-    return (bytes([OP_RETURN]) + _push(SETTLEMENT_TAG)
-            + _push(struct.pack("<I", int(family)))
-            + _push(attestation.encode()))
+    out = (bytes([OP_RETURN]) + _push(SETTLEMENT_TAG)
+           + _push(struct.pack("<I", int(family)))
+           + _push(attestation.encode())
+           + _push(bytes([len(sigs)])))
+    for sig in sigs:
+        out += _push(bytes(sig))
+    return out
 
 
 def parse_settlement(script):
-    """Read a settlement marker. Returns (family, Attestation), or None.
+    """Read a settlement marker. Returns (family, Attestation, signatures), or None.
 
-    Exactly one reading: the tag, the family, the attestation, and nothing
-    else. A trailing byte is a second reading, so it is refused.
+    Exactly one reading: the tag, the family, the attestation, the signatures,
+    and nothing else. A trailing byte is a second reading, so it is refused.
     """
     script = bytes(script)
     if not script or script[0] != OP_RETURN:
@@ -378,7 +384,9 @@ def parse_settlement(script):
             return None
         family = struct.unpack("<I", read_push())[0]
         raw = read_push()
-    except (ValueError, struct.error):
+        count = read_push()[0]
+        sigs = [read_push() for _ in range(count)]
+    except (ValueError, IndexError, struct.error):
         return None
     if off != len(script) or len(raw) != len(ATTESTATION_TAG) + 8 + HASH_LEN + 8 + HASH_LEN + HASH_LEN:
         return None
@@ -393,7 +401,9 @@ def parse_settlement(script):
     att = Attestation(round_id, result_root, score, heldout, seed)
     if att.encode() != raw:
         return None
-    return family, att
+    if any(len(sig) != 64 for sig in sigs):
+        return None
+    return family, att, sigs
 
 
 #: The tag of an evaluator's registration marker.

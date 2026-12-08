@@ -59,7 +59,7 @@ research::MemberKey Key()
 
 research::SignedAttestation Signed()
 {
-    return {Key(), Fixed<64>(MEMBER_SIG)};
+    return {Key(), ParseHex(MEMBER_SIG)};
 }
 
 std::vector<research::MemberKey> Committee()
@@ -87,7 +87,8 @@ BOOST_AUTO_TEST_CASE(the_marker_is_an_op_return)
                       "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
                       "eb32a4f8ffffffff"
                       "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
-                      "0000000000000000000000000000000000000000000000000000000000000000");
+                      "0000000000000000000000000000000000000000000000000000000000000000"
+                      "0100");
 }
 
 BOOST_AUTO_TEST_CASE(the_marker_round_trips)
@@ -212,6 +213,56 @@ BOOST_AUTO_TEST_CASE(silence_is_priced)
     BOOST_CHECK_EQUAL(research::DiligenceSlash(999), 99);
     BOOST_CHECK_EQUAL(research::DiligenceSlash(1000, 0), 0);
     BOOST_CHECK_EQUAL(research::DiligenceSlash(1000, 10000), 1000);
+}
+
+BOOST_AUTO_TEST_CASE(the_registry_marker_from_the_chain_parses)
+{
+    // The exact output the functional test put in a block: family 0, the
+    // attestation of round 7, no signatures.
+    const std::vector<unsigned char> bytes = ParseHex(
+        "6a044150535304000000004c8641706572747572654174746573746174696f6e2f76320700000000"
+        "0000007ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6eb32a4f8ff"
+        "ffffff202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000"
+        "0000000000000000000000000000000000000000000000000000000100");
+    research::Settlement out;
+    BOOST_REQUIRE(research::ParseSettlementScript(CScript(bytes.begin(), bytes.end()), out));
+    BOOST_CHECK_EQUAL(out.family, 0U);
+    BOOST_CHECK_EQUAL(out.att.round_id, 7U);
+    BOOST_CHECK(out.sigs.empty());
+}
+
+BOOST_AUTO_TEST_CASE(the_committee_is_drawn_from_the_registry)
+{
+    // The snapshot: one evaluator, vested, with a bond.
+    research::Entry entry;
+    entry.evaluator.key = Key();
+    entry.bond = COutPoint{uint256S("0x0000000000000000000000000000000000000000000000000000000000000001"), 0};
+    entry.height = 0;
+    entry.bond_value = 1000;
+
+    research::Settlement settlement;
+    settlement.family = 0;
+    settlement.att = Example();
+    settlement.sigs.push_back(ParseHex(MEMBER_SIG));
+
+    std::string why;
+    research::Record none;
+    // The attestation's seed (all zeroes in Example) draws the committee from
+    // the snapshot, and the member that signed it is the one drawn.
+    const research::RegistrySnapshot vested{{entry}, 4032, 4032};
+    BOOST_CHECK(research::CheckSettlement(settlement, vested, 1, 1, none,
+                                          research::Metric::LOWER_IS_BETTER, 1, why));
+    // An unvested bond cannot form the committee, so there is no one to sign.
+    const research::RegistrySnapshot unvested{{entry}, 0, 4032};
+    BOOST_CHECK(!research::CheckSettlement(settlement, unvested, 1, 1, none,
+                                           research::Metric::LOWER_IS_BETTER, 1, why));
+    BOOST_CHECK_EQUAL(why, "the registry cannot supply a committee of the threshold's size");
+    // A signature from a key that is not the drawn one does not count: the
+    // member cannot add itself by signing.
+    research::Settlement outsider = settlement;
+    outsider.sigs[0][0] ^= 1;
+    BOOST_CHECK(!research::CheckSettlement(outsider, vested, 1, 1, none,
+                                           research::Metric::LOWER_IS_BETTER, 1, why));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -304,6 +304,33 @@ Open, and the owner's to settle:
    economic-security bound, and the bound follows from the bond. The
    design they plug into is "The bond" above.
 
+What is built, and what is not
+-------------------------------
+
+Built and tested:
+
+- the attestation, the threshold check and the weighted committee sampling
+  (`src/research/attestation.{h,cpp}`);
+- the settlement and commit markers, the family record, the composed rule,
+  the diligence rule (`src/research/settlement.{h,cpp}`);
+- the evaluator registration, vesting and the registry snapshot
+  (`src/research/evaluator.{h,cpp}`);
+- the registry as a fold over per-block deltas, its storage in the block
+  index database, its tip cache and the `getresearchstate` RPC
+  (`src/research/registry.{h,cpp}`, `src/validation.cpp`);
+- **the settlement rule in consensus**: a settlement is accepted only if its
+  round was committed, the reveal window has passed, the committee drawn from
+  the registry at the reveal deadline signed it with at least the chain's
+  threshold, and it beats the family's record by the margin;
+- **the epoch's student check**: if the epoch names a round, the student's
+  weights root has to be that round's settled result (`powV3RoundId`).
+
+Not built: the payout rule and the per-epoch pool limit, the dispute game,
+the bond's seizure, and the market's interface. The family's metric and
+margin are the same for every family in this first cut (bits per byte, lower
+is better, the default margin); giving each family its own is a parameter
+table, not a new mechanism.
+
 The build order
 ---------------
 
