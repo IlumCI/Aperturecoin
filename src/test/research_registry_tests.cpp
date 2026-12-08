@@ -161,4 +161,30 @@ BOOST_AUTO_TEST_CASE(a_settlement_needs_a_committed_round_and_settles_once)
     BOOST_CHECK(why.find("another result") != std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(a_slashed_bond_is_out_for_good)
+{
+    const COutPoint bond{Hash(1), 0};
+    research::Registry registry;
+    research::Delta add;
+    add.height = 1;
+    add.added.push_back(EntryAt(bond, 1000, 1));
+    registry.Apply(add);
+    BOOST_CHECK_EQUAL(registry.Evaluators().size(), 1U);
+
+    research::Delta slash;
+    slash.height = 2;
+    slash.slashed.push_back(bond);
+    registry.Apply(slash);
+    // Slashed: out of the registry, and remembered.
+    BOOST_CHECK(registry.Evaluators().empty());
+    BOOST_CHECK(registry.Slashed().count(bond));
+
+    // And it cannot come back by registering again.
+    research::Delta again;
+    again.height = 3;
+    again.added.push_back(EntryAt(bond, 1000, 3));
+    registry.Apply(again);
+    BOOST_CHECK(registry.Evaluators().empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

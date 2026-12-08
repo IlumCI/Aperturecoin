@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,16 +48,19 @@ struct Delta {
     std::vector<RoundCommit> committed;
     /** Settlements in this block, in block order. */
     std::vector<Settlement> settled;
+    /** Bonds whose holders were slashed in this block. */
+    std::vector<COutPoint> slashed;
 
     SERIALIZE_METHODS(Delta, obj)
     {
-        READWRITE(obj.height, obj.added, obj.removed, obj.committed, obj.settled);
+        READWRITE(obj.height, obj.added, obj.removed, obj.committed, obj.settled, obj.slashed);
     }
 
     bool operator==(const Delta& other) const
     {
         return height == other.height && added == other.added && removed == other.removed &&
-               committed.size() == other.committed.size() && settled.size() == other.settled.size();
+               committed.size() == other.committed.size() && settled.size() == other.settled.size() &&
+               slashed == other.slashed;
     }
 };
 
@@ -100,6 +104,9 @@ public:
     /** The registered evaluators at the height. */
     const std::map<COutPoint, Entry>& Evaluators() const { return m_evaluators; }
 
+    /** The bonds that were slashed: a slashed bond can never register again. */
+    const std::set<COutPoint>& Slashed() const { return m_slashed; }
+
     /** Every round seen so far, by id. */
     const std::map<uint64_t, RoundRecord>& Rounds() const { return m_rounds; }
 
@@ -110,6 +117,7 @@ public:
 
 private:
     std::map<COutPoint, Entry> m_evaluators;
+    std::set<COutPoint> m_slashed;
     std::map<uint64_t, RoundRecord> m_rounds;
     std::map<FamilyId, std::vector<Settlement>> m_families;
 };

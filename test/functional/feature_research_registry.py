@@ -60,10 +60,34 @@ class ResearchRegistryTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         # The bond vests in two blocks: the vesting period is a chain
         # parameter, and the real one is 4,032 blocks.
-        self.extra_args = [["-powv3vesting=2", "-powv3committee=1", "-powv3threshold=1"]]
+        self.extra_args = [["-powv3vesting=2", "-powv3committee=2", "-powv3threshold=1"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
+
+    def register(self, node, key, bond_script):
+        """Register an evaluator: the marker, its bond, and a lock on the bond.
+
+        Returns (txid, bond vout, the bond's outpoint string).
+        """
+        tx = CTransaction()
+        tx.vout = [CTxOut(0, CScript([OP_RETURN])), CTxOut(BOND, bond_script)]
+        funded = node.fundrawtransaction(ToHex(tx))
+        raw = FromHex(CTransaction(), funded["hex"])
+        # The bond's output index is not known before funding (the wallet puts
+        # the change where it likes), so the marker is patched in afterwards
+        # with the bond's real index: it names the bond rather than guessing.
+        bond_vout = next(i for i, o in enumerate(raw.vout) if o.nValue == BOND and o.scriptPubKey == bond_script)
+        marker_vout = next(i for i, o in enumerate(raw.vout)
+                           if o.nValue == 0 and o.scriptPubKey == CScript([OP_RETURN]))
+        raw.vout[marker_vout].scriptPubKey = CScript(evaluator_registration_script(
+            key.get_pubkey().get_bytes()[1:], 5, bond_vout))
+        signed = node.signrawtransactionwithwallet(ToHex(raw))
+        txid = node.sendrawtransaction(signed["hex"])
+        # Keep the bond out of the wallet's coin selection: it is not a coin
+        # to spend, it is the evaluator's stake.
+        node.lockunspent(False, [{"txid": txid, "vout": bond_vout}])
+        return txid, bond_vout, "%s:%d" % (txid, bond_vout)
 
     def send_outputs(self, node, outputs):
         """Fund, sign and send a transaction carrying the given outputs.
@@ -83,35 +107,19 @@ class ResearchRegistryTest(BitcoinTestFramework):
         addr = node.getnewaddress()
         node.generatetoaddress(110, addr)
 
-        self.log.info("An evaluator registers with a bond")
-        key = ECKey()
+        self.log.info("Two evaluators register with a bond")
+        key, second = ECKey(), ECKey()
         key.generate()
+        second.generate()
         xonly = key.get_pubkey().get_bytes()[1:]
         bond_script = CScript(bytes.fromhex(node.getaddressinfo(addr)["scriptPubKey"]))
-        # The bond's output index is not known before funding: the wallet puts
-        # the change where it likes. So the marker is patched in after funding,
-        # with the bond's real index - the marker names the bond rather than
-        # guessing it.
-        tx = CTransaction()
-        tx.vout = [CTxOut(0, CScript([OP_RETURN])), CTxOut(BOND, bond_script)]
-        funded = node.fundrawtransaction(ToHex(tx))
-        raw = FromHex(CTransaction(), funded["hex"])
-        bond_vout = next(i for i, o in enumerate(raw.vout) if o.nValue == BOND and o.scriptPubKey == bond_script)
-        marker_vout = next(i for i, o in enumerate(raw.vout)
-                           if o.nValue == 0 and o.scriptPubKey == CScript([OP_RETURN]))
-        raw.vout[marker_vout].scriptPubKey = CScript(evaluator_registration_script(xonly, 5, bond_vout))
-        signed = node.signrawtransactionwithwallet(ToHex(raw))
-        txid = node.sendrawtransaction(signed["hex"])
+        txid, bond_vout, bond = self.register(node, key, bond_script)
+        self.register(node, second, bond_script)
         node.generatetoaddress(1, addr)
-        bond = "%s:%d" % (txid, bond_vout)
-        # Keep the bond out of the wallet's coin selection: it is not a coin to
-        # spend, it is the evaluator's stake.
-        node.lockunspent(False, [{"txid": txid, "vout": bond_vout}])
 
         state = node.getresearchstate()
-        assert_equal(len(state["evaluators"]), 1)
-        entry = state["evaluators"][0]
-        assert_equal(entry["key"], xonly.hex())
+        assert_equal(len(state["evaluators"]), 2)
+        entry = next(e for e in state["evaluators"] if e["key"] == xonly.hex())
         assert_equal(entry["classes"], 5)
         assert_equal(entry["bond"], bond)
         assert_equal(entry["value"], BOND)
@@ -149,6 +157,12 @@ class ResearchRegistryTest(BitcoinTestFramework):
         assert_equal(settlement["round"], 7)
         assert_equal(settlement["score_q16"], -123456789)
         assert_equal(settlement["heldout"], bytes(range(32, 64))[::-1].hex())
+
+        self.log.info("The member that stayed silent is slashed out of the registry")
+        # Two were drawn, one signed: the silent member's bond is out for
+        # good, and the signer stays.
+        state = node.getresearchstate()
+        assert_equal([e["key"] for e in state["evaluators"]], [xonly.hex()])
 
         self.log.info("The bond is spent, and the evaluator leaves the registry")
         raw = node.createrawtransaction([{"txid": txid, "vout": bond_vout}], [{addr: Decimal("0.999")}])

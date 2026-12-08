@@ -147,7 +147,7 @@ different part of the risk, and each with a reason:
 
 | Layer | What | Why |
 |---|---|---|
-| **Diligence** | a sampled member must attest by the deadline or lose a fraction of its stake | the verifier's dilemma: without it the 7-member committee is 1-2 members in practice |
+| **Diligence** | a sampled member must attest by the deadline or be slashed out of the registry | the verifier's dilemma: without it the 7-member committee is 1-2 members in practice |
 | **Self-bond** | a small, chain-tracked bond, seized for faults consensus proves (equivocation now, a dispute loss later) | the only seizure that is a check on everyone, and small keeps evaluating open to anyone |
 | ~~**Underwriting**~~ | **dropped (owner, 2026-12-07): skip yield, keep earning** | a passive yield from an operator's work is the investment-contract shape, and the chain earns from work instead: mining, evaluation fees, the dev fund, market making |
 | **Holdback** | the evaluator's unvested payouts are forfeitable | security that grows with the market's success without more capital |
@@ -323,7 +323,11 @@ Built and tested:
   the registry at the reveal deadline signed it with at least the chain's
   threshold, and it beats the family's record by the margin;
 - **the epoch's student check**: if the epoch names a round, the student's
-  weights root has to be that round's settled result (`powV3RoundId`).
+  weights root has to be that round's settled result (`powV3RoundId`);
+- **the diligence rule**: the members that were drawn and did not attest are
+  slashed out of the registry - their bond is out for good, and it cannot
+  register again. The penalty's *amount* waits on a seizable bond; the
+  exclusion does not.
 
 - **the research pool's accounting** (`src/research/pool.{h,cpp}`): the
   subsidy share, the pool's accrual as a closed form over the halving eras,

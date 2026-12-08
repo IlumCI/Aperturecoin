@@ -184,7 +184,8 @@ bool CheckSettlement(const Settlement& settlement, const std::vector<SignedAttes
 
 bool CheckSettlement(const Settlement& settlement,
                      const RegistrySnapshot& snapshot, size_t k, size_t threshold,
-                     const Record& record, Metric metric, int64_t margin_q16, std::string& why)
+                     const Record& record, Metric metric, int64_t margin_q16, std::string& why,
+                     std::vector<MemberKey>* absent)
 {
     // The committee is a function of the signed statement and the registry,
     // not of the signatures: a member cannot add itself by signing. The
@@ -202,7 +203,11 @@ bool CheckSettlement(const Settlement& settlement,
         why = "a signature matches no drawn member";
         return false;
     }
-    return CheckSettlement(settlement, matched, committee, threshold, record, metric, margin_q16, why);
+    const bool ok = CheckSettlement(settlement, matched, committee, threshold, record, metric, margin_q16, why);
+    // The drawn members that did not answer. They are reported even when the
+    // settlement is valid: their silence is a fault with a price.
+    if (absent) *absent = AbsentMembers(committee, matched);
+    return ok;
 }
 
 } // namespace research

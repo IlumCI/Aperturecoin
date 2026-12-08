@@ -190,7 +190,8 @@ struct RegistrySnapshot {
  */
 bool CheckSettlement(const Settlement& settlement,
                      const RegistrySnapshot& snapshot, size_t k, size_t threshold,
-                     const Record& record, Metric metric, int64_t margin_q16, std::string& why);
+                     const Record& record, Metric metric, int64_t margin_q16, std::string& why,
+                     std::vector<MemberKey>* absent = nullptr);
 
 } // namespace research
 

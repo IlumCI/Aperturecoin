@@ -10,7 +10,14 @@ namespace research {
 
 void Registry::Apply(const Delta& delta)
 {
+    for (const COutPoint& bond : delta.slashed) {
+        // A slashed bond is out for good: it can neither be sampled nor
+        // registered again.
+        m_slashed.insert(bond);
+        m_evaluators.erase(bond);
+    }
     for (const Entry& entry : delta.added) {
+        if (m_slashed.count(entry.bond)) continue;
         m_evaluators[entry.bond] = entry;
     }
     for (const COutPoint& bond : delta.removed) {

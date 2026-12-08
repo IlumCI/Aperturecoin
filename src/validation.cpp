@@ -2044,7 +2044,8 @@ static int64_t nBlocksTotal = 0;
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                  CCoinsViewCache& view, const CChainParams& chainparams, bool fJustCheck)
+                  CCoinsViewCache& view, const CChainParams& chainparams, bool fJustCheck,
+                  std::vector<COutPoint>* slashed)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
@@ -2122,10 +2123,22 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
                                                                       research::Metric::LOWER_IS_BETTER,
                                                                       research::DEFAULT_MARGIN_Q16);
+                std::vector<research::MemberKey> absent;
                 if (!research::CheckSettlement(settlement, snapshot, chainparams.GetConsensus().nCommitteeSize,
                                                chainparams.GetConsensus().nCommitteeThreshold, record,
-                                               research::Metric::LOWER_IS_BETTER, research::DEFAULT_MARGIN_Q16, why)) {
+                                               research::Metric::LOWER_IS_BETTER, research::DEFAULT_MARGIN_Q16, why,
+                                               &absent)) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
+                }
+                // The members that were drawn and stayed silent lose their
+                // bonds (the diligence rule). The bond is matched by key in the
+                // same snapshot the draw used.
+                if (slashed) {
+                    for (const research::MemberKey& key : absent) {
+                        for (const auto& [bond, entry] : snapshot_registry.Evaluators()) {
+                            if (entry.evaluator.key == key) slashed->push_back(bond);
+                        }
+                    }
                 }
             }
         }
@@ -2790,13 +2803,16 @@ bool CChainState::ConnectTip(BlockValidationState& state, const CChainParams& ch
         pthisBlock = pblock;
     }
     const CBlock& blockConnecting = *pthisBlock;
+    // The settlement's diligence rule fills this: the bonds of the members that
+    // were drawn and did not attest, which the registry's delta carries.
+    std::vector<COutPoint> slashed;
     // Apply the block atomically to the chain state.
     int64_t nTime2 = GetTimeMicros(); nTimeReadFromDisk += nTime2 - nTime1;
     int64_t nTime3;
     LogPrint(BCLog::BENCH, "  - Load block from disk: %.2fms [%.2fs]\n", (nTime2 - nTime1) * MILLI, nTimeReadFromDisk * MICRO);
     {
         CCoinsViewCache view(&CoinsTip());
-        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams);
+        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams, false, &slashed);
         GetMainSignals().BlockChecked(blockConnecting, state);
         if (!rv) {
             if (state.IsInvalid())
@@ -2813,7 +2829,8 @@ bool CChainState::ConnectTip(BlockValidationState& state, const CChainParams& ch
     // registry before it (the parent's) and stored by the block's hash.
     {
         const research::Registry parent = GetResearchRegistry(pindexNew->pprev);
-        const research::Delta delta = ResearchDeltaOf(blockConnecting, parent, pindexNew->nHeight);
+        research::Delta delta = ResearchDeltaOf(blockConnecting, parent, pindexNew->nHeight);
+        delta.slashed = slashed;
         if (!pblocktree->WriteResearchDelta(pindexNew->GetBlockHash(), delta)) {
             return AbortNode(state, "Failed to write the research registry's delta");
         }
