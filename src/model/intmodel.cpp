@@ -376,6 +376,34 @@ std::vector<int64_t> IntModel::WeightMultipliers(uint16_t op) const
     return out;
 }
 
+/**
+ * The experts a token's router scores choose: the top k, ties to the smaller
+ * index (the choice has to be a function), and the softmax over the chosen
+ * scores as the mixing weights. Shared by inference and training so the two
+ * cannot pick differently.
+ */
+void ChooseExperts(const std::vector<int64_t>& scores, size_t E, size_t K,
+                   std::vector<uint32_t>& chosen, std::vector<int64_t>& weights)
+{
+    std::vector<uint32_t> order(E);
+    for (uint32_t e = 0; e < E; ++e) order[e] = e;
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        const int64_t sa = scores[a], sb = scores[b];
+        return sa != sb ? sa > sb : a < b;
+    });
+    order.resize(K);
+    int64_t mx = INT64_MIN;
+    for (uint32_t e : order) mx = std::max(mx, scores[e]);
+    int64_t tot = 0;
+    weights.assign(K, 0);
+    for (size_t j = 0; j < K; ++j) {
+        weights[j] = IExpNeg(scores[order[j]] - mx);
+        tot += weights[j];
+    }
+    for (size_t j = 0; j < K; ++j) weights[j] = RDiv(weights[j] * ONE, tot);
+    chosen = std::move(order);
+}
+
 void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace,
                       std::vector<std::vector<int64_t>>* op_inputs) const
 {
@@ -470,25 +498,8 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     std::vector<std::vector<uint32_t>> chosen(T);
     std::vector<std::vector<int64_t>> weight(T);
     for (size_t t = 0; t < T; ++t) {
-        std::vector<uint32_t> order(E);
-        for (uint32_t e = 0; e < E; ++e) order[e] = e;
-        // Ties go to the smaller index: the choice has to be a function.
-        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            const int64_t sa = router[t * E + a], sb = router[t * E + b];
-            return sa != sb ? sa > sb : a < b;
-        });
-        order.resize(K);
-        int64_t mx = INT64_MIN;
-        for (uint32_t e : order) mx = std::max(mx, router[t * E + e]);
-        int64_t tot = 0;
-        std::vector<int64_t> w(K);
-        for (size_t j = 0; j < K; ++j) {
-            w[j] = IExpNeg(router[t * E + order[j]] - mx);
-            tot += w[j];
-        }
-        for (size_t j = 0; j < K; ++j) w[j] = RDiv(w[j] * ONE, tot);
-        chosen[t] = std::move(order);
-        weight[t] = std::move(w);
+        const std::vector<int64_t> scores(router.begin() + t * E, router.begin() + (t + 1) * E);
+        ChooseExperts(scores, E, K, chosen[t], weight[t]);
     }
     Mat out(T * H, 0);
     for (uint32_t e = 0; e < E; ++e) {
@@ -875,6 +886,21 @@ struct LayerCache {
     std::vector<int64_t> gu;
     std::vector<int8_t> dn_q;
     std::vector<int64_t> dn_m;
+
+    // The mixture of experts: the router's quantized input and scores, the
+    // choice per token, and one cache per expert over the tokens routed to it.
+    std::vector<int8_t> router_q;
+    std::vector<int64_t> router_m, router_logits;
+    std::vector<std::vector<uint32_t>> moe_chosen;
+    std::vector<std::vector<int64_t>> moe_weight;
+    struct ExpertCache {
+        std::vector<size_t> tokens;
+        std::vector<int64_t> h;
+        std::vector<int64_t> g, u, gu, dn;
+        std::vector<int8_t> g_q, u_q, dn_q;
+        std::vector<int64_t> g_m, u_m, dn_m;
+    };
+    std::vector<ExpertCache> moe_experts;
 };
 
 /** A gradient that has not been quantized yet. */
@@ -989,6 +1015,51 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     for (size_t t = 0; t < T; ++t)
         RmsNormRowFwd(&c.h2[t * H], H, *ctx.model->Get(p + "post_norm"), c.h2_rms[t]);
 
+    if (cfg.num_experts > 1) {
+        // The router, the top-k choice, and each expert over its own group.
+        const uint32_t E = cfg.num_experts, K = cfg.num_experts_per_tok;
+        const size_t EF = cfg.moe_intermediate_size;
+        Mat router;
+        LinearFwd(c.h2.data(), T, H, E, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], c.router_q, c.router_m,
+                  router, ctx.products);
+        c.router_logits = router;
+        c.moe_chosen.assign(T, {});
+        c.moe_weight.assign(T, {});
+        for (size_t t = 0; t < T; ++t) {
+            const std::vector<int64_t> scores(router.begin() + t * E, router.begin() + (t + 1) * E);
+            ChooseExperts(scores, E, K, c.moe_chosen[t], c.moe_weight[t]);
+        }
+        c.moe_experts.assign(E, {});
+        Mat mixed(T * H, 0);
+        for (uint32_t e = 0; e < E; ++e) {
+            LayerCache::ExpertCache& ec = c.moe_experts[e];
+            for (size_t t = 0; t < T; ++t)
+                for (size_t j = 0; j < K; ++j)
+                    if (c.moe_chosen[t][j] == e) ec.tokens.push_back(t);
+            const size_t n = ec.tokens.size();
+            if (n == 0) continue;
+            ec.h.resize(n * H);
+            for (size_t i = 0; i < n; ++i)
+                std::copy(&c.h2[ec.tokens[i] * H], &c.h2[ec.tokens[i] * H] + H, &ec.h[i * H]);
+            const uint16_t ebase = static_cast<uint16_t>(op0 + 5 + 3 * e);
+            LinearFwd(ec.h.data(), n, H, EF, (*ctx.ops)[ebase + 0], *(*ctx.scales)[ebase + 0], ec.g_q, ec.g_m, ec.g, ctx.products);
+            LinearFwd(ec.h.data(), n, H, EF, (*ctx.ops)[ebase + 1], *(*ctx.scales)[ebase + 1], ec.u_q, ec.u_m, ec.u, ctx.products);
+            ec.gu.assign(n * EF, 0);
+            for (size_t i = 0; i < n * EF; ++i) ec.gu[i] = RDiv(Silu(ec.g[i]) * ec.u[i], ONE);
+            LinearFwd(ec.gu.data(), n, EF, H, (*ctx.ops)[ebase + 2], *(*ctx.scales)[ebase + 2], ec.dn_q, ec.dn_m, ec.dn, ctx.products);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t t = ec.tokens[i];
+                int64_t w = 0;
+                for (size_t j = 0; j < K; ++j)
+                    if (c.moe_chosen[t][j] == e) w = c.moe_weight[t][j];
+                for (size_t z = 0; z < H; ++z) mixed[t * H + z] += RDiv(ec.dn[i * H + z] * w, ONE);
+            }
+        }
+        x.assign(T * H, 0);
+        for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + mixed[i];
+        return;
+    }
+
     Mat g, u;
     LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], c.g_q, c.g_m, g, ctx.products);
     LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], c.u_q, c.u_m, u, ctx.products);
@@ -1014,6 +1085,72 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
 
     // --- the feed-forward part
+    Mat dh2(T * H, 0);
+    if (cfg.num_experts > 1) {
+        const uint32_t E = cfg.num_experts, K = cfg.num_experts_per_tok;
+        const size_t EF = cfg.moe_intermediate_size;
+        // dx is the gradient of the mixture. Each selected expert gets its
+        // share of it, and the mixing weight's gradient is the expert's
+        // output dotted with it.
+        Mat dlogits(T * E, 0);
+        Mat dshared(T * H, 0);
+        for (uint32_t e = 0; e < E; ++e) {
+            const LayerCache::ExpertCache& ec = c.moe_experts[e];
+            const size_t n = ec.tokens.size();
+            if (n == 0) continue;
+            Mat ddn(n * H);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t t = ec.tokens[i];
+                int64_t w = 0;
+                for (size_t j = 0; j < K; ++j)
+                    if (c.moe_chosen[t][j] == e) w = c.moe_weight[t][j];
+                int64_t dp = 0;
+                for (size_t z = 0; z < H; ++z) {
+                    ddn[i * H + z] = RDiv(dx[t * H + z] * w, ONE);
+                    dp += dx[t * H + z] * ec.dn[i * H + z];
+                }
+                dlogits[t * E + e] = RDiv(dp, ONE);
+            }
+            const uint16_t ebase = static_cast<uint16_t>(op0 + 5 + 3 * e);
+            const std::string ep = strprintf("%sexperts.%u.", p.c_str(), e);
+            Mat dgu, ddown;
+            LinearBwd(ddn, ec.dn_m, ec.gu, (*ctx.ops)[ebase + 2], *(*ctx.scales)[ebase + 2], n, EF, H, dgu, ddown);
+            raw.push_back(RawGrad{ep + "down_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(EF), ddown});
+            Mat dg(n * EF), du(n * EF);
+            for (size_t i = 0; i < n * EF; ++i) {
+                dg[i] = SiluBwd(RDiv(dgu[i] * ec.u[i], ONE), ec.g[i]);
+                du[i] = RDiv(dgu[i] * Silu(ec.g[i]), ONE);
+            }
+            Mat dha, dhb, dgate, dup;
+            LinearBwd(dg, ec.g_m, ec.h, (*ctx.ops)[ebase + 0], *(*ctx.scales)[ebase + 0], n, H, EF, dha, dgate);
+            LinearBwd(du, ec.u_m, ec.h, (*ctx.ops)[ebase + 1], *(*ctx.scales)[ebase + 1], n, H, EF, dhb, dup);
+            raw.push_back(RawGrad{ep + "gate_proj", static_cast<uint32_t>(EF), static_cast<uint32_t>(H), dgate});
+            raw.push_back(RawGrad{ep + "up_proj", static_cast<uint32_t>(EF), static_cast<uint32_t>(H), dup});
+            for (size_t i = 0; i < n; ++i) {
+                const size_t t = ec.tokens[i];
+                for (size_t z = 0; z < H; ++z) dshared[t * H + z] += dha[i * H + z] + dhb[i * H + z];
+            }
+        }
+        // The softmax's Jacobian over the chosen scores: the top-k choice is
+        // treated as constant (a straight-through estimator), which is the
+        // documented approximation of this profile.
+        for (size_t t = 0; t < T; ++t) {
+            int64_t mean = 0;
+            for (size_t j = 0; j < K; ++j) {
+                const uint32_t e = c.moe_chosen[t][j];
+                mean += RDiv(c.moe_weight[t][j] * dlogits[t * E + e], ONE);
+            }
+            for (size_t j = 0; j < K; ++j) {
+                const uint32_t e = c.moe_chosen[t][j];
+                dlogits[t * E + e] = RDiv(c.moe_weight[t][j] * (dlogits[t * E + e] - mean), ONE);
+            }
+        }
+        Mat dh_router, d_router_w;
+        LinearBwd(dlogits, c.router_m, c.h2, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], T, H, E,
+                  dh_router, d_router_w);
+        raw.push_back(RawGrad{p + "router", E, static_cast<uint32_t>(H), d_router_w});
+        for (size_t i = 0; i < T * H; ++i) dh2[i] = dshared[i] + dh_router[i];
+    } else {
     Mat dgu, ddown;
     LinearBwd(dx, c.dn_m, c.gu, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], T, FF, H, dgu, ddown);
     raw.push_back(RawGrad{p + "down_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(FF), ddown});
@@ -1028,8 +1165,8 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     LinearBwd(du, c.u_m, c.h2, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], T, H, FF, dh2b, dup);
     raw.push_back(RawGrad{p + "gate_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dgate});
     raw.push_back(RawGrad{p + "up_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dup});
-    Mat dh2(T * H);
     for (size_t i = 0; i < T * H; ++i) dh2[i] = dh2a[i] + dh2b[i];
+    }
     // h2 = rmsnorm(x1)
     Mat dx1 = dx;
     for (size_t t = 0; t < T; ++t) {
@@ -1162,14 +1299,6 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
                               std::string& error) const
 {
     trace.clear();
-    if (IsMoE()) {
-        // The backward pass through the router is the next piece: a top-k
-        // choice is not differentiable, so its gradient is a design decision
-        // (a straight-through estimator over the selected experts), and this
-        // profile does not make one silently.
-        error = "the training forward pass does not support a mixture of experts yet";
-        return false;
-    }
     const size_t T = ids.size();
     if (T < 2) {
         error = "the training forward pass needs a sequence of at least two tokens";

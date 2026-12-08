@@ -438,6 +438,36 @@ class IntModel:
 
         h2, h2_rms = I.rmsnorm_fwd(x1, self.t[p + "post_norm"])
         cache["post_norm"] = (x1, h2_rms)
+        E = c.get("num_experts", 0)
+        if E > 1:
+            K, EF = c["num_experts_per_tok"], c["moe_intermediate_size"]
+            router, r_q, r_m = self._lin(h2, p + "router")
+            chosen, weights = [], []
+            for t in range(T):
+                order = sorted(range(E), key=lambda e: (-int(router[t, e]), e))[:K]
+                mx = max(int(router[t, e]) for e in order)
+                exps = [int(I.iexp_neg(int(router[t, e]) - mx)) for e in order]
+                tot = sum(exps)
+                chosen.append(order)
+                weights.append([I.rdiv(w * I.ONE, tot) for w in exps])
+            experts = []
+            mixed = np.zeros_like(h2)
+            for e in range(E):
+                tokens = [t for t in range(T) for j in range(K) if chosen[t][j] == e]
+                if not tokens:
+                    experts.append(None)
+                    continue
+                gin = h2[tokens]
+                g, g_q, g_m = self._lin(gin, p + f"experts.{e}.gate_proj")
+                u, u_q, u_m = self._lin(gin, p + f"experts.{e}.up_proj")
+                gu = I.rdiv(I.silu(g) * u, I.ONE)
+                dn, dn_q, dn_m = self._lin(gu, p + f"experts.{e}.down_proj")
+                experts.append((tokens, gin, g, g_q, g_m, u, u_q, u_m, gu, dn_q, dn_m, dn))
+                for i, t in enumerate(tokens):
+                    w = next(weights[t][j] for j in range(K) if chosen[t][j] == e)
+                    mixed[t] += I.rdiv(dn[i] * w, I.ONE)
+            cache["moe"] = (h2, router, r_q, r_m, chosen, weights, experts)
+            return x1 + mixed, cache
         g, g_q, g_m = self._lin(h2, p + "gate_proj")
         u, u_q, u_m = self._lin(h2, p + "up_proj")
         cache["ffn"] = (h2, g, g_q, g_m, u, u_q, u_m)
@@ -457,23 +487,62 @@ class IntModel:
 
         # --- the feed-forward part
         x1, h2_rms = cache["post_norm"]
-        h2, g, g_q, g_m, u, u_q, u_m = cache["ffn"]
-        gu, dn_q, dn_m = cache["down_proj"]
-        dx1 = dx.copy()
-        dgu, ddown = I.weight_matmul_bwd(dx, dn_q, dn_m, gu, *self.W(p + "down_proj"))
-        grads[p + "down_proj"] = ddown
-        # gu = silu(g) * u
-        dsilu = I.rdiv(dgu * u, I.ONE)
-        dg = I.silu_bwd(dsilu, g)
-        du = I.rdiv(dgu * I.silu(g), I.ONE)
-        dh2 = np.zeros_like(h2)
-        dh2a, dgate = I.weight_matmul_bwd(dg, g_q, g_m, h2, *self.W(p + "gate_proj"))
-        dh2b, dup = I.weight_matmul_bwd(du, u_q, u_m, h2, *self.W(p + "up_proj"))
-        dh2 = dh2a + dh2b
-        grads[p + "gate_proj"] = dgate
-        grads[p + "up_proj"] = dup
-        # h2 = rmsnorm(x1)
-        dx1 = dx1 + I.rmsnorm_bwd(dh2, x1, self.t[p + "post_norm"], h2_rms)
+        if "moe" in cache:
+            h2, router, r_q, r_m, chosen, weights, experts = cache["moe"]
+            E, K = c["num_experts"], c["num_experts_per_tok"]
+            dlogits = np.zeros_like(router)
+            dshared = np.zeros_like(x1)
+            for e, ec in enumerate(experts):
+                if ec is None:
+                    continue
+                tokens, gin, g, g_q, g_m, u, u_q, u_m, gu, dn_q, dn_m, dn = ec
+                n = len(tokens)
+                ddn = np.zeros((n, x1.shape[1]), dtype=np.int64)
+                for i, t in enumerate(tokens):
+                    w = next(weights[t][j] for j in range(K) if chosen[t][j] == e)
+                    ddn[i] = I.rdiv(dx[t] * w, I.ONE)
+                    dlogits[t, e] = I.rdiv(int(np.dot(dx[t], dn[i])), I.ONE)
+                dgu, ddown = I.weight_matmul_bwd(ddn, dn_q, dn_m, gu, *self.W(p + f"experts.{e}.down_proj"))
+                grads[p + f"experts.{e}.down_proj"] = ddown
+                dg = I.silu_bwd(I.rdiv(dgu * u, I.ONE), g)
+                du = I.rdiv(dgu * I.silu(g), I.ONE)
+                dha, dgate = I.weight_matmul_bwd(dg, g_q, g_m, gin, *self.W(p + f"experts.{e}.gate_proj"))
+                dhb, dup = I.weight_matmul_bwd(du, u_q, u_m, gin, *self.W(p + f"experts.{e}.up_proj"))
+                grads[p + f"experts.{e}.gate_proj"] = dgate
+                grads[p + f"experts.{e}.up_proj"] = dup
+                for i, t in enumerate(tokens):
+                    dshared[t] += dha[i] + dhb[i]
+            # The softmax's Jacobian over the chosen scores; the top-k choice is
+            # treated as constant (a straight-through estimator).
+            for t in range(T):
+                mean = np.int64(0)
+                for j in range(K):
+                    e = chosen[t][j]
+                    mean += I.rdiv(weights[t][j] * dlogits[t, e], I.ONE)
+                for j in range(K):
+                    e = chosen[t][j]
+                    dlogits[t, e] = I.rdiv(weights[t][j] * (dlogits[t, e] - mean), I.ONE)
+            dh_router, d_router_w = I.weight_matmul_bwd(dlogits, r_q, r_m, h2, *self.W(p + "router"))
+            grads[p + "router"] = d_router_w
+            dh2 = dshared + dh_router
+            dx1 = dx + I.rmsnorm_bwd(dh2, x1, self.t[p + "post_norm"], h2_rms)
+        else:
+            h2, g, g_q, g_m, u, u_q, u_m = cache["ffn"]
+            gu, dn_q, dn_m = cache["down_proj"]
+            dx1 = dx.copy()
+            dgu, ddown = I.weight_matmul_bwd(dx, dn_q, dn_m, gu, *self.W(p + "down_proj"))
+            grads[p + "down_proj"] = ddown
+            # gu = silu(g) * u
+            dsilu = I.rdiv(dgu * u, I.ONE)
+            dg = I.silu_bwd(dsilu, g)
+            du = I.rdiv(dgu * I.silu(g), I.ONE)
+            dh2a, dgate = I.weight_matmul_bwd(dg, g_q, g_m, h2, *self.W(p + "gate_proj"))
+            dh2b, dup = I.weight_matmul_bwd(du, u_q, u_m, h2, *self.W(p + "up_proj"))
+            dh2 = dh2a + dh2b
+            grads[p + "gate_proj"] = dgate
+            grads[p + "up_proj"] = dup
+            # h2 = rmsnorm(x1)
+            dx1 = dx1 + I.rmsnorm_bwd(dh2, x1, self.t[p + "post_norm"], h2_rms)
 
         # --- the attention part
         att, o_q, o_m = cache["o_proj"]

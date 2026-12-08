@@ -135,10 +135,11 @@ the layer's tensors are a router (`layers.N.router`) and three per expert
   expert, in expert order (`IntModel::LayerOpBase`), and it is the same on the
   node and in the miner.
 
-What is not yet implemented: the backward pass through the router. A top-k
-choice is not differentiable, so its gradient is a design decision (a
-straight-through estimator over the selected experts), and the training
-forward pass refuses a mixture of experts rather than making one silently.
+The backward pass treats the top-k choice as constant - a straight-through
+estimator: the router's gradient is the softmax's Jacobian over the chosen
+scores, and each selected expert gets its share of the output's gradient. It
+is the documented approximation of this profile, and the C++ and the Python
+reference agree on every gradient tensor of the tiny fixture.
 
 A node that does not understand this profile refuses the file rather than
 compute a different answer from the one the profile describes.
