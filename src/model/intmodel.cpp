@@ -170,41 +170,64 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
     m_trainable.clear();
     const uint32_t H = c.hidden_size, FF = c.intermediate_size, QD = c.num_attention_heads * c.head_dim,
                    KD = c.num_key_value_heads * c.head_dim;
-    const uint32_t shapes[7][2] = {{QD, H}, {KD, H}, {KD, H}, {H, QD}, {FF, H}, {FF, H}, {H, FF}};
-    for (uint32_t l = 0; l < c.num_hidden_layers; ++l) {
-        for (int p = 0; p < 7; ++p) {
-            const std::string base = strprintf("layers.%u.%s", l, PROJ[p]);
-            const apm::Tensor* q = m_model->Get(base + ".q");
-            const apm::Tensor* s = m_model->Get(base + ".s");
-            if (!q || !s || q->dtype != "int8" || s->dtype != "int64" || q->shape.size() != 2 ||
-                q->shape[0] != shapes[p][0] || q->shape[1] != shapes[p][1] || s->shape[0] != shapes[p][0] ||
-                shapes[p][1] % GROUP != 0) {
-                error = "bad tensor " + base;
+    const bool moe = c.num_experts > 1;
+    if (moe && (c.num_experts_per_tok == 0 || c.num_experts_per_tok > c.num_experts || c.moe_intermediate_size == 0)) {
+        error = "bad mixture-of-experts config";
+        return false;
+    }
+    if (!moe && FF == 0) {
+        error = "bad model config";
+        return false;
+    }
+    // One weight matrix: its tensors, its op, its scale, and the trainable
+    // view a round edits. The op index is the order they are added in, which
+    // is exactly LayerOpBase's layout.
+    auto add_matrix = [&](const std::string& base, uint32_t d_in, uint32_t d_out) -> bool {
+        const apm::Tensor* q = m_model->Get(base + ".q");
+        const apm::Tensor* s = m_model->Get(base + ".s");
+        if (!q || !s || q->dtype != "int8" || s->dtype != "int64" || q->shape.size() != 2 ||
+            q->shape[0] != d_out || q->shape[1] != d_in || s->shape[0] != d_out || d_in % GROUP != 0) {
+            error = "bad tensor " + base;
+            return false;
+        }
+        m_ops.push_back(matmulpow_ticket::Op{d_in, d_out, q->i8()});
+        m_scales.push_back(s);
+        {
+            Matrix t;
+            t.name = base;
+            t.rows = d_out;
+            t.cols = d_in;
+            t.w = const_cast<int8_t*>(q->i8());
+            t.scale = reinterpret_cast<int64_t*>(m_model->MutableData(*s));
+            m_trainable.push_back(std::move(t));
+        }
+        // The weight scale's exponent has to be inside the range the
+        // arithmetic can represent: the multiplier is 2^(exp + 30), the
+        // accumulator is at most GROUP * QMAX^2, and their product has to
+        // stay inside int64.
+        for (uint32_t o = 0; o < s->shape[0]; ++o) {
+            const int64_t e = s->i64(o);
+            if (e < EXP_MIN || e > EXP_MAX) {
+                error = strprintf("weight scale exponent %d out of range in %s", e, base);
                 return false;
             }
-            m_ops.push_back(matmulpow_ticket::Op{shapes[p][1], shapes[p][0], q->i8()});
-            m_scales.push_back(s);
-            // The matrix a round trains: the weights and the row's scale
-            // exponents, both writable.
-            {
-                Matrix t;
-                t.name = base;
-                t.rows = shapes[p][0];
-                t.cols = shapes[p][1];
-                t.w = const_cast<int8_t*>(q->i8());
-                t.scale = reinterpret_cast<int64_t*>(m_model->MutableData(*s));
-                m_trainable.push_back(std::move(t));
-            }
-            // The weight scale's exponent, under the v1 profile, has to be
-            // inside the range the arithmetic can represent: the multiplier
-            // is 2^(exp + 30), the accumulator is at most GROUP * QMAX^2, and
-            // their product has to stay inside int64.
-            for (uint32_t o = 0; o < s->shape[0]; ++o) {
-                const int64_t e = s->i64(o);
-                if (e < EXP_MIN || e > EXP_MAX) {
-                    error = strprintf("weight scale exponent %d out of range in %s", e, base);
-                    return false;
-                }
+        }
+        return true;
+    };
+    for (uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+        const std::string p = strprintf("layers.%u.", l);
+        if (!add_matrix(p + "q_proj", H, QD) || !add_matrix(p + "k_proj", H, KD) ||
+            !add_matrix(p + "v_proj", H, KD) || !add_matrix(p + "o_proj", QD, H)) return false;
+        if (!moe) {
+            if (!add_matrix(p + "gate_proj", H, FF) || !add_matrix(p + "up_proj", H, FF) ||
+                !add_matrix(p + "down_proj", FF, H)) return false;
+        } else {
+            if (!add_matrix(p + "router", H, c.num_experts)) return false;
+            for (uint32_t e = 0; e < c.num_experts; ++e) {
+                const std::string q = strprintf("%sexperts.%u.", p, e);
+                if (!add_matrix(q + "gate_proj", H, c.moe_intermediate_size) ||
+                    !add_matrix(q + "up_proj", H, c.moe_intermediate_size) ||
+                    !add_matrix(q + "down_proj", c.moe_intermediate_size, H)) return false;
             }
         }
     }
@@ -360,8 +383,11 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     const size_t H = c.hidden_size, NH = c.num_attention_heads, KV = c.num_key_value_heads, D = c.head_dim;
     auto linear = [&](const Mat& in, size_t din, uint16_t op) {
         std::vector<int8_t> q;
-        Mat out = LinearOp(op, in, T, &q);
-        if (trace) trace->push_back(OpTrace{op, static_cast<unsigned int>(T), static_cast<unsigned int>(din), std::move(q)});
+        // The rows are the input's, not the sequence's: an expert runs on the
+        // tokens routed to it, which are fewer.
+        const size_t rows = in.size() / din;
+        Mat out = LinearOp(op, in, rows, &q);
+        if (trace) trace->push_back(OpTrace{op, static_cast<unsigned int>(rows), static_cast<unsigned int>(din), std::move(q)});
         // The activations the op consumed, for a harness that replays the
         // matmul on another piece of hardware.
         if (op_inputs) op_inputs->push_back(in);
@@ -388,7 +414,7 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     };
 
     const std::string p = strprintf("layers.%u.", l);
-    const uint16_t op0 = static_cast<uint16_t>(l * 7);
+    const uint16_t op0 = IntModel::LayerOpBase(c, l);
     Mat h = x;
     for (size_t t = 0; t < T; ++t) RmsNormRow(&h[t * H], H, *m_model->Get(p + "input_norm"));
     Mat q = linear(h, H, op0 + 0), k = linear(h, H, op0 + 1), v = linear(h, H, op0 + 2);
@@ -425,12 +451,69 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     for (size_t z = 0; z < x.size(); ++z) x[z] += o[z];
     h = x;
     for (size_t t = 0; t < T; ++t) RmsNormRow(&h[t * H], H, *m_model->Get(p + "post_norm"));
-    const size_t FF = c.intermediate_size;
-    Mat g = linear(h, H, op0 + 4);
-    const Mat u = linear(h, H, op0 + 5);
-    for (size_t z = 0; z < g.size(); ++z) g[z] = RDiv(Silu(g[z]) * u[z], ONE);
-    const Mat dn = linear(g, FF, op0 + 6);
-    for (size_t z = 0; z < x.size(); ++z) x[z] += dn[z];
+    if (!IsMoE()) {
+        const size_t FF = c.intermediate_size;
+        Mat g = linear(h, H, op0 + 4);
+        const Mat u = linear(h, H, op0 + 5);
+        for (size_t z = 0; z < g.size(); ++z) g[z] = RDiv(Silu(g[z]) * u[z], ONE);
+        const Mat dn = linear(g, FF, op0 + 6);
+        for (size_t z = 0; z < x.size(); ++z) x[z] += dn[z];
+        return;
+    }
+
+    // The mixture of experts: the router chooses k experts per token, and each
+    // expert runs once over the tokens routed to it - so an expert's matmul
+    // has the real rows, not a padded one-token-at-a-time pass.
+    const uint32_t E = c.num_experts, K = c.num_experts_per_tok;
+    const size_t EF = c.moe_intermediate_size;
+    const Mat router = linear(h, H, op0 + 4); // T x E
+    std::vector<std::vector<uint32_t>> chosen(T);
+    std::vector<std::vector<int64_t>> weight(T);
+    for (size_t t = 0; t < T; ++t) {
+        std::vector<uint32_t> order(E);
+        for (uint32_t e = 0; e < E; ++e) order[e] = e;
+        // Ties go to the smaller index: the choice has to be a function.
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const int64_t sa = router[t * E + a], sb = router[t * E + b];
+            return sa != sb ? sa > sb : a < b;
+        });
+        order.resize(K);
+        int64_t mx = INT64_MIN;
+        for (uint32_t e : order) mx = std::max(mx, router[t * E + e]);
+        int64_t tot = 0;
+        std::vector<int64_t> w(K);
+        for (size_t j = 0; j < K; ++j) {
+            w[j] = IExpNeg(router[t * E + order[j]] - mx);
+            tot += w[j];
+        }
+        for (size_t j = 0; j < K; ++j) w[j] = RDiv(w[j] * ONE, tot);
+        chosen[t] = std::move(order);
+        weight[t] = std::move(w);
+    }
+    Mat out(T * H, 0);
+    for (uint32_t e = 0; e < E; ++e) {
+        std::vector<size_t> tokens;
+        for (size_t t = 0; t < T; ++t)
+            for (size_t j = 0; j < K; ++j)
+                if (chosen[t][j] == e) tokens.push_back(t);
+        if (tokens.empty()) continue;
+        Mat gin(tokens.size() * H);
+        for (size_t i = 0; i < tokens.size(); ++i)
+            std::copy(&h[tokens[i] * H], &h[tokens[i] * H] + H, &gin[i * H]);
+        const uint16_t ebase = static_cast<uint16_t>(op0 + 5 + 3 * e);
+        Mat g = linear(gin, H, ebase + 0);
+        const Mat u = linear(gin, H, ebase + 1);
+        for (size_t z = 0; z < g.size(); ++z) g[z] = RDiv(Silu(g[z]) * u[z], ONE);
+        const Mat dn = linear(g, EF, ebase + 2);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const size_t t = tokens[i];
+            int64_t w = 0;
+            for (size_t j = 0; j < K; ++j)
+                if (chosen[t][j] == e) w = weight[t][j];
+            for (size_t z = 0; z < H; ++z) out[t * H + z] += RDiv(dn[i * H + z] * w, ONE);
+        }
+    }
+    for (size_t z = 0; z < x.size(); ++z) x[z] += out[z];
 }
 
 std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
@@ -820,7 +903,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     const size_t H = cfg.hidden_size, NH = cfg.num_attention_heads, KV = cfg.num_key_value_heads, D = cfg.head_dim;
     const size_t FF = cfg.intermediate_size;
     const std::string p = strprintf("layers.%u.", l);
-    const uint16_t op0 = static_cast<uint16_t>(l * 7);
+    const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
 
     c.x = x;
     c.h = x;
@@ -928,7 +1011,7 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     const size_t H = cfg.hidden_size, NH = cfg.num_attention_heads, KV = cfg.num_key_value_heads, D = cfg.head_dim;
     const size_t FF = cfg.intermediate_size;
     const std::string p = strprintf("layers.%u.", l);
-    const uint16_t op0 = static_cast<uint16_t>(l * 7);
+    const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
 
     // --- the feed-forward part
     Mat dgu, ddown;
@@ -1058,7 +1141,7 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
         LayerFwd(ctx, l, x, P, caches[l]);
         if (!trace) continue;
         const LayerCache& c = caches[l];
-        const uint16_t op0 = static_cast<uint16_t>(l * 7);
+        const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
         const unsigned int rows = static_cast<unsigned int>(P);
         // The quantized inputs, in forward order: the trace's op is the
         // matmul's index in the model, which is the index the ticket names.
@@ -1079,6 +1162,14 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
                               std::string& error) const
 {
     trace.clear();
+    if (IsMoE()) {
+        // The backward pass through the router is the next piece: a top-k
+        // choice is not differentiable, so its gradient is a design decision
+        // (a straight-through estimator over the selected experts), and this
+        // profile does not make one silently.
+        error = "the training forward pass does not support a mixture of experts yet";
+        return false;
+    }
     const size_t T = ids.size();
     if (T < 2) {
         error = "the training forward pass needs a sequence of at least two tokens";
@@ -1417,6 +1508,111 @@ std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed)
 }
 
 } // namespace
+
+std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed)
+{
+    // The mixture-of-experts fixture: the decoder's shape, with four experts
+    // of width 128 and two chosen per token. The XOF seed matches the Python
+    // reference's BLAKE3-XOF("ApertureTinyMoE/v1" || seed as u32 LE), and the
+    // tensors are read in the same order on both sides.
+    std::vector<unsigned char> xs{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'T', 'i', 'n', 'y', 'M', 'o', 'E', '/', 'v', '1'};
+    unsigned char sb[4];
+    WriteLE32(sb, seed);
+    xs.insert(xs.end(), sb, sb + 4);
+    Xof xof(xs);
+
+    const uint32_t H = 256, L = 2, NH = 2, KV = 1, D = 128, V = 257, MAXPOS = 64, E = 4, K = 2, EF = 256;
+    std::vector<RawTensor> tensors;
+    auto weight = [&](const std::string& name, uint32_t dout, uint32_t din, int qmax, bool exponent_scale) {
+        RawTensor q{name + ".q", "int8", {dout, din}, xof.Read(static_cast<size_t>(dout) * din)};
+        for (auto& b : q.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * qmax + 1)) - qmax));
+        const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(dout));
+        RawTensor s{name + ".s", "int64", {dout}, {}};
+        for (uint32_t k = 0; k < dout; ++k) {
+            const uint32_t r = ReadLE32(u.data() + 4 * k);
+            PushI64(s, exponent_scale ? static_cast<int64_t>(r % 3) - 14
+                                      : static_cast<int64_t>((int64_t{1} << 20) + r % (uint32_t{3} << 20)));
+        }
+        tensors.push_back(std::move(q));
+        tensors.push_back(std::move(s));
+    };
+    auto norm = [&](const std::string& name, uint32_t d) {
+        const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(d));
+        RawTensor t{name, "int64", {d}, {}};
+        for (uint32_t k = 0; k < d; ++k) PushI64(t, ONE / 2 + ReadLE32(u.data() + 4 * k) % (3 * ONE / 2));
+        tensors.push_back(std::move(t));
+    };
+    weight("embed", V, H, 127, false);
+    for (uint32_t i = 0; i < L; ++i) {
+        const std::string p = strprintf("layers.%u.", i);
+        norm(p + "input_norm", H);
+        norm(p + "post_norm", H);
+        norm(p + "q_norm", D);
+        norm(p + "k_norm", D);
+        weight(p + "q_proj", NH * D, H, QMAX, true);
+        weight(p + "k_proj", KV * D, H, QMAX, true);
+        weight(p + "v_proj", KV * D, H, QMAX, true);
+        weight(p + "o_proj", H, NH * D, QMAX, true);
+        weight(p + "router", E, H, QMAX, true);
+        for (uint32_t e = 0; e < E; ++e) {
+            const std::string q = strprintf("%sexperts.%u.", p, e);
+            weight(q + "gate_proj", EF, H, QMAX, true);
+            weight(q + "up_proj", EF, H, QMAX, true);
+            weight(q + "down_proj", H, EF, QMAX, true);
+        }
+    }
+    norm("norm", H);
+    {
+        RawTensor q{"lm_head.weight", "int8", {V, H}, xof.Read(static_cast<size_t>(V) * H)};
+        for (auto& b : q.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * QMAX + 1)) - QMAX));
+        const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(V));
+        RawTensor sc{"lm_head.scale", "int64", {V}, {}};
+        for (uint32_t k = 0; k < V; ++k) PushI64(sc, static_cast<int64_t>(ReadLE32(u.data() + 4 * k) % 3) - 14);
+        tensors.push_back(std::move(q));
+        tensors.push_back(std::move(sc));
+    }
+    RawTensor cs{"rope.cos", "int64", {MAXPOS, D / 2}, {}}, sn{"rope.sin", "int64", {MAXPOS, D / 2}, {}};
+    for (uint32_t pos = 0; pos < MAXPOS; ++pos) {
+        for (uint32_t f = 0; f < D / 2; ++f) {
+            const double inv = 1.0 / std::pow(1e6, static_cast<double>(2 * f) / D);
+            PushI64(cs, static_cast<int64_t>(std::llround(std::cos(pos * inv) * ONE)));
+            PushI64(sn, static_cast<int64_t>(std::llround(std::sin(pos * inv) * ONE)));
+        }
+    }
+    tensors.push_back(std::move(cs));
+    tensors.push_back(std::move(sn));
+
+    const unsigned char bytes_tok[] = {'b', 'y', 't', 'e', 's'};
+    std::string header = "{\"config\":{";
+    header += "\"arch\":\"qwen3-decoder\",\"eos_token_id\":256,";
+    header += strprintf("\"head_dim\":%u,\"hidden_size\":%u,\"intermediate_size\":%u,\"max_positions\":%u,", D, H, 0, MAXPOS);
+    header += strprintf("\"moe_intermediate_size\":%u,\"num_attention_heads\":%u,\"num_experts\":%u,\"num_experts_per_tok\":%u,", EF, NH, E, K);
+    header += strprintf("\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", L, KV);
+    header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
+    header += strprintf("\"qmax\":%d,\"source\":\"tiny_moe_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
+    header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), V);
+    uint64_t off = 0;
+    for (size_t k = 0; k < tensors.size(); ++k) {
+        const RawTensor& ten = tensors[k];
+        std::string shape;
+        for (size_t d = 0; d < ten.shape.size(); ++d) shape += (d ? "," : "") + strprintf("%u", ten.shape[d]);
+        header += strprintf("%s[\"%s\",\"%s\",[%s],%u,%u]", k ? "," : "", ten.name, ten.dtype, shape, off, ten.bytes.size());
+        off += ten.bytes.size() + (64 - ten.bytes.size() % 64) % 64;
+    }
+    header += "]}";
+
+    std::vector<unsigned char> out{'A', 'P', 'M', 'O', 'D', 'E', 'L', '1'};
+    unsigned char hl[4];
+    WriteLE32(hl, static_cast<uint32_t>(header.size()));
+    out.insert(out.end(), hl, hl + 4);
+    out.insert(out.end(), header.begin(), header.end());
+    out.resize(out.size() + (64 - out.size() % 64) % 64, 0);
+    for (const RawTensor& ten : tensors) {
+        out.insert(out.end(), ten.bytes.begin(), ten.bytes.end());
+        out.resize(out.size() + (64 - ten.bytes.size() % 64) % 64, 0);
+    }
+    return out;
+}
 
 std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed)
 {

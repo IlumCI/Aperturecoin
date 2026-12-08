@@ -21,6 +21,7 @@ from aperture_model.qwen3 import (  # noqa: E402
     IntModel,
     hash_gradient,
     tiny_decoder_model,
+    tiny_moe_model,
 )
 
 TEXTS = ["", "ApertureCoin", "The quick brown fox jumps over the lazy dog."]
@@ -39,6 +40,18 @@ DECODER_GOLDEN = {
         "": 177,
         "ApertureCoin": 177,
         "The quick brown fox jumps over the lazy dog.": 110,
+    },
+}
+
+# The mixture of experts (four experts, two per token), from tiny_moe_model(1):
+# the same values the C++ fixture pins (src/test/modelprofile_tests.cpp).
+MOE_GOLDEN = {
+    "weights_root": "4d0f2507f2abe9fa632d27684833e94a91cf2c61531bf8225b3b8c2287fdeb14",
+    "model_id": "5f96d5c47e15df5d77fe773df71aaf94d2c64ee98de80ae3cdef1efdf194895c",
+    "logits": {
+        "": "7cbee31677d4a1eb46b0e43019273317736295a2adf53cf020b9f1908c756fe2",
+        "ApertureCoin": "959f98ef140405215167f3a506174c2bd87168d084e17a24e0a4b382949e2dc1",
+        "The quick brown fox": "266b70a144c653d9cd8e366061e23bc22c6402a55ff2b2b7685be8ef5e01bfe9",
     },
 }
 
@@ -102,6 +115,19 @@ class IntProfileTest(unittest.TestCase):
                 lg = model.logits(ids)
                 self.assertEqual(apm.blake3_hex(lg.astype(np.int64).tobytes()), DECODER_GOLDEN["logits"][t], t)
                 self.assertEqual(model.decode(ids), DECODER_GOLDEN["decoded"][t], t)
+
+    def test_moe_golden(self):
+        """The mixture of experts: the router's choice, the grouped experts, the weights."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "tiny_moe.apm")
+            root, mid = tiny_moe_model(path)
+            self.assertEqual(root, MOE_GOLDEN["weights_root"])
+            self.assertEqual(mid, MOE_GOLDEN["model_id"])
+            model = IntModel(path)
+            self.assertEqual(model.c["num_experts"], 4)
+            for text, golden in MOE_GOLDEN["logits"].items():
+                lg = model.logits(ids_of(text))
+                self.assertEqual(apm.blake3_hex(lg.astype(np.int64).tobytes()), golden, text)
 
     def test_deterministic(self):
         a = self.model.logits(ids_of("repeat"))

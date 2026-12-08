@@ -7,6 +7,8 @@ The integer pass is the normative model computation (profile
 "aperture-int-v1", doc/protocol-model-v3.md).
 """
 
+import struct
+
 import numpy as np
 
 from . import apm
@@ -68,6 +70,73 @@ class _Xof:
         out = self.h.digest(length=n, seek=self.pos)
         self.pos += n
         return out
+
+
+def tiny_moe_model(out_path, seed=1):
+    """Deterministic random-weight mixture-of-experts model, for regtest and test vectors.
+
+    The same shape as the C++ `BuildTinyMoEModel` (src/model/intmodel.cpp), from
+    the same XOF seed, read in the same order: four experts of width 128, two
+    chosen per token, under the v1 profile.
+    """
+    H, L, NH, KV, D, V, MAXPOS, E, K, EF = 256, 2, 2, 1, 128, 257, 64, 4, 2, 256
+    xof = _Xof(b"ApertureTinyMoE/v1" + struct.pack("<I", seed))
+    tensors = []
+
+    def weight(name, dout, din, qmax, exponent_scale=True):
+        q = np.frombuffer(xof.read(dout * din), dtype=np.uint8).astype(np.int64)
+        q = (q % (2 * qmax + 1) - qmax).astype(np.int8).reshape(dout, din)
+        u = np.frombuffer(xof.read(4 * dout), dtype="<u4").astype(np.int64)
+        exps = (u % 3) - 14 if exponent_scale else (1 << 20) + u % (3 << 20)
+        tensors.append((name + ".q", q))
+        tensors.append((name + ".s", exps.astype(np.int64)))
+
+    def norm(name, d):
+        u = np.frombuffer(xof.read(4 * d), dtype="<u4").astype(np.int64)
+        tensors.append((name, (I.ONE // 2 + u % (3 * I.ONE // 2)).astype(np.int64)))
+
+    weight("embed", V, H, 127, exponent_scale=False)
+    for i in range(L):
+        p = f"layers.{i}."
+        norm(p + "input_norm", H)
+        norm(p + "post_norm", H)
+        norm(p + "q_norm", D)
+        norm(p + "k_norm", D)
+        weight(p + "q_proj", NH * D, H, I.QMAX)
+        weight(p + "k_proj", KV * D, H, I.QMAX)
+        weight(p + "v_proj", KV * D, H, I.QMAX)
+        weight(p + "o_proj", H, NH * D, I.QMAX)
+        weight(p + "router", E, H, I.QMAX)
+        for e in range(E):
+            q = f"{p}experts.{e}."
+            weight(q + "gate_proj", EF, H, I.QMAX)
+            weight(q + "up_proj", EF, H, I.QMAX)
+            weight(q + "down_proj", H, EF, I.QMAX)
+    norm("norm", H)
+    q = np.frombuffer(xof.read(V * H), dtype=np.uint8).astype(np.int64)
+    q = (q % (2 * I.QMAX + 1) - I.QMAX).astype(np.int8).reshape(V, H)
+    u = np.frombuffer(xof.read(4 * V), dtype="<u4").astype(np.int64)
+    tensors.append(("lm_head.weight", q))
+    tensors.append(("lm_head.scale", (u % 3 - 14).astype(np.int64)))
+    cos = np.zeros((MAXPOS, D // 2), dtype=np.int64)
+    sin = np.zeros((MAXPOS, D // 2), dtype=np.int64)
+    for pos in range(MAXPOS):
+        for f in range(D // 2):
+            inv = 1.0 / (1e6 ** (2.0 * f / D))
+            cos[pos, f] = int(round(np.cos(pos * inv) * I.ONE))
+            sin[pos, f] = int(round(np.sin(pos * inv) * I.ONE))
+    tensors.append(("rope.cos", cos))
+    tensors.append(("rope.sin", sin))
+
+    cfg = {
+        "arch": "qwen3-decoder", "eos_token_id": 256, "head_dim": D, "hidden_size": H,
+        "intermediate_size": 0, "max_positions": MAXPOS, "moe_intermediate_size": EF,
+        "num_attention_heads": NH, "num_experts": E, "num_experts_per_tok": K,
+        "num_hidden_layers": L, "num_key_value_heads": KV, "pooling": "decoder",
+        "profile": "aperture-int-v1", "qmax": I.QMAX, "source": f"tiny_moe_model(seed={seed})",
+        "tokenizer": "bytes", "tokenizer_blake3": apm.blake3_hex(b"bytes"), "vocab_size": V,
+    }
+    return apm.write(out_path, cfg, tensors)
 
 
 def tiny_decoder_model(out_path, seed=1):
@@ -185,6 +254,47 @@ class IntModel:
         x1, x2 = x[..., :h], x[..., h:]
         return np.concatenate([I.rdiv(x1 * c - x2 * s, I.ONE), I.rdiv(x2 * c + x1 * s, I.ONE)], axis=-1)
 
+    def mlp(self, h, p):
+        """The feed-forward block: a dense MLP, or the mixture of experts.
+
+        The experts run grouped: every token routed to an expert is one matrix
+        multiply, so an expert's matmul has the real rows. The router's top-k
+        is tie-broken by the smaller index, and the weights are the softmax
+        over the chosen scores - the same arithmetic, in the same order, as
+        the node's (src/model/intmodel.cpp).
+        """
+        c = self.c
+        E = c.get("num_experts", 0)
+        if E <= 1:
+            g = self.linear(h, p + "gate_proj")
+            u = self.linear(h, p + "up_proj")
+            return self.linear(I.rdiv(I.silu(g) * u, I.ONE), p + "down_proj")
+        K = c["num_experts_per_tok"]
+        EF = c["moe_intermediate_size"]
+        T = h.shape[0]
+        router = self.linear(h, p + "router")
+        chosen, weights = [], []
+        for t in range(T):
+            order = sorted(range(E), key=lambda e: (-int(router[t, e]), e))[:K]
+            mx = max(int(router[t, e]) for e in order)
+            exps = [int(I.iexp_neg(int(router[t, e]) - mx)) for e in order]
+            tot = sum(exps)
+            chosen.append(order)
+            weights.append([I.rdiv(w * I.ONE, tot) for w in exps])
+        out = np.zeros_like(h)
+        for e in range(E):
+            tokens = [t for t in range(T) for j in range(K) if chosen[t][j] == e]
+            if not tokens:
+                continue
+            gin = h[tokens]
+            g = self.linear(gin, p + f"experts.{e}.gate_proj")
+            u = self.linear(gin, p + f"experts.{e}.up_proj")
+            dn = self.linear(I.rdiv(I.silu(g) * u, I.ONE), p + f"experts.{e}.down_proj")
+            for i, t in enumerate(tokens):
+                w = next(weights[t][j] for j in range(K) if chosen[t][j] == e)
+                out[t] += I.rdiv(dn[i] * w, I.ONE)
+        return out
+
     def logits(self, ids):
         """The decoder head's logits for the last token, one per vocabulary entry."""
         c = self.c
@@ -212,9 +322,7 @@ class IntModel:
                 out[:, hh] = I.rdiv(pr @ v[:, kv], I.ONE)
             x = x + self.linear(out.reshape(T, H * D), p + "o_proj")
             h = I.rmsnorm(x, self.t[p + "post_norm"])
-            g = self.linear(h, p + "gate_proj")
-            u = self.linear(h, p + "up_proj")
-            x = x + self.linear(I.rdiv(I.silu(g) * u, I.ONE), p + "down_proj")
+            x = x + self.mlp(h, p)
         # The last token's hidden state, normalized, then the decoder head. There
         # is no pooling and no max-abs scaling under the decoder profile.
         last = I.rmsnorm(x[-1:], self.t["norm"])

@@ -104,6 +104,20 @@ public:
     /** The products the forward pass uses. The CPU's, unless a test says otherwise. */
     void SetProducts(Products p) { m_products = p; }
 
+    /** True when the layers' MLP is a mixture of experts (sparse activation). */
+    bool IsMoE() const { return Config().num_experts > 1; }
+
+    /**
+     * The first op of a layer. A dense layer has seven weight matmuls; a
+     * mixture-of-experts layer has four attention ones, a router and three per
+     * expert - so the op index a ticket names depends on the layer's kind,
+     * and this is the one place that decides it.
+     */
+    static uint16_t LayerOpBase(const apm::Config& c, uint32_t l)
+    {
+        return static_cast<uint16_t>(l * (c.num_experts > 1 ? (5 + 3 * c.num_experts) : 7));
+    }
+
     /** The forward pass as single steps. x is T x hidden_size, Q16. */
     bool ValidInput(const std::vector<uint32_t>& ids) const;
     std::vector<int64_t> Tokens(const std::vector<uint32_t>& ids) const;
@@ -256,6 +270,9 @@ private:
  * plus the decoder head, and the weight scales are powers of two.
  */
 std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed);
+
+/** The mixture-of-experts fixture: four experts, two per token (doc/protocol-model-v3.md). */
+std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed);
 
 } // namespace intmodel
 

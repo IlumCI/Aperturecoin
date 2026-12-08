@@ -74,6 +74,26 @@ std::unique_ptr<intmodel::IntModel> TinyDecoderModel()
     return model;
 }
 
+// The mixture-of-experts fixture (four experts, two per token), from the
+// Python reference's tiny_moe_model(seed=1).
+const char* const TINY_MOE_WEIGHTS_ROOT = "4d0f2507f2abe9fa632d27684833e94a91cf2c61531bf8225b3b8c2287fdeb14";
+const char* const TINY_MOE_MODEL_ID = "5f96d5c47e15df5d77fe773df71aaf94d2c64ee98de80ae3cdef1efdf194895c";
+const std::pair<const char*, const char*> TINY_MOE_LOGITS[] = {
+    {"", "7cbee31677d4a1eb46b0e43019273317736295a2adf53cf020b9f1908c756fe2"},
+    {"ApertureCoin", "959f98ef140405215167f3a506174c2bd87168d084e17a24e0a4b382949e2dc1"},
+    {"The quick brown fox", "266b70a144c653d9cd8e366061e23bc22c6402a55ff2b2b7685be8ef5e01bfe9"},
+};
+
+std::unique_ptr<intmodel::IntModel> TinyMoEModel()
+{
+    auto apm_model = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyMoEModel(1), error));
+    auto model = std::make_unique<intmodel::IntModel>();
+    BOOST_REQUIRE_MESSAGE(model->Init(std::move(apm_model), error), error);
+    return model;
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_CASE(integer_ops)
@@ -114,6 +134,30 @@ BOOST_AUTO_TEST_CASE(tiny_decoder_golden)
 }
 
 
+
+BOOST_AUTO_TEST_CASE(tiny_moe_golden)
+{
+    // The mixture of experts: the router picks two of four experts per token,
+    // the experts run grouped, and the result is bit for bit the Python
+    // reference's.
+    const auto model = TinyMoEModel();
+    BOOST_CHECK(model->IsMoE());
+    BOOST_CHECK_EQUAL(model->Config().num_experts, 4U);
+    BOOST_CHECK_EQUAL(model->Config().num_experts_per_tok, 2U);
+    BOOST_CHECK_EQUAL(model->Apm().WeightsRootHex(), TINY_MOE_WEIGHTS_ROOT);
+    BOOST_CHECK_EQUAL(model->Apm().ModelIdHex(), TINY_MOE_MODEL_ID);
+    // Two layers of four attention matmuls, a router and three per expert.
+    BOOST_CHECK_EQUAL(model->Ops().size(), 2U * (5U + 3U * 4U));
+    for (const auto& [text, golden] : TINY_MOE_LOGITS) {
+        const std::vector<uint32_t> ids = model->TokenizeBytes(text);
+        std::vector<int64_t> x = model->Tokens(ids);
+        for (uint32_t l = 0; l < model->Config().num_hidden_layers; ++l) model->Layer(l, x, ids.size());
+        const std::vector<int64_t> logits = model->Logits(std::move(x), ids.size());
+        BOOST_REQUIRE_EQUAL(logits.size(), 257U);
+        BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(logits.data()),
+                                         logits.size() * sizeof(int64_t)), golden);
+    }
+}
 
 BOOST_AUTO_TEST_CASE(tiny_decoder_backward_golden)
 {

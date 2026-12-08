@@ -113,6 +113,33 @@ Under this profile two conventions apply to the tensors the header names:
 The decoder head is a tensor set like any other: `lm_head.weight` (int8) and
 `lm_head.scale` (int64 exponent). Its shape is `[vocab_size, hidden_size]`.
 
+The mixture of experts
+----------------------
+
+A layer's feed-forward block may be a mixture of experts: the header then
+carries `num_experts`, `num_experts_per_tok` and `moe_intermediate_size`, and
+the layer's tensors are a router (`layers.N.router`) and three per expert
+(`layers.N.experts.E.{gate,up,down}_proj`) instead of the dense
+`gate/up/down_proj`.
+
+- **The router** is a weight matmul like any other: `[num_experts, hidden]`,
+  quantized by the same rule, with its own op and its own activation scale.
+- **The choice** is the top-k of the router's scores, ties to the smaller
+  expert index, and the mixing weights are the softmax over the chosen scores.
+  It is a function of the input, so every node picks the same experts.
+- **The experts run grouped**: every token routed to an expert is one matrix
+  multiply for that expert, so an expert's op has the real rows rather than
+  one row at a time. That matters for the proof of work, whose tickets are
+  r-row tiles.
+- **The op layout** is four attention matmuls, the router, then three per
+  expert, in expert order (`IntModel::LayerOpBase`), and it is the same on the
+  node and in the miner.
+
+What is not yet implemented: the backward pass through the router. A top-k
+choice is not differentiable, so its gradient is a design decision (a
+straight-through estimator over the selected experts), and the training
+forward pass refuses a mixture of experts rather than making one silently.
+
 A node that does not understand this profile refuses the file rather than
 compute a different answer from the one the profile describes.
 

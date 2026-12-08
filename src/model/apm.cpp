@@ -103,6 +103,9 @@ bool Model::Load(std::vector<unsigned char> bytes, std::string& error)
     m_config.tokenizer = str("tokenizer");
     m_config.hidden_size = num("hidden_size");
     m_config.intermediate_size = num("intermediate_size");
+    m_config.num_experts = num("num_experts");
+    m_config.num_experts_per_tok = num("num_experts_per_tok");
+    m_config.moe_intermediate_size = num("moe_intermediate_size");
     m_config.num_hidden_layers = num("num_hidden_layers");
     m_config.num_attention_heads = num("num_attention_heads");
     m_config.num_key_value_heads = num("num_key_value_heads");
