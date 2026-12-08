@@ -159,6 +159,17 @@ bool ParseResolutionScript(const CScript& script, Resolution& out)
     return pc == script.end();
 }
 
+bool IsResolutionScript(const CScript& script)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return false;
+    return script.GetOp(pc, opcode, data) && opcode == data.size() &&
+           data.size() == std::strlen(RESOLUTION_TAG) &&
+           std::memcmp(data.data(), RESOLUTION_TAG, data.size()) == 0;
+}
+
 bool IsSlashScript(const CScript& script)
 {
     CScript::const_iterator pc = script.begin();

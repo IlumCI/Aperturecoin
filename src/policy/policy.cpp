@@ -72,7 +72,8 @@ bool IsStandard(const CScript& scriptPubKey, TxoutType& whichType)
         if (m < 1 || m > n)
             return false;
     } else if (whichType == TxoutType::NULL_DATA &&
-               (research::IsSettlementScript(scriptPubKey) || research::IsSlashScript(scriptPubKey))) {
+               (research::IsSettlementScript(scriptPubKey) || research::IsSlashScript(scriptPubKey) ||
+                research::IsResolutionScript(scriptPubKey))) {
         // The market's markers - a settlement's attestation and signatures, a
         // slash's evidence - are statements the chain has to see, so they are
         // longer than the data-carrier default and are exempted from it.

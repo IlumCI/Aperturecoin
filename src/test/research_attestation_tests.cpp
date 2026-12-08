@@ -167,4 +167,20 @@ BOOST_AUTO_TEST_CASE(the_committee_is_weighted_and_distinct)
     BOOST_CHECK(research::SampleCommittee(seed, {0, 5, 0, 2}, 5) == std::vector<size_t>({1, 3}));
 }
 
+BOOST_AUTO_TEST_CASE(the_draw_matches_the_sdk)
+{
+    // The same inputs as the SDK's sample_committee golden
+    // (contrib/aperture-sdk): the two implementations have to agree, or two
+    // nodes would disagree about who the committee is.
+    uint256 seed;
+    seed.begin()[31] = 0xaa;
+    BOOST_CHECK(research::SampleCommittee(seed, {1, 1, 1, 1, 100}, 3) == std::vector<size_t>({0, 1, 4}));
+    BOOST_CHECK(research::SampleCommittee(seed, {1, 1, 1, 1, 100}, 1) == std::vector<size_t>({4}));
+    BOOST_CHECK(research::SampleCommittee(uint256(), std::vector<uint64_t>(8, 10), 6) ==
+                std::vector<size_t>({0, 2, 3, 4, 5, 6}));
+    // Excluding members is zeroing their weight.
+    BOOST_CHECK(research::SampleCommittee(uint256(), {10, 10, 0, 10, 10, 10, 10, 10}, 6) ==
+                std::vector<size_t>({0, 1, 3, 4, 6, 7}));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -480,6 +480,84 @@ def slash_script(att_a, sig_a, att_b, sig_b):
             + _push(att_b.encode()) + _push(bytes(sig_b)))
 
 
+#: The tag of the committee's draw.
+COMMITTEE_TAG = b"ApertureCommittee/v1"
+
+
+def _draw(seed, counter):
+    """One 64-bit draw of the committee's stream: BLAKE3(tag || seed || counter)."""
+    from blake3 import blake3
+    return int.from_bytes(blake3(COMMITTEE_TAG + bytes(seed) + struct.pack("<I", counter)).digest()[:8], "little")
+
+
+def sample_committee(seed, bonds, k):
+    """Draw `k` distinct indices, weighted by bond (src/research/attestation.cpp).
+
+    The slot method: an index's bond in whole units is its slot count, a slot
+    is drawn uniformly from the seed's stream, and a repeated owner is
+    redrawn. The result is sorted, so the committee is one set rather than one
+    sequence, and the two implementations (this one and the node's) have to
+    agree on it or two nodes would disagree about who the committee is.
+    """
+    chosen = []
+    eligible = []
+    total = 0
+    for i, bond in enumerate(bonds):
+        if bond == 0:
+            continue
+        eligible.append(i)
+        total += bond
+    if k >= len(eligible):
+        return eligible
+    taken = [False] * len(bonds)
+    counter = 0
+    max_draws = 64 * k + 64
+    draws = 0
+    while len(chosen) < k and draws < max_draws:
+        slot = _draw(seed, counter) % total
+        counter += 1
+        draws += 1
+        upto = 0
+        for i in eligible:
+            upto += bonds[i]
+            if slot < upto:
+                if not taken[i]:
+                    taken[i] = True
+                    chosen.append(i)
+                break
+    for i in eligible:
+        if len(chosen) >= k:
+            break
+        if not taken[i]:
+            taken[i] = True
+            chosen.append(i)
+    chosen.sort()
+    return chosen
+
+
+#: The tags of a dispute's marker and a resolution's.
+DISPUTE_TAG = b"APSD"
+RESOLUTION_TAG = b"APSR"
+
+
+def make_dispute_script(round_id, bond_vout):
+    """A dispute: `OP_RETURN "APSD" <round id u64> <bond vout u16>`."""
+    return (bytes([OP_RETURN]) + _push(DISPUTE_TAG)
+            + _push(struct.pack("<Q", int(round_id)))
+            + _push(struct.pack("<H", int(bond_vout))))
+
+
+def make_resolution_script(round_id, attestation, sigs=()):
+    """A resolution: `OP_RETURN "APSR" <round id u64> <attestation> <count> <sig>...`."""
+    out = (bytes([OP_RETURN]) + _push(RESOLUTION_TAG)
+           + _push(struct.pack("<Q", int(round_id)))
+           + _push(attestation.encode())
+           + _push(bytes([len(sigs)])))
+    for sig in sigs:
+        out += _push(bytes(sig))
+    return out
+
+
 def find_commits(output_scripts):
     """The round's commits in one transaction.
 

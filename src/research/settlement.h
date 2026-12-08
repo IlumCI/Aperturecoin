@@ -94,6 +94,9 @@ struct Resolution {
 CScript MakeResolutionScript(const Resolution& resolution);
 bool ParseResolutionScript(const CScript& script, Resolution& out);
 
+/** Whether the script is a resolution's marker, by its prefix alone. */
+bool IsResolutionScript(const CScript& script);
+
 /**
  * A round's commit: the plan's commitment, before the round runs.
  *

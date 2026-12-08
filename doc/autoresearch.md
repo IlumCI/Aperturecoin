@@ -357,9 +357,16 @@ That is the shared design fork, and it is the next piece. The pool is
 therefore **off on mainnet** (`nResearchBasisPoints = 0`) until the payout
 exists: a share nothing can spend is a burn of the issuance, not a pool.
 
-Also not built: a functional test of the dispute game (it needs a registry
-with enough evaluators to fill a 3x committee), the dispute's payout of its own
-bond beyond the slash, and the market's interface. The family's metric and
+- **the dispute game, end to end** (`feature_research_dispute.py`): eight
+  evaluators, a settlement of two drawn and one signing, the silent member's
+  diligence slash, a dispute with its own bond, and a re-sampled committee of
+  six - drawn with the dispute block's hash, without the first committee -
+  overturning the round with four signatures. The first committee's signer is
+  slashed and the disputer's bond survives. The SDK's `sample_committee` is
+  the draw the test signs against, and a C++ unit test pins it against the
+  node's.
+
+Also not built: the pool's payout, and the market's interface. The family's metric and
 margin are the same for every family in this first cut (bits per byte, lower
 is better, the default margin); giving each family its own is a parameter
 table, not a new mechanism.
