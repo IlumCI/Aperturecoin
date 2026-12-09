@@ -229,6 +229,15 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
                     !add_matrix(q + "up_proj", H, c.moe_intermediate_size) ||
                     !add_matrix(q + "down_proj", c.moe_intermediate_size, H)) return false;
             }
+            // The shared expert runs on every token beside the routed ones,
+            // and its gate (when there is one) weighs it per token.
+            if (c.shared_expert_intermediate_size > 0) {
+                const uint32_t SEF = c.shared_expert_intermediate_size;
+                if (c.shared_expert_gate && !add_matrix(p + "shared_gate", H, 1)) return false;
+                if (!add_matrix(p + "shared_expert.gate_proj", H, SEF) ||
+                    !add_matrix(p + "shared_expert.up_proj", H, SEF) ||
+                    !add_matrix(p + "shared_expert.down_proj", SEF, H)) return false;
+            }
         }
     }
     for (const char* name : {"embed.q", "embed.s", "norm", "rope.cos", "rope.sin"}) {
@@ -523,6 +532,23 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
                 if (chosen[t][j] == e) w = weight[t][j];
             for (size_t z = 0; z < H; ++z) out[t * H + z] += RDiv(dn[i * H + z] * w, ONE);
         }
+    }
+    if (c.shared_expert_intermediate_size > 0) {
+        // The shared expert: a dense MLP on every token, weighted per token by
+        // its gate when the checkpoint has one.
+        const size_t SEF = c.shared_expert_intermediate_size;
+        uint16_t sbase = static_cast<uint16_t>(op0 + 5 + 3 * E);
+        std::vector<int64_t> gate_weight(T, ONE);
+        if (c.shared_expert_gate) {
+            const Mat gs = linear(h, H, sbase++);
+            for (size_t t = 0; t < T; ++t) gate_weight[t] = Sigmoid(gs[t]);
+        }
+        Mat sg = linear(h, H, sbase + 0);
+        const Mat su = linear(h, H, sbase + 1);
+        for (size_t z = 0; z < sg.size(); ++z) sg[z] = RDiv(Silu(sg[z]) * su[z], ONE);
+        const Mat sd = linear(sg, SEF, sbase + 2);
+        for (size_t t = 0; t < T; ++t)
+            for (size_t z = 0; z < H; ++z) out[t * H + z] += RDiv(sd[t * H + z] * gate_weight[t], ONE);
     }
     for (size_t z = 0; z < x.size(); ++z) x[z] += out[z];
 }
@@ -901,6 +927,13 @@ struct LayerCache {
         std::vector<int64_t> g_m, u_m, dn_m;
     };
     std::vector<ExpertCache> moe_experts;
+
+    // The shared expert (one per layer), and its gate.
+    std::vector<int64_t> sh_g, sh_u, sh_gu, sh_dn;
+    std::vector<int8_t> sh_g_q, sh_u_q, sh_dn_q;
+    std::vector<int64_t> sh_g_m, sh_u_m, sh_dn_m;
+    std::vector<int64_t> sh_gate_score, sh_gate_m, sh_gate_weight;
+    std::vector<int8_t> sh_gate_q;
 };
 
 /** A gradient that has not been quantized yet. */
@@ -1055,6 +1088,25 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
                 for (size_t z = 0; z < H; ++z) mixed[t * H + z] += RDiv(ec.dn[i * H + z] * w, ONE);
             }
         }
+        if (cfg.shared_expert_intermediate_size > 0) {
+            const size_t SEF = cfg.shared_expert_intermediate_size;
+            uint16_t sbase = static_cast<uint16_t>(op0 + 5 + 3 * E);
+            c.sh_gate_weight.assign(T, ONE);
+            if (cfg.shared_expert_gate) {
+                Mat gs;
+                LinearFwd(c.h2.data(), T, H, 1, (*ctx.ops)[sbase], *(*ctx.scales)[sbase], c.sh_gate_q, c.sh_gate_m, gs, ctx.products);
+                c.sh_gate_score = gs;
+                for (size_t t = 0; t < T; ++t) c.sh_gate_weight[t] = Sigmoid(gs[t]);
+                ++sbase;
+            }
+            LinearFwd(c.h2.data(), T, H, SEF, (*ctx.ops)[sbase + 0], *(*ctx.scales)[sbase + 0], c.sh_g_q, c.sh_g_m, c.sh_g, ctx.products);
+            LinearFwd(c.h2.data(), T, H, SEF, (*ctx.ops)[sbase + 1], *(*ctx.scales)[sbase + 1], c.sh_u_q, c.sh_u_m, c.sh_u, ctx.products);
+            c.sh_gu.assign(T * SEF, 0);
+            for (size_t i = 0; i < T * SEF; ++i) c.sh_gu[i] = RDiv(Silu(c.sh_g[i]) * c.sh_u[i], ONE);
+            LinearFwd(c.sh_gu.data(), T, SEF, H, (*ctx.ops)[sbase + 2], *(*ctx.scales)[sbase + 2], c.sh_dn_q, c.sh_dn_m, c.sh_dn, ctx.products);
+            for (size_t t = 0; t < T; ++t)
+                for (size_t z = 0; z < H; ++z) mixed[t * H + z] += RDiv(c.sh_dn[t * H + z] * c.sh_gate_weight[t], ONE);
+        }
         x.assign(T * H, 0);
         for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + mixed[i];
         return;
@@ -1129,6 +1181,54 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
             for (size_t i = 0; i < n; ++i) {
                 const size_t t = ec.tokens[i];
                 for (size_t z = 0; z < H; ++z) dshared[t * H + z] += dha[i * H + z] + dhb[i * H + z];
+            }
+        }
+        if (cfg.shared_expert_intermediate_size > 0) {
+            // The shared expert's output was weighted per token, so its own
+            // gradient is the weight times the mixture's, and the weight's is
+            // the output dotted with it.
+            const size_t SEF = cfg.shared_expert_intermediate_size;
+            // The op order mirrors the forward's exactly: the gate first (if
+            // there is one), then the three projections.
+            uint16_t sbase = static_cast<uint16_t>(op0 + 5 + 3 * E);
+            const uint16_t gate_op = sbase;
+            if (cfg.shared_expert_gate) ++sbase;
+            Mat dsd(T * H);
+            std::vector<int64_t> d_gate(T, 0);
+            for (size_t t = 0; t < T; ++t) {
+                int64_t dot = 0;
+                for (size_t z = 0; z < H; ++z) {
+                    dsd[t * H + z] = RDiv(dx[t * H + z] * c.sh_gate_weight[t], ONE);
+                    dot += dx[t * H + z] * c.sh_dn[t * H + z];
+                }
+                d_gate[t] = RDiv(dot, ONE);
+            }
+            Mat dgu, ddown;
+            LinearBwd(dsd, c.sh_dn_m, c.sh_gu, (*ctx.ops)[sbase + 2], *(*ctx.scales)[sbase + 2], T, SEF, H, dgu, ddown);
+            raw.push_back(RawGrad{p + "shared_expert.down_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(SEF), ddown});
+            Mat dg(T * SEF), du(T * SEF);
+            for (size_t i = 0; i < T * SEF; ++i) {
+                dg[i] = SiluBwd(RDiv(dgu[i] * c.sh_u[i], ONE), c.sh_g[i]);
+                du[i] = RDiv(dgu[i] * Silu(c.sh_g[i]), ONE);
+            }
+            Mat dha, dhb, dgate, dup;
+            LinearBwd(dg, c.sh_g_m, c.h2, (*ctx.ops)[sbase + 0], *(*ctx.scales)[sbase + 0], T, H, SEF, dha, dgate);
+            LinearBwd(du, c.sh_u_m, c.h2, (*ctx.ops)[sbase + 1], *(*ctx.scales)[sbase + 1], T, H, SEF, dhb, dup);
+            raw.push_back(RawGrad{p + "shared_expert.gate_proj", static_cast<uint32_t>(SEF), static_cast<uint32_t>(H), dgate});
+            raw.push_back(RawGrad{p + "shared_expert.up_proj", static_cast<uint32_t>(SEF), static_cast<uint32_t>(H), dup});
+            for (size_t i = 0; i < T * H; ++i) dshared[i] += dha[i] + dhb[i];
+            if (cfg.shared_expert_gate) {
+                // sigmoid's derivative: gw * (1 - gw)
+                std::vector<int64_t> d_score(T, 0);
+                for (size_t t = 0; t < T; ++t) {
+                    const int64_t gw = c.sh_gate_weight[t];
+                    d_score[t] = RDiv(d_gate[t] * RDiv(gw * (ONE - gw), ONE), ONE);
+                }
+                Mat dh_gate, d_gate_w;
+                LinearBwd(d_score, c.sh_gate_m, c.h2, (*ctx.ops)[gate_op], *(*ctx.scales)[gate_op], T, H, 1,
+                          dh_gate, d_gate_w);
+                raw.push_back(RawGrad{p + "shared_gate", 1, static_cast<uint32_t>(H), d_gate_w});
+                for (size_t i = 0; i < T * H; ++i) dshared[i] += dh_gate[i];
             }
         }
         // The softmax's Jacobian over the chosen scores: the top-k choice is
@@ -1689,6 +1789,11 @@ std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed)
             weight(q + "up_proj", EF, H, QMAX, true);
             weight(q + "down_proj", H, EF, QMAX, true);
         }
+        // The shared expert, and its gate, in the profile's op order.
+        weight(p + "shared_gate", 1, H, QMAX, true);
+        weight(p + "shared_expert.gate_proj", EF, H, QMAX, true);
+        weight(p + "shared_expert.up_proj", EF, H, QMAX, true);
+        weight(p + "shared_expert.down_proj", H, EF, QMAX, true);
     }
     norm("norm", H);
     {
@@ -1718,7 +1823,10 @@ std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed)
     header += strprintf("\"moe_intermediate_size\":%u,\"num_attention_heads\":%u,\"num_experts\":%u,\"num_experts_per_tok\":%u,", EF, NH, E, K);
     header += strprintf("\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", L, KV);
     header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
-    header += strprintf("\"qmax\":%d,\"source\":\"tiny_moe_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
+    header += strprintf("\"qmax\":%d,", QMAX);
+    // The shared expert's keys sort between qmax and source.
+    header += strprintf("\"shared_expert_gate\":%u,\"shared_expert_intermediate_size\":%u,", 1, EF);
+    header += strprintf("\"source\":\"tiny_moe_model(seed=%u)\",\"tokenizer\":\"bytes\",", seed);
     header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), V);
     uint64_t off = 0;
     for (size_t k = 0; k < tensors.size(); ++k) {

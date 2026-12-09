@@ -197,8 +197,8 @@ int main()
                              std::begin(GOLDEN_LOGITS), std::end(GOLDEN_LOGITS)),
                          "the decoder");
     const std::vector<std::pair<const char*, const char*>> moe_goldens{
-        {"", "7cbee31677d4a1eb46b0e43019273317736295a2adf53cf020b9f1908c756fe2"},
-        {"ApertureCoin", "959f98ef140405215167f3a506174c2bd87168d084e17a24e0a4b382949e2dc1"},
+        {"", "642fb2045f97205f2d4f117a5dec7533e3c50a4c29c60e42144d67a0524e301a"},
+        {"ApertureCoin", "389b706eedde09ae4a6ec0c41e4b87bdb6a033b27d271177a734a3d2ec911c27"},
     };
     ok = CheckModel(intmodel::BuildTinyMoEModel(1), moe_goldens, "the mixture of experts") && ok;
 

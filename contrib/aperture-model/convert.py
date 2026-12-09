@@ -175,12 +175,9 @@ def convert(src, out, max_positions=None, experts=None):
     if max_positions is None:
         max_positions = config.get("max_position_embeddings", 4096)
     # A mixture of experts: the routed experts replace the dense MLP, and the
-    # shared experts (which Qwen-style models carry beside them) have no place
-    # in the profile - refusing them is honest, folding them in would change
-    # the model.
+    # shared expert (which Qwen-style models carry beside them) is a dense MLP
+    # on every token, with an optional per-token gate.
     moe = any(".mlp.experts." in name for name in tensors)
-    if moe and any("shared_expert" in name for name in tensors):
-        raise SystemExit("this checkpoint has shared experts, which the profile does not have")
     EF = 0
     if moe:
         EF = config.get("moe_intermediate_size", FF)
@@ -231,6 +228,13 @@ def convert(src, out, max_positions=None, experts=None):
         for j, e in enumerate(keep):
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 matrix(q + "experts.%d.%s" % (j, proj), get(p + "mlp.experts.%d.%s.weight" % (e, proj)))
+        # The shared expert, and its gate: both are optional, and both are
+        # dense work on every token.
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            if p + "mlp.shared_expert.%s.weight" % proj in tensors:
+                matrix(q + "shared_expert." + proj, tensors[p + "mlp.shared_expert.%s.weight" % proj])
+        if p + "mlp.shared_expert_gate.weight" in tensors:
+            matrix(q + "shared_gate", tensors[p + "mlp.shared_expert_gate.weight"])
     norm("norm", get("model.norm.weight"))
     # The head is named differently from the layers: the profile reads
     # lm_head.weight and lm_head.scale (intmodel.cpp, Init).
@@ -263,6 +267,9 @@ def convert(src, out, max_positions=None, experts=None):
         apm_config["num_experts"] = int(len(select_experts(get("model.layers.0.mlp.gate.weight"), experts)))
         apm_config["num_experts_per_tok"] = int(config.get("num_experts_per_tok", 1))
         apm_config["moe_intermediate_size"] = int(EF)
+        if "model.layers.0.mlp.shared_expert.gate_proj.weight" in tensors:
+            apm_config["shared_expert_intermediate_size"] = int(tensors["model.layers.0.mlp.shared_expert.gate_proj.weight"].shape[0])
+            apm_config["shared_expert_gate"] = 1 if "model.layers.0.mlp.shared_expert_gate.weight" in tensors else 0
     root, mid = apm.write(out, apm_config, out_tensors)
     print("weights root %s" % root)
     print("model id     %s" % mid)

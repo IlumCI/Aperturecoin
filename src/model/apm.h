@@ -30,6 +30,8 @@ struct Config {
         num_key_value_heads{0}, head_dim{0}, vocab_size{0}, max_positions{0}, eos_token_id{0};
     /** The mixture of experts: how many, how many a token uses, and their width. */
     uint32_t num_experts{0}, num_experts_per_tok{0}, moe_intermediate_size{0};
+    /** The shared expert's width (0 for none), and whether it has a gate. */
+    uint32_t shared_expert_intermediate_size{0}, shared_expert_gate{0};
     int qmax{0};
 };
 

@@ -112,6 +112,10 @@ def tiny_moe_model(out_path, seed=1):
             weight(q + "gate_proj", EF, H, I.QMAX)
             weight(q + "up_proj", EF, H, I.QMAX)
             weight(q + "down_proj", H, EF, I.QMAX)
+        weight(p + "shared_gate", 1, H, I.QMAX)
+        weight(p + "shared_expert.gate_proj", EF, H, I.QMAX)
+        weight(p + "shared_expert.up_proj", EF, H, I.QMAX)
+        weight(p + "shared_expert.down_proj", H, EF, I.QMAX)
     norm("norm", H)
     q = np.frombuffer(xof.read(V * H), dtype=np.uint8).astype(np.int64)
     q = (q % (2 * I.QMAX + 1) - I.QMAX).astype(np.int8).reshape(V, H)
@@ -133,6 +137,7 @@ def tiny_moe_model(out_path, seed=1):
         "intermediate_size": 0, "max_positions": MAXPOS, "moe_intermediate_size": EF,
         "num_attention_heads": NH, "num_experts": E, "num_experts_per_tok": K,
         "num_hidden_layers": L, "num_key_value_heads": KV, "pooling": "decoder",
+        "shared_expert_gate": 1, "shared_expert_intermediate_size": EF,
         "profile": "aperture-int-v1", "qmax": I.QMAX, "source": f"tiny_moe_model(seed={seed})",
         "tokenizer": "bytes", "tokenizer_blake3": apm.blake3_hex(b"bytes"), "vocab_size": V,
     }
@@ -293,6 +298,16 @@ class IntModel:
             for i, t in enumerate(tokens):
                 w = next(weights[t][j] for j in range(K) if chosen[t][j] == e)
                 out[t] += I.rdiv(dn[i] * w, I.ONE)
+        if c.get("shared_expert_intermediate_size", 0) > 0:
+            gw = np.ones(T, dtype=np.int64)
+            if c.get("shared_expert_gate", 0):
+                gs = self.linear(h, p + "shared_gate")[:, 0]
+                gw = np.array([I.sigmoid(int(v)) for v in gs], dtype=np.int64)
+            sg = self.linear(h, p + "shared_expert.gate_proj")
+            su = self.linear(h, p + "shared_expert.up_proj")
+            sgu = I.rdiv(I.silu(sg) * su, I.ONE)
+            sd = self.linear(sgu, p + "shared_expert.down_proj")
+            out += I.rdiv(sd * gw[:, None], I.ONE)
         return out
 
     def logits(self, ids):
@@ -466,7 +481,21 @@ class IntModel:
                 for i, t in enumerate(tokens):
                     w = next(weights[t][j] for j in range(K) if chosen[t][j] == e)
                     mixed[t] += I.rdiv(dn[i] * w, I.ONE)
-            cache["moe"] = (h2, router, r_q, r_m, chosen, weights, experts)
+            shared = None
+            if c.get("shared_expert_intermediate_size", 0) > 0:
+                gw = np.ones(T, dtype=np.int64)
+                gs = np.zeros(T, dtype=np.int64)
+                if c.get("shared_expert_gate", 0):
+                    gs, gs_q, gs_m = self._lin(h2, p + "shared_gate")
+                    gs = gs[:, 0]
+                    gw = np.array([I.sigmoid(int(v)) for v in gs], dtype=np.int64)
+                sg, sg_q, sg_m = self._lin(h2, p + "shared_expert.gate_proj")
+                su, su_q, su_m = self._lin(h2, p + "shared_expert.up_proj")
+                sgu = I.rdiv(I.silu(sg) * su, I.ONE)
+                sd, sd_q, sd_m = self._lin(sgu, p + "shared_expert.down_proj")
+                shared = (gs, gs_q, gs_m, gw, sg, sg_q, sg_m, su, su_q, su_m, sgu, sd_q, sd_m, sd)
+                mixed += I.rdiv(sd * gw[:, None], I.ONE)
+            cache["moe"] = (h2, router, r_q, r_m, chosen, weights, experts, shared)
             return x1 + mixed, cache
         g, g_q, g_m = self._lin(h2, p + "gate_proj")
         u, u_q, u_m = self._lin(h2, p + "up_proj")
@@ -488,7 +517,7 @@ class IntModel:
         # --- the feed-forward part
         x1, h2_rms = cache["post_norm"]
         if "moe" in cache:
-            h2, router, r_q, r_m, chosen, weights, experts = cache["moe"]
+            h2, router, r_q, r_m, chosen, weights, experts, shared = cache["moe"]
             E, K = c["num_experts"], c["num_experts_per_tok"]
             dlogits = np.zeros_like(router)
             dshared = np.zeros_like(x1)
@@ -512,6 +541,24 @@ class IntModel:
                 grads[p + f"experts.{e}.up_proj"] = dup
                 for i, t in enumerate(tokens):
                     dshared[t] += dha[i] + dhb[i]
+            if shared is not None:
+                gs, gs_q, gs_m, gw, sg, sg_q, sg_m, su, su_q, su_m, sgu, sd_q, sd_m, sd = shared
+                dsd = I.rdiv(dx * gw[:, None], I.ONE)
+                d_gate = I.rdiv(np.sum(dx * sd, axis=1), I.ONE)
+                dgu, ddown = I.weight_matmul_bwd(dsd, sd_q, sd_m, sgu, *self.W(p + "shared_expert.down_proj"))
+                grads[p + "shared_expert.down_proj"] = ddown
+                dg = I.silu_bwd(I.rdiv(dgu * su, I.ONE), sg)
+                du = I.rdiv(dgu * I.silu(sg), I.ONE)
+                dha, dgate = I.weight_matmul_bwd(dg, sg_q, sg_m, h2, *self.W(p + "shared_expert.gate_proj"))
+                dhb, dup = I.weight_matmul_bwd(du, su_q, su_m, h2, *self.W(p + "shared_expert.up_proj"))
+                grads[p + "shared_expert.gate_proj"] = dgate
+                grads[p + "shared_expert.up_proj"] = dup
+                dshared += dha + dhb
+                if c.get("shared_expert_gate", 0):
+                    d_score = I.rdiv(d_gate * I.rdiv(gw * (I.ONE - gw), I.ONE), I.ONE)
+                    dh_gate, d_gate_w = I.weight_matmul_bwd(d_score[:, None], gs_q, gs_m, h2, *self.W(p + "shared_gate"))
+                    grads[p + "shared_gate"] = d_gate_w
+                    dshared += dh_gate
             # The softmax's Jacobian over the chosen scores; the top-k choice is
             # treated as constant (a straight-through estimator).
             for t in range(T):

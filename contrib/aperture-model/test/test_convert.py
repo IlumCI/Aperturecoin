@@ -160,6 +160,9 @@ class ConvertTest(unittest.TestCase):
             for e in range(config["num_experts"]):
                 for proj in ("gate_proj", "up_proj", "down_proj"):
                     hf[q + "mlp.experts.%d.%s.weight" % (e, proj)] = deq(p + "experts.%d.%s" % (e, proj))
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                hf[q + "mlp.shared_expert.%s.weight" % proj] = deq(p + "shared_expert." + proj)
+            hf[q + "mlp.shared_expert_gate.weight"] = deq(p + "shared_gate")
         src = os.path.join(d, "hf_moe")
         os.makedirs(src, exist_ok=True)
         write_safetensors(os.path.join(src, "model.safetensors"), hf)
@@ -174,6 +177,7 @@ class ConvertTest(unittest.TestCase):
                 "moe_intermediate_size": config["moe_intermediate_size"],
                 "num_experts": config["num_experts"],
                 "num_experts_per_tok": config["num_experts_per_tok"],
+                "shared_expert_intermediate_size": config["shared_expert_intermediate_size"],
                 "vocab_size": config["vocab_size"],
                 "max_position_embeddings": config["max_positions"],
                 "rope_theta": 1e6,
@@ -197,23 +201,6 @@ class ConvertTest(unittest.TestCase):
         c = IntModel(pruned)
         self.assertEqual(c.c["num_experts"], 2)
         self.assertGreater(len(c.logits([1, 2, 3])), 0)
-
-    def test_shared_experts_are_refused(self):
-        # The profile has routed experts only: a checkpoint with shared experts
-        # is a different architecture, and folding them in would change the model.
-        d = os.path.join(self.dir.name, "shared")
-        os.makedirs(d, exist_ok=True)
-        write_safetensors(os.path.join(d, "model.safetensors"), {
-            "model.layers.0.mlp.experts.0.gate_proj.weight": np.zeros((4, 4), dtype=np.float32),
-            "model.layers.0.mlp.shared_expert.gate_proj.weight": np.zeros((4, 4), dtype=np.float32),
-        })
-        with open(os.path.join(d, "config.json"), "w") as f:
-            json.dump({"hidden_size": 256, "num_hidden_layers": 1, "num_attention_heads": 1,
-                       "intermediate_size": 256, "vocab_size": 256}, f)
-        with self.assertRaises(SystemExit) as raised:
-            convert(d, os.path.join(d, "out.apm"))
-        self.assertIn("shared experts", str(raised.exception))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,8 +132,13 @@ the layer's tensors are a router (`layers.N.router`) and three per expert
   one row at a time. That matters for the proof of work, whose tickets are
   r-row tiles.
 - **The op layout** is four attention matmuls, the router, then three per
-  expert, in expert order (`IntModel::LayerOpBase`), and it is the same on the
-  node and in the miner.
+  expert, in expert order, then the shared expert's gate and its three
+  projections (`IntModel::LayerOpBase` and `OpsPerLayer`), and it is the same
+  on the node and in the miner.
+- **The shared expert** is a dense MLP that runs on every token beside the
+  routed ones, with an optional per-token gate (`shared_expert_gate`) that
+  weighs it: `x += sigmoid(gate·h) * shared(h)`. Qwen-style mixtures carry one,
+  so the profile has one.
 
 The backward pass treats the top-k choice as constant - a straight-through
 estimator: the router's gradient is the softmax's Jacobian over the chosen

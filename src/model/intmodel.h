@@ -115,7 +115,16 @@ public:
      */
     static uint16_t LayerOpBase(const apm::Config& c, uint32_t l)
     {
-        return static_cast<uint16_t>(l * (c.num_experts > 1 ? (5 + 3 * c.num_experts) : 7));
+        return static_cast<uint16_t>(l * OpsPerLayer(c));
+    }
+
+    /** The weight matmuls of one layer, in the order Init registers them. */
+    static uint32_t OpsPerLayer(const apm::Config& c)
+    {
+        if (c.num_experts <= 1) return 7;
+        uint32_t n = 5 + 3 * c.num_experts;
+        if (c.shared_expert_intermediate_size > 0) n += c.shared_expert_gate ? 4 : 3;
+        return n;
     }
 
     /** The forward pass as single steps. x is T x hidden_size, Q16. */
