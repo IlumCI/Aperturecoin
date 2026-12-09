@@ -5,6 +5,7 @@
 #ifndef BITCOIN_MODEL_OPTIM_H
 #define BITCOIN_MODEL_OPTIM_H
 
+#include <cstddef>
 #include <stdint.h>
 
 #include <vector>
