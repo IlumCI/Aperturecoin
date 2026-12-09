@@ -112,23 +112,53 @@ def generate(model, ids, max_new, temperature=0, top_k=0, rng=None):
     return out
 
 
+def http_chat(url, model, prompt, max_new, temperature, api_key=None):
+    """The teacher's continuation from an OpenAI-compatible endpoint.
+
+    The teacher does not have to be in the chain's profile - only its text
+    does - and a served model (llama.cpp, vLLM, the Felixitas gateway) is
+    reachable this way. The decoding parameters are the caller's, and the
+    corpus is committed by hash rather than regenerated, so the server's own
+    non-determinism is not a consensus concern.
+    """
+    import urllib.request
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_new, "temperature": temperature / 65536 if temperature else 0}
+    request = urllib.request.Request(url.rstrip("/") + "/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    if api_key:
+        request.add_header("Authorization", "Bearer " + api_key)
+    with urllib.request.urlopen(request, timeout=600) as response:
+        answer = json.loads(response.read())
+    return answer["choices"][0]["message"]["content"]
+
+
 def cmd_corpus(args):
-    model = IntModel(args.teacher)
     prompts = read_prompts(args.prompts)
     if not prompts:
         sys.exit("the prompt file has no prompts")
-    rng = np.random.default_rng(args.seed)
     sequences = []
-    for prompt in prompts:
-        ids = list(prompt.encode())
-        if len(ids) >= model.c["max_positions"]:
-            print("skipping a prompt of %d tokens: it does not fit" % len(ids), file=sys.stderr)
-            continue
-        cont = generate(model, ids, args.max_new, args.temperature, args.top_k, rng)
-        seq = ids + cont
-        if len(seq) < 2:
-            continue
-        sequences.append(seq)
+    if args.teacher_url:
+        # A served teacher: it only has to produce text, so it may be any
+        # model behind an OpenAI-compatible endpoint.
+        for prompt in prompts:
+            text = http_chat(args.teacher_url, args.teacher_model, prompt, args.max_new, args.temperature, args.api_key)
+            seq = list(prompt.encode()) + list(text.encode())
+            if len(seq) >= 2:
+                sequences.append(seq)
+    else:
+        model = IntModel(args.teacher)
+        rng = np.random.default_rng(args.seed)
+        for prompt in prompts:
+            ids = list(prompt.encode())
+            if len(ids) >= model.c["max_positions"]:
+                print("skipping a prompt of %d tokens: it does not fit" % len(ids), file=sys.stderr)
+                continue
+            cont = generate(model, ids, args.max_new, args.temperature, args.top_k, rng)
+            seq = ids + cont
+            if len(seq) < 2:
+                continue
+            sequences.append(seq)
     if not sequences:
         sys.exit("no prompt produced a trainable sequence")
     root = roundmod.corpus_root(sequences)
@@ -323,7 +353,11 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("corpus", help="the teacher's outputs on the prompts, as a committed corpus")
-    c.add_argument("--teacher", required=True, help="the teacher model (.apm)")
+    c.add_argument("--teacher", default="", help="the teacher model (.apm)")
+    c.add_argument("--teacher-url", default="",
+                   help="an OpenAI-compatible endpoint instead (e.g. http://127.0.0.1:8090/v1 for the Felixitas gateway)")
+    c.add_argument("--teacher-model", default="felixitas", help="the served model's name")
+    c.add_argument("--api-key", default="", help="the endpoint's bearer token, if it wants one")
     c.add_argument("--prompts", required=True, help="one prompt per line")
     c.add_argument("--out", required=True, help="the corpus file, in its canonical encoding")
     c.add_argument("--max-new", type=int, default=32, help="the most tokens to generate per prompt")

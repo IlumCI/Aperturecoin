@@ -107,6 +107,47 @@ class DistillTest(unittest.TestCase):
         # And the printed root is the root of what was written.
         self.assertIn(R.corpus_root(seqs).hex(), a)
 
+    def test_a_served_teacher(self):
+        """The corpus from an OpenAI-compatible endpoint, not an .apm model."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.path, body["model"], body["messages"][0]["content"]))
+                text = "ls -la\n" + body["messages"][0]["content"][:4]
+                answer = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            out = os.path.join(self.dir.name, "served.bin")
+            run("corpus", "--teacher-url", "http://127.0.0.1:%d/v1" % server.server_address[1],
+                "--teacher-model", "felixitas", "--prompts", self.prompts, "--out", out, "--max-new", "8")
+            self.assertIn("/v1/chat/completions", seen[0][0])
+            self.assertEqual(seen[0][1], "felixitas")
+            with open(out, "rb") as f:
+                seqs = R.corpus_decode(f.read())
+            # Each sequence is its prompt followed by the teacher's text.
+            self.assertEqual(seqs[0][:len(b"The chain trains")], list(b"The chain trains"))
+            self.assertGreater(len(seqs[0]), len(b"The chain trains"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_sampled_is_seeded(self):
         runs = []
         for name in ("a", "b"):
