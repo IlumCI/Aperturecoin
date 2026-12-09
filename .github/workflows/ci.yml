@@ -47,19 +47,22 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
-      - name: Install dependencies
+      # The Pi is Debian 12: building here (Ubuntu 24.04) gives a binary that
+      # wants Boost 1.83 and glibc 2.39, which the Pi does not have. So the
+      # build runs in a Debian 12 container of the same architecture, and its
+      # libraries are the Pi's.
+      - name: Build in a Debian 12 container
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libtool autotools-dev automake pkg-config bsdmainutils \
-            python3 libevent-dev libboost-dev libboost-system-dev libboost-filesystem-dev \
-            libboost-test-dev libboost-thread-dev libdb5.3++-dev libsqlite3-dev libfmt-dev libssl-dev
-      - name: Configure
-        run: |
-          ./autogen.sh
-          ./configure --without-gui --with-incompatible-bdb --disable-bench --without-miniupnpc --without-natpmp
-      - name: Build
-        run: make -j4
+          docker run --rm -v "$PWD:/src" -w /src debian:bookworm bash -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential libtool autotools-dev automake pkg-config bsdmainutils \
+              libevent-dev libboost-dev libboost-system-dev libboost-filesystem-dev \
+              libboost-test-dev libboost-thread-dev libdb5.3++-dev libsqlite3-dev libfmt-dev libssl-dev
+            ./autogen.sh
+            ./configure --without-gui --with-incompatible-bdb --disable-bench --without-miniupnpc --without-natpmp
+            make -j4
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: apertured-linux-arm64
