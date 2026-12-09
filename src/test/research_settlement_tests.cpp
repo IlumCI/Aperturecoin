@@ -47,6 +47,8 @@ research::Attestation Example()
 
 const char* const MEMBER_KEY = "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f";
 const char* const MEMBER_SIG = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b";
+    const char* const SIG_A = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b";
+    const char* const SIG_B = "f95746454e7f03e4ff7518367a2a15ca18bffb0b17b8979b176b000f4ad5f86ce787c262760111ca9042aafc84b27772096e8795784722916de1dd302eebc4df";
 
 research::MemberKey Key()
 {
@@ -270,8 +272,6 @@ BOOST_AUTO_TEST_CASE(the_equivocation_is_proven)
 {
     // Two attestations for round 7 that differ only in the score, each signed
     // by the first member (the Python reference makes the signatures).
-    const char* const SIG_A = "74521270ee5d288bda6dd55fd3ebbbe86d02b0a1254c6c427a2d508cf8c93f34d3525bd165516d58f781c5c299850a08e9a1313d34b01df42887e9906972cc9b";
-    const char* const SIG_B = "f95746454e7f03e4ff7518367a2a15ca18bffb0b17b8979b176b000f4ad5f86ce787c262760111ca9042aafc84b27772096e8795784722916de1dd302eebc4df";
     research::SlashEvidence evidence;
     evidence.a = Example();
     evidence.b = Example();
@@ -305,6 +305,59 @@ BOOST_AUTO_TEST_CASE(the_equivocation_is_proven)
     forged.sig_b[0] ^= 1;
     BOOST_CHECK(!research::CheckEquivocation(Key(), forged, why));
     BOOST_CHECK_EQUAL(why, "the second signature is not the member's");
+}
+
+BOOST_AUTO_TEST_CASE(the_bond_s_spend_is_the_rule)
+{
+    using research::BondSpend;
+    research::Entry entry;
+    entry.evaluator.key = Key();
+    entry.evaluator.owner = std::vector<unsigned char>{0x51}; // OP_TRUE, a stand-in for a payout script
+    entry.bond = COutPoint{uint256S("0x0000000000000000000000000000000000000000000000000000000000000001"), 0};
+    entry.height = 100;
+    entry.bond_value = 100000;
+    const int vesting = 10;
+    std::string why;
+
+    // CTransaction's outputs are immutable, so a spend is built mutable first.
+    auto make = [](const std::vector<std::pair<CAmount, CScript>>& outs) {
+        CMutableTransaction m;
+        for (const auto& [value, script] : outs) m.vout.emplace_back(value, script);
+        return CTransaction(m);
+    };
+
+    // An unbond after vesting, paid back to the owner.
+    const CTransaction unbond = make({{99000, CScript() << OP_TRUE}});
+    BOOST_CHECK(research::CheckBondSpend(unbond, entry, 110, vesting, why) == BondSpend::UNBOND);
+    // Before vesting, no.
+    BOOST_CHECK(research::CheckBondSpend(unbond, entry, 109, vesting, why) == BondSpend::INVALID);
+    BOOST_CHECK_EQUAL(why, "the bond has not vested");
+    // Paying someone else, no.
+    const CTransaction other = make({{99000, CScript() << OP_FALSE}});
+    BOOST_CHECK(research::CheckBondSpend(other, entry, 110, vesting, why) == BondSpend::INVALID);
+    BOOST_CHECK_EQUAL(why, "the bond is not paid back to its owner");
+    // The fee cap is real: one satoshi past it is refused.
+    const CTransaction cheap = make({{100000 - research::BOND_FEE_CAP - 1, CScript() << OP_TRUE}});
+    BOOST_CHECK(research::CheckBondSpend(cheap, entry, 110, vesting, why) == BondSpend::INVALID);
+
+    // A slash with valid evidence, burning half the bond.
+    research::SlashEvidence evidence;
+    evidence.a = Example();
+    evidence.b = Example();
+    evidence.b.score_q16 += 1;
+    evidence.sig_a = ParseHex(SIG_A);
+    evidence.sig_b = ParseHex(SIG_B);
+    const CTransaction slash = make({{50000, research::MakeSlashScript(evidence)}});
+    BOOST_CHECK(research::CheckBondSpend(slash, entry, 105, vesting, why) == BondSpend::SLASH);
+    // Burning less than half is not a slash.
+    const CTransaction weak = make({{49999, research::MakeSlashScript(evidence)}});
+    BOOST_CHECK(research::CheckBondSpend(weak, entry, 105, vesting, why) == BondSpend::INVALID);
+    BOOST_CHECK_EQUAL(why, "a slash has to burn at least half the bond");
+    // And forged evidence is refused.
+    research::SlashEvidence forged = evidence;
+    forged.sig_b[0] ^= 1;
+    const CTransaction bad = make({{50000, research::MakeSlashScript(forged)}});
+    BOOST_CHECK(research::CheckBondSpend(bad, entry, 105, vesting, why) == BondSpend::INVALID);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

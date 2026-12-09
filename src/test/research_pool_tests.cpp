@@ -48,19 +48,31 @@ BOOST_AUTO_TEST_CASE(the_budget_is_the_minimum_of_two)
     Consensus::Params params = Params().GetConsensus();
     params.nResearchBasisPoints = 1000;
 
-    // Early on the accrual term binds: the balance is large relative to the
-    // last epoch, so an epoch may spend at most twice what it just accrued.
-    const int height = EPOCH_BLOCKS * 2;
-    const CAmount previous = AccruedTo(height, params) - AccruedTo(height - EPOCH_BLOCKS, params);
-    BOOST_CHECK_EQUAL(EpochBudget(height, params, 0), std::min<CAmount>(PoolBalance(height, params, 0) * 2000 / 10000, previous * 2));
+    // The accrual, summed block by block - an independent implementation of
+    // the pool's closed form, so the two have to agree.
+    auto accrued = [&](int h) {
+        CAmount total = 0;
+        for (int k = 1; k <= h; ++k) total += ResearchShare(GetBlockSubsidy(k, params), params.nResearchBasisPoints);
+        return total;
+    };
 
-    // Once a lot has been paid out, the balance term binds.
-    const CAmount almost_all = AccruedTo(height, params) * 99 / 100;
-    BOOST_CHECK_EQUAL(EpochBudget(height, params, almost_all),
-                      std::min<CAmount>(PoolBalance(height, params, almost_all) * 2000 / 10000, previous * 2));
+    // At 50,000 blocks the accrual term binds: the balance is more than ten
+    // epochs' worth, so the cap that matters is twice the last epoch. A test
+    // that only looked at an early height would pass with the min removed.
+    const int height = 50000;
+    const CAmount balance_term = accrued(height) * 2000 / 10000;
+    const CAmount accrual_term = 2 * (accrued(height) - accrued(height - EPOCH_BLOCKS));
+    BOOST_CHECK(accrual_term < balance_term);
+    BOOST_CHECK_EQUAL(EpochBudget(height, params, 0), accrual_term);
+
+    // Once a lot has been paid out, the balance term binds instead.
+    const CAmount almost_all = accrued(height) - 1000 * COIN;
+    const CAmount expected_balance = (accrued(height) - almost_all) * 2000 / 10000;
+    BOOST_CHECK(expected_balance < accrual_term);
+    BOOST_CHECK_EQUAL(EpochBudget(height, params, almost_all), expected_balance);
 
     // Nothing left, nothing to spend.
-    BOOST_CHECK_EQUAL(EpochBudget(height, params, AccruedTo(height, params)), 0);
+    BOOST_CHECK_EQUAL(EpochBudget(height, params, accrued(height)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(the_relative_improvement)
