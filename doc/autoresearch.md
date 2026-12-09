@@ -366,7 +366,13 @@ exists: a share nothing can spend is a burn of the issuance, not a pool.
   the draw the test signs against, and a C++ unit test pins it against the
   node's.
 
-Also not built: the pool's payout, and the market's interface. The family's metric and
+- **the family rules are chain parameters**: each family's margin, pool
+  weight, reference improvement and metric direction. A settlement for a
+  family the chain does not name is invalid, so a family is a rule the chain
+  carries rather than a number a submitter picks.
+
+Also not built: the market's interface beyond the SDK and the CLI, and the
+dispute's own bond payout beyond the slash. The family's metric and
 margin are the same for every family in this first cut (bits per byte, lower
 is better, the default margin); giving each family its own is a parameter
 table, not a new mechanism.

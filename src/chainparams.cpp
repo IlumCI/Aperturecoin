@@ -116,6 +116,12 @@ public:
         consensus.powV3Beta1Q16 = 58982;
         consensus.powV3Beta2Q16 = 58982;
         consensus.powV3EpsQ16 = 1;
+        // The research families the chain carries (doc/research-market.md):
+        // M1, training the student, scored in bits per byte; M2, compression,
+        // also bits per byte; M3, the flagship's task score, higher is better.
+        consensus.researchFamilies[0] = {3277, 4000, 1 << 16, true};
+        consensus.researchFamilies[1] = {3277, 3000, 1 << 16, true};
+        consensus.researchFamilies[2] = {3277, 3000, 1 << 16, false};
         consensus.nRuleChangeActivationThreshold = 9072; // 90% of 10080
         consensus.nMinerConfirmationWindow = 10080; // nPowTargetTimespan / nPowTargetSpacing
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -230,6 +236,9 @@ public:
         consensus.powV3Beta1Q16 = 58982;
         consensus.powV3Beta2Q16 = 58982;
         consensus.powV3EpsQ16 = 1;
+        consensus.researchFamilies[0] = {3277, 4000, 1 << 16, true};
+        consensus.researchFamilies[1] = {3277, 3000, 1 << 16, true};
+        consensus.researchFamilies[2] = {3277, 3000, 1 << 16, false};
         consensus.nRuleChangeActivationThreshold = 1512; // 75% for testchains
         consensus.nMinerConfirmationWindow = 2016;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -331,6 +340,8 @@ public:
         consensus.powV3Beta1Q16 = 58982;
         consensus.powV3Beta2Q16 = 58982;
         consensus.powV3EpsQ16 = 1;
+        // Regtest carries M1 only; see -powv3committee and the family table.
+        consensus.researchFamilies[0] = {3277, 10000, 1 << 16, true};
         consensus.nRuleChangeActivationThreshold = 108; // 75% for testchains
         consensus.nMinerConfirmationWindow = 144; // Faster than normal for regtest (144 instead of 2016)
 

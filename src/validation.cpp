@@ -2148,15 +2148,22 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         // The registry is only touched when there is something to pay: a chain
         // without settlements (a unit test's, a young chain's) does not need it.
         if (!found.empty()) {
-            research::PayoutRules rules;
-            rules.family_weight_bps = chainparams.GetConsensus().nFamilyWeightBps;
-            rules.delta_ref_q16 = chainparams.GetConsensus().nDeltaRefQ16;
-            rules.committee_bps = research::COMMITTEE_SHARE_BPS;
             const research::Registry registry = GetResearchRegistry(pindex->pprev);
             std::string why;
             for (const research::Settlement& settlement : found) {
+                // The family is the chain's rule, not the submitter's choice.
+                const auto family = chainparams.GetConsensus().researchFamilies.find(settlement.family);
+                if (family == chainparams.GetConsensus().researchFamilies.end()) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-family", "the settlement names an unknown research family");
+                }
+                research::PayoutRules rules;
+                rules.family_weight_bps = family->second.weight_bps;
+                rules.delta_ref_q16 = family->second.delta_ref_q16;
+                rules.committee_bps = research::COMMITTEE_SHARE_BPS;
+                rules.metric = family->second.lower_is_better ? research::Metric::LOWER_IS_BETTER
+                                                              : research::Metric::HIGHER_IS_BETTER;
                 const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
-                                                                     rules.metric, research::DEFAULT_MARGIN_Q16);
+                                                                     rules.metric, family->second.margin_q16);
                 const CAmount budget = research::EpochBudget(pindex->nHeight, chainparams.GetConsensus(),
                                                              registry.Paid() + paid_from_pool);
                 research::Payout payout;
@@ -2190,14 +2197,18 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             for (const auto& [outpoint, entry] : snapshot_registry.Evaluators()) snapshot.evaluators.push_back(entry);
             snapshot.height = snapshot_height;
             snapshot.vesting_blocks = chainparams.GetConsensus().nEvaluatorVesting;
-            const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
-                                                                  research::Metric::LOWER_IS_BETTER,
-                                                                  research::DEFAULT_MARGIN_Q16);
+            const auto family = chainparams.GetConsensus().researchFamilies.find(settlement.family);
+            if (family == chainparams.GetConsensus().researchFamilies.end()) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-family", "the settlement names an unknown research family");
+            }
+            const research::Metric metric = family->second.lower_is_better ? research::Metric::LOWER_IS_BETTER
+                                                                           : research::Metric::HIGHER_IS_BETTER;
+            const research::Record record = research::BestRecord(registry.Settlements(settlement.family), metric,
+                                                                  family->second.margin_q16);
             std::vector<research::MemberKey> absent;
             if (!research::CheckSettlement(settlement, snapshot, chainparams.GetConsensus().nCommitteeSize,
                                            chainparams.GetConsensus().nCommitteeThreshold, record,
-                                           research::Metric::LOWER_IS_BETTER, research::DEFAULT_MARGIN_Q16, why,
-                                           &absent)) {
+                                           metric, family->second.margin_q16, why, &absent)) {
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
             }
             for (const auto& [script, amount] : payout.outputs) {

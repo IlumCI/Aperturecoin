@@ -233,10 +233,6 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     }
     if (has_settlement) {
         const research::Registry registry = GetResearchRegistry(::ChainActive().Tip());
-        research::PayoutRules rules;
-        rules.family_weight_bps = chainparams.GetConsensus().nFamilyWeightBps;
-        rules.delta_ref_q16 = chainparams.GetConsensus().nDeltaRefQ16;
-        rules.committee_bps = research::COMMITTEE_SHARE_BPS;
         CAmount paid = 0;
         for (const auto& tx : pblock->vtx) {
             // vtx[0] is the coinbase's placeholder until it is built below.
@@ -244,8 +240,16 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             for (const CTxOut& out : tx->vout) {
                 research::Settlement settlement;
                 if (!research::ParseSettlementScript(out.scriptPubKey, settlement)) continue;
+                const auto family = chainparams.GetConsensus().researchFamilies.find(settlement.family);
+                if (family == chainparams.GetConsensus().researchFamilies.end()) continue;
+                research::PayoutRules rules;
+                rules.family_weight_bps = family->second.weight_bps;
+                rules.delta_ref_q16 = family->second.delta_ref_q16;
+                rules.committee_bps = research::COMMITTEE_SHARE_BPS;
+                rules.metric = family->second.lower_is_better ? research::Metric::LOWER_IS_BETTER
+                                                              : research::Metric::HIGHER_IS_BETTER;
                 const research::Record record = research::BestRecord(registry.Settlements(settlement.family),
-                                                                     rules.metric, research::DEFAULT_MARGIN_Q16);
+                                                                     rules.metric, family->second.margin_q16);
                 const CAmount budget = research::EpochBudget(nHeight, chainparams.GetConsensus(), registry.Paid() + paid);
                 research::Payout payout;
                 std::string why;

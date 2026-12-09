@@ -8,6 +8,7 @@
 
 #include <uint256.h>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -101,10 +102,22 @@ struct Params {
      * not a pool.
      */
     int64_t nResearchBasisPoints{0};
-    /** A family's share of an epoch's pool, in basis points. */
-    int64_t nFamilyWeightBps{10000};
-    /** The relative improvement that earns a family's whole share, Q16. */
-    int64_t nDeltaRefQ16{1 << 16};
+    /**
+     * One research family's numbers (doc/research-market.md). A settlement
+     * for a family the chain does not name is invalid: a family is a rule the
+     * chain carries, not a number a submitter picks.
+     */
+    struct FamilyRule {
+        /** The improvement a candidate needs over the record, Q16. */
+        int64_t margin_q16{3277};
+        /** The family's share of an epoch's pool, in basis points. */
+        int64_t weight_bps{10000};
+        /** The relative improvement that earns its whole share, Q16. */
+        int64_t delta_ref_q16{1 << 16};
+        /** Which way its metric improves. */
+        bool lower_is_better{true};
+    };
+    std::map<uint32_t, FamilyRule> researchFamilies;
     /**
      * The committee's size and the number of signatures a settlement needs
      * (doc/autoresearch.md). They are chain parameters because the
