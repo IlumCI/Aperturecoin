@@ -146,11 +146,23 @@ def rope_tables(head_dim, theta, max_positions):
     return cos, sin
 
 
-def convert(src, out, max_positions=None):
+def select_experts(router, keep):
+    """The experts to keep: the ones whose router rows have the largest norm.
+
+    Pruning is a modelling decision, so the rule is stated rather than
+    hidden: an expert that the router would rarely pick contributes least,
+    and its removal changes what the model computes. The kept experts stay
+    in their original order, so the result is deterministic.
+    """
+    if keep is None or keep >= router.shape[0]:
+        return list(range(router.shape[0]))
+    norms = np.linalg.norm(np.asarray(router, dtype=np.float64), axis=1)
+    chosen = sorted(np.argsort(-norms, kind="stable")[:keep])
+    return [int(e) for e in chosen]
+
+
+def convert(src, out, max_positions=None, experts=None):
     config, tensors = read_checkpoint(src)
-    if any("experts" in name for name in tensors):
-        raise SystemExit("this checkpoint is a mixture of experts; the profile is dense. "
-                         "Prune it to a dense student first (doc/autoresearch.md).")
     H = config["hidden_size"]
     L = config["num_hidden_layers"]
     NH = config["num_attention_heads"]
@@ -162,7 +174,21 @@ def convert(src, out, max_positions=None):
     eos = config.get("eos_token_id", V - 1)
     if max_positions is None:
         max_positions = config.get("max_position_embeddings", 4096)
-    if H % GROUP != 0 or FF % GROUP != 0:
+    # A mixture of experts: the routed experts replace the dense MLP, and the
+    # shared experts (which Qwen-style models carry beside them) have no place
+    # in the profile - refusing them is honest, folding them in would change
+    # the model.
+    moe = any(".mlp.experts." in name for name in tensors)
+    if moe and any("shared_expert" in name for name in tensors):
+        raise SystemExit("this checkpoint has shared experts, which the profile does not have")
+    EF = 0
+    if moe:
+        EF = config.get("moe_intermediate_size", FF)
+        if EF % GROUP != 0:
+            raise SystemExit("moe_intermediate_size must be a multiple of %d" % GROUP)
+        if experts is not None and experts < config.get("num_experts_per_tok", 1):
+            raise SystemExit("fewer experts than a token uses")
+    if H % GROUP != 0 or (not moe and FF % GROUP != 0):
         raise SystemExit("hidden_size and intermediate_size must be multiples of %d" % GROUP)
 
     def get(name):
@@ -191,9 +217,20 @@ def convert(src, out, max_positions=None):
         norm(q + "post_norm", get(p + "post_attention_layernorm.weight"))
         norm(q + "q_norm", get(p + "self_attn.q_norm.weight"))
         norm(q + "k_norm", get(p + "self_attn.k_norm.weight"))
-        for proj in PROJ:
-            matrix(q + proj, get(p + "self_attn.%s.weight" % proj) if proj in ("q_proj", "k_proj", "v_proj", "o_proj")
-                   else get(p + "mlp.%s.weight" % proj))
+        for proj in PROJ[:4]:
+            matrix(q + proj, get(p + "self_attn.%s.weight" % proj))
+        if not moe:
+            for proj in PROJ[4:]:
+                matrix(q + proj, get(p + "mlp.%s.weight" % proj))
+            continue
+        # The router's rows are the kept experts', in the kept order, and each
+        # expert's three matrices are written under its new index.
+        router = get(p + "mlp.gate.weight")
+        keep = select_experts(router, experts)
+        matrix(q + "router", router[keep])
+        for j, e in enumerate(keep):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                matrix(q + "experts.%d.%s" % (j, proj), get(p + "mlp.experts.%d.%s.weight" % (e, proj)))
     norm("norm", get("model.norm.weight"))
     # The head is named differently from the layers: the profile reads
     # lm_head.weight and lm_head.scale (intmodel.cpp, Init).
@@ -209,7 +246,7 @@ def convert(src, out, max_positions=None):
         "eos_token_id": int(eos),
         "head_dim": int(D),
         "hidden_size": int(H),
-        "intermediate_size": int(FF),
+        "intermediate_size": int(FF) if not moe else 0,
         "max_positions": int(max_positions),
         "num_attention_heads": int(NH),
         "num_hidden_layers": int(L),
@@ -222,6 +259,10 @@ def convert(src, out, max_positions=None):
         "tokenizer_blake3": apm.blake3_hex(b"bytes"),
         "vocab_size": int(V),
     }
+    if moe:
+        apm_config["num_experts"] = int(len(select_experts(get("model.layers.0.mlp.gate.weight"), experts)))
+        apm_config["num_experts_per_tok"] = int(config.get("num_experts_per_tok", 1))
+        apm_config["moe_intermediate_size"] = int(EF)
     root, mid = apm.write(out, apm_config, out_tensors)
     print("weights root %s" % root)
     print("model id     %s" % mid)
@@ -250,8 +291,10 @@ def main():
     ap.add_argument("--out", required=True, help="the .apm file to write")
     ap.add_argument("--max-positions", type=int, default=None, help="override the context length")
     ap.add_argument("--sample", default=None, help="report the model's bits per byte on this text")
+    ap.add_argument("--experts", type=int, default=None,
+                    help="keep this many experts (the largest router norm); default: all")
     args = ap.parse_args()
-    convert(args.source, args.out, args.max_positions)
+    convert(args.source, args.out, args.max_positions, args.experts)
     print("written to %s" % args.out)
     if args.sample:
         report(args.out, args.sample)
