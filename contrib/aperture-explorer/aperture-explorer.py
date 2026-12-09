@@ -41,12 +41,13 @@ class Rpc:
         if parts.username:
             user, password = parts.username, parts.password
             url = urllib.parse.urlunsplit((parts.scheme, parts.netloc.split("@")[-1], parts.path, "", ""))
-        if cookie:
-            with open(os.path.expanduser(cookie), encoding="utf-8") as f:
-                user, password = f.read().strip().split(":")
         self.url = url
         self.user = user
         self.password = password
+        # The cookie is read per request, not here: the node writes it at
+        # startup and rotates it on every restart, and the explorer must
+        # survive both (it is a long-running service beside the node).
+        self.cookie = os.path.expanduser(cookie) if cookie else None
         self.seq = 0
 
     def __call__(self, method, *params):
@@ -55,8 +56,12 @@ class Rpc:
         self.seq += 1
         body = json.dumps({"jsonrpc": "1.0", "id": self.seq, "method": method, "params": list(params)}).encode()
         request = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
-        if self.user is not None:
-            auth = base64.b64encode(("%s:%s" % (self.user, self.password)).encode()).decode()
+        user, password = self.user, self.password
+        if self.cookie:
+            with open(self.cookie, encoding="utf-8") as f:
+                user, password = f.read().strip().split(":")
+        if user is not None:
+            auth = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
             request.add_header("Authorization", "Basic " + auth)
         with urllib.request.urlopen(request, timeout=30) as response:
             answer = json.loads(response.read())

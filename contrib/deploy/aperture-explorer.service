@@ -1,0 +1,14 @@
+[Unit]
+Description=ApertureCoin explorer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aperture
+ExecStart=/usr/bin/python3 /usr/local/bin/aperture-explorer.py --url http://127.0.0.1:9432 --cookie /var/lib/aperture/.cookie --host 127.0.0.1 --port 8402
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

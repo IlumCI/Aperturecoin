@@ -1,0 +1,7 @@
+# The ApertureCoin node's tunnel: one hostname, the explorer on the loopback.
+tunnel: 2ba318a3-a378-4249-9a6e-f972567a39c9
+credentials-file: /etc/cloudflared/2ba318a3-a378-4249-9a6e-f972567a39c9.json
+ingress:
+  - hostname: explorer.aperture.institute
+    service: http://127.0.0.1:8402
+  - service: http_status:404

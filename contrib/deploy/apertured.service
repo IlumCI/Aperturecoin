@@ -1,0 +1,14 @@
+[Unit]
+Description=ApertureCoin node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aperture
+ExecStart=/usr/local/bin/apertured -datadir=/var/lib/aperture -powv3model=/var/lib/aperture/epoch/student.apm -powv3corpus=/var/lib/aperture/epoch/corpus.bin
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
