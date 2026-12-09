@@ -468,7 +468,10 @@ static RPCHelpMan getresearchstate()
                         {{RPCResult::Type::NUM, "round", "the round id"},
                          {RPCResult::Type::STR_HEX, "inputs_commitment", /* optional */ true, "the committed plan"},
                          {RPCResult::Type::NUM, "commit_height", /* optional */ true, "the commit's height"},
-                         {RPCResult::Type::STR_HEX, "result", /* optional */ true, "the result root it settled to"}}}}},
+                         {RPCResult::Type::STR_HEX, "result", /* optional */ true, "the result root it settled to"},
+                         {RPCResult::Type::BOOL, "disputed", /* optional */ true, "whether the round was disputed"},
+                         {RPCResult::Type::NUM, "dispute_height", /* optional */ true, "the dispute's height"},
+                         {RPCResult::Type::BOOL, "overturned", /* optional */ true, "whether a resolution replaced it"}}}}},
                 {RPCResult::Type::ARR, "families", "settlements per family",
                     {{RPCResult::Type::OBJ, "", "",
                         {{RPCResult::Type::NUM, "family", "the family id"},
@@ -503,6 +506,9 @@ static RPCHelpMan getresearchstate()
             r.pushKV("commit_height", record.commit_height);
         }
         if (record.settled) r.pushKV("result", record.result_root.GetHex());
+        if (record.disputed) r.pushKV("disputed", true);
+        if (record.disputed) r.pushKV("dispute_height", record.dispute_height);
+        if (record.resolved) r.pushKV("overturned", record.overturned);
         rounds.push_back(r);
     }
     result.pushKV("rounds", rounds);

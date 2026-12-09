@@ -234,6 +234,7 @@ BASE_SCRIPTS = [
     'feature_research_registry.py',
     'feature_research_dispute.py',
     'feature_market_cli.py',
+    'feature_explorer.py',
     'feature_replay_round.py',
     'feature_batch_auction.py',
     'feature_pouw_v3.py',
