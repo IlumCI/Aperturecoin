@@ -20,6 +20,9 @@ jobs:
             build-essential libtool autotools-dev automake pkg-config bsdmainutils \
             python3 libevent-dev libboost-dev libboost-system-dev libboost-filesystem-dev \
             libboost-test-dev libboost-thread-dev libdb5.3++-dev libsqlite3-dev libfmt-dev libssl-dev
+          # The functional tests' SDK needs blake3 for commitments; the system
+          # python is externally managed on Ubuntu 24.04.
+          python3 -m pip install --user --break-system-packages blake3
       - name: Configure
         run: |
           ./autogen.sh
