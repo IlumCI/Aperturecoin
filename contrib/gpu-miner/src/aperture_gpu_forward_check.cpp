@@ -91,38 +91,38 @@ const std::pair<const char*, const char*> GOLDEN_LOGITS[] = {
 
 } // namespace
 
-int main()
+/**
+ * One model: the whole forward pass on the node and on the device, compared
+ * byte for byte, and against the profile's golden logits where they exist.
+ */
+bool CheckModel(const std::vector<unsigned char>& image,
+                const std::vector<std::pair<const char*, const char*>>& golden_logits,
+                const char* label)
 {
-    // The tiny decoder model, under the v1 profile.
-    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
     auto model_ptr = std::make_unique<apm::Model>();
     std::string error;
     if (!model_ptr->Load(image, error)) {
-        std::fprintf(stderr, "cannot load the model: %s\n", error.c_str());
-        return 1;
+        std::fprintf(stderr, "%s: cannot load the model: %s\n", label, error.c_str());
+        return false;
     }
     intmodel::IntModel model;
     if (!model.Init(std::move(model_ptr), error)) {
-        std::fprintf(stderr, "cannot init the model: %s\n", error.c_str());
-        return 1;
-    }
-    if (!model.IsDecoder()) {
-        std::fprintf(stderr, "the model is not the v1 decoder profile\n");
-        return 1;
+        std::fprintf(stderr, "%s: cannot init the model: %s\n", label, error.c_str());
+        return false;
     }
 
     // The CPU reference: the states after each layer and the final logits.
-    std::vector<std::vector<intmodel::IntModel::StateHash>> cpu_states;
+    std::vector<std::vector<std::string>> cpu_states;
     std::vector<std::vector<int64_t>> cpu_logits;
     std::vector<std::vector<uint32_t>> sequences;
     for (const std::string& text : TEXTS) {
         const std::vector<uint32_t> ids = model.TokenizeBytes(text);
         sequences.push_back(ids);
-        std::vector<intmodel::IntModel::StateHash> states;
+        std::vector<std::string> states;
         std::vector<int64_t> x = model.Tokens(ids);
         for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) {
             model.Layer(l, x, ids.size());
-            states.push_back(intmodel::IntModel::HashState(l + 1, x));
+            states.push_back(HashBytes(x));
         }
         cpu_states.push_back(states);
         cpu_logits.push_back(model.Logits(std::move(x), ids.size()));
@@ -130,14 +130,14 @@ int main()
 
     // The device: the same forward pass, with the products on the device.
     model.SetProducts(&aperture_gpu_forward::Products);
-    std::vector<std::vector<intmodel::IntModel::StateHash>> gpu_states;
+    std::vector<std::vector<std::string>> gpu_states;
     std::vector<std::vector<int64_t>> gpu_logits;
     for (const std::vector<uint32_t>& ids : sequences) {
-        std::vector<intmodel::IntModel::StateHash> states;
+        std::vector<std::string> states;
         std::vector<int64_t> x = model.Tokens(ids);
         for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) {
             model.Layer(l, x, ids.size());
-            states.push_back(intmodel::IntModel::HashState(l + 1, x));
+            states.push_back(HashBytes(x));
         }
         gpu_states.push_back(states);
         gpu_logits.push_back(model.Logits(std::move(x), ids.size()));
@@ -151,7 +151,7 @@ int main()
                 if (cpu_states[s][l][b] != gpu_states[s][l][b]) {
                     ++mismatched;
                     if (mismatched <= 8) {
-                        std::fprintf(stderr, "sequence %zu layer %zu byte %zu: the states differ\n", s, l, b);
+                        std::fprintf(stderr, "%s: sequence %zu layer %zu byte %zu: the states differ\n", label, s, l, b);
                     }
                 }
             }
@@ -161,7 +161,7 @@ int main()
             if (cpu_logits[s][v] != gpu_logits[s][v]) {
                 ++mismatched;
                 if (mismatched <= 8) {
-                    std::fprintf(stderr, "sequence %zu logit %zu: CPU %lld, GPU %lld\n", s, v,
+                    std::fprintf(stderr, "%s: sequence %zu logit %zu: CPU %lld, GPU %lld\n", label, s, v,
                                  static_cast<long long>(cpu_logits[s][v]), static_cast<long long>(gpu_logits[s][v]));
                 }
             }
@@ -171,7 +171,7 @@ int main()
     // The device's logits are also checked against the profile's own golden
     // values, so the device is pinned to the profile and not only to the
     // node's own forward pass.
-    for (const auto& [text, golden] : GOLDEN_LOGITS) {
+    for (const auto& [text, golden] : golden_logits) {
         const std::vector<uint32_t> ids = model.TokenizeBytes(text);
         std::vector<int64_t> x = model.Tokens(ids);
         for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) model.Layer(l, x, ids.size());
@@ -180,12 +180,29 @@ int main()
         ++compared;
         if (hash != golden) {
             ++mismatched;
-            std::fprintf(stderr, "the golden logits for \"%s\" differ: %s\n", text, hash.c_str());
+            std::fprintf(stderr, "%s: the golden logits for \"%s\" differ: %s\n", label, text, hash.c_str());
         }
     }
 
-    std::printf("%lu values compared, %lu mismatched\n", compared, mismatched);
-    if (mismatched != 0) {
+    std::printf("%s: %lu values compared, %lu mismatched\n", label, compared, mismatched);
+    return mismatched == 0;
+}
+
+int main()
+{
+    // The dense decoder, and the mixture of experts: the second is the one
+    // whose matmuls are grouped by expert, with row counts the routing picks.
+    bool ok = CheckModel(intmodel::BuildTinyDecoderModel(1),
+                         std::vector<std::pair<const char*, const char*>>(
+                             std::begin(GOLDEN_LOGITS), std::end(GOLDEN_LOGITS)),
+                         "the decoder");
+    const std::vector<std::pair<const char*, const char*>> moe_goldens{
+        {"", "7cbee31677d4a1eb46b0e43019273317736295a2adf53cf020b9f1908c756fe2"},
+        {"ApertureCoin", "959f98ef140405215167f3a506174c2bd87168d084e17a24e0a4b382949e2dc1"},
+    };
+    ok = CheckModel(intmodel::BuildTinyMoEModel(1), moe_goldens, "the mixture of experts") && ok;
+
+    if (!ok) {
         std::printf("FAILED\n");
         return 1;
     }

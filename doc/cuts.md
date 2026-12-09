@@ -84,7 +84,7 @@ What stayed
 | `src/model/intmodel.{h,cpp}` | The integer profile. It has the backward pass and the fixed-point optimizer the rounds need. |
 | `src/model/optim.{h,cpp}` | The optimizer. |
 | `contrib/aperture-model/` | The Python reference implementation and its golden-vector tests. The pattern of a Python reference plus C++ parity is what the profile's parity needs. |
-| `contrib/gpu-miner/` | The CUDA and HIP kernels, and the `gpu_selftest` harness. **Never yet run on a GPU.** |
+| `contrib/gpu-miner/` | The CUDA and HIP kernels, and the `gpu_selftest` harness. Run on an NVIDIA RTX 3050 (sm_86): the ticket search is bit-identical to the CPU at r = 8, 16 and 32, and 12.3M tickets/s on the tensor-core path. **The AMD path has not run on a GPU.** |
 | `contrib/sri-pool/` | The pooled mining with share validation. The pool's panel-equality rule is a pool policy the proof of work does not need, but the pool is how the market's providers get paid. |
 | `contrib/aperture-sdk/` | The covenants, escrow, payment and auction primitives. Needed by the market. |
 | `src/consensus/params.h` chain parameters | Every parameter gets a successor. |
