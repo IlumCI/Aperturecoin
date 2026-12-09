@@ -8,6 +8,8 @@
 #include <stdint.h>
 
 #include <map>
+#include <memory>
+#include <span.h>
 #include <string>
 #include <vector>
 
@@ -37,8 +39,23 @@ struct Config {
 
 class Model {
 public:
+    Model();
+    ~Model();
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+
     /** Parse an .apm image; returns false with an error message on failure. */
     bool Load(std::vector<unsigned char> bytes, std::string& error);
+    /**
+     * Map an .apm file instead of reading it into memory.
+     *
+     * A model can be far larger than a validator's RAM - the epoch's student
+     * is the chain's, and a node only touches each weight when a block's
+     * forward pass reaches it - so the file is mapped privately and the
+     * operating system pages it in from disk as it is used, with the file
+     * cache as the arena. A private mapping also makes the round's writes to
+     * trained weights copy-on-write, so the file on disk is never modified.
+     */
     bool LoadFile(const std::string& path, std::string& error);
 
     const Config& GetConfig() const { return m_config; }
@@ -59,14 +76,21 @@ public:
     unsigned char* MutableData(const Tensor& t);
 
     /** The image's bytes, so a caller can load the model again. */
-    const std::vector<unsigned char>& Bytes() const { return m_bytes; }
+    Span<const unsigned char> Bytes() const { return Span<const unsigned char>(m_data, m_size); }
 
     /** BLAKE3 of the file, in the byte order of the hex string (RPC display). */
     const std::string& WeightsRootHex() const { return m_weights_root_hex; }
     const std::string& ModelIdHex() const { return m_model_id_hex; }
 
 private:
-    std::vector<unsigned char> m_bytes;
+    struct Mapping;
+    bool Parse(std::string& error);
+
+    /** The image's bytes: owned when loaded from memory, mapped when from a file. */
+    std::vector<unsigned char> m_owned;
+    std::unique_ptr<Mapping> m_map;
+    const unsigned char* m_data{nullptr};
+    size_t m_size{0};
     Config m_config;
     std::map<std::string, Tensor> m_tensors;
     std::string m_weights_root_hex, m_model_id_hex;

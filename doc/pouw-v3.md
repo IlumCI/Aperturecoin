@@ -674,6 +674,48 @@ claimed AI inference and delivered random GEMMs. This chain claims a
 provenance property it enforces, and publishes a measured score it pays on.
 If the score does not improve, the round is discarded and nothing is paid.
 
+Sizing the epoch's student
+--------------------------
+
+Every node runs the training's forward pass over the block's batch before it
+accepts a block, so the student's size is bounded by the block interval. The
+measured cost on a laptop-class CPU (single-threaded, 8 sequences of 16
+tokens), from the node's own code:
+
+| Student | ms per token | Tokens in 60 s |
+|---|---|---|
+| ~100M | 9.2 | ~6,500 |
+| ~250M | 16.9 | ~3,500 |
+| ~500M | 28.5 | ~2,100 |
+
+The block's work is `batch size x sequence length` tokens, so the student's
+size and the corpus's sequence length are one decision: at 512-token
+sequences and a batch of 8 (4,096 tokens), the ~100M student leaves real
+headroom in a 120 s block and the ~500M one does not. A server CPU is
+faster, and the numbers above are a floor rather than a ceiling - but they
+are the measurement, not a guess.
+
+Two things sharpen that. First, the measured models are dense, so their
+active parameters are all of them; for a mixture of experts the block's
+*compute* is the active parameters (attention, router, the chosen experts,
+the shared one) while the *memory* is every expert. A 10B-active mixture may
+hold 40B parameters.
+
+Second, the node maps the student's file rather than reading it (a private
+mapping, so a round's writes are copy-on-write and the file never changes),
+which is how a validator holds a model larger than its RAM: the operating
+system pages weights in from disk as the forward pass reaches them, and the
+disk's bandwidth becomes part of the block's budget. The state of the art
+for this is streaming weights through a bounded arena cache rather than
+relying on the page cache alone, and that is an optimization this node has
+not taken yet.
+
+So the hard limits are: the block's compute (active parameters x tokens),
+the I/O bandwidth to page in the weights the pass touches, and the block
+interval that has to hold both. A laptop can validate a student whose
+weights do not fit in its RAM, at a speed set by its disk; it cannot validate
+one whose active parameters exceed what it can compute in the interval.
+
 Useful-share accounting
 -----------------------
 

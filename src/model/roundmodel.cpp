@@ -93,7 +93,8 @@ bool ReplayRound(const intmodel::RoundInputs& inputs, const intmodel::Corpus& co
     // The round trains the model in place, so it runs against a copy of the
     // incumbent rather than the node's own.
     auto model_ptr = std::make_unique<apm::Model>();
-    if (!model_ptr->Load(incumbent->Apm().Bytes(), error)) return false;
+    const Span<const unsigned char> image = incumbent->Apm().Bytes();
+    if (!model_ptr->Load(std::vector<unsigned char>(image.begin(), image.end()), error)) return false;
     auto model = std::make_unique<intmodel::IntModel>();
     if (!model->Init(std::move(model_ptr), error)) return false;
 

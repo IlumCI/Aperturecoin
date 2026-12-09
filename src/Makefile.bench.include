@@ -11,6 +11,7 @@ RAW_BENCH_FILES = \
 GENERATED_BENCH_FILES = $(RAW_BENCH_FILES:.raw=.raw.h)
 
 bench_bench_aperture_SOURCES = \
+  bench/epoch.cpp \
   bench/matmulpow_ticket.cpp \
   $(RAW_BENCH_FILES) \
   bench/addrman.cpp \

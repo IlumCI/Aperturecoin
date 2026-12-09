@@ -4,6 +4,13 @@
 
 #include <model/apm.h>
 
+#ifndef WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
 #include <univalue.h>
@@ -48,14 +55,30 @@ std::string Blake3Hex(const unsigned char* data, size_t len)
 
 int64_t Tensor::i64(uint64_t k) const { return static_cast<int64_t>(ReadLE64(data + 8 * k)); }
 
+/** A mapped .apm file: the bytes, and the mapping that owns them. */
+struct Model::Mapping {
+    void* base{nullptr};
+    size_t size{0};
+    ~Mapping()
+    {
+#ifndef WIN32
+        if (base) munmap(base, size);
+#endif
+    }
+};
+
+Model::Model() = default;
+Model::~Model() = default;
+
 bool Model::LoadFile(const std::string& path, std::string& error)
 {
+#ifdef WIN32
+    // No mapping on this platform: read the file, as before.
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         error = "cannot open " + path;
         return false;
     }
-    // One sized read: a byte-wise stream copy of a ~600 MB model takes about a minute.
     const std::streamoff size = f.tellg();
     if (size < 0) {
         error = "cannot read " + path;
@@ -68,23 +91,60 @@ bool Model::LoadFile(const std::string& path, std::string& error)
         return false;
     }
     return Load(std::move(bytes), error);
+#else
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        error = "cannot open " + path;
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 12) {
+        close(fd);
+        error = "cannot read " + path;
+        return false;
+    }
+    // MAP_PRIVATE with PROT_WRITE: the file itself is never written, and the
+    // round's writes to trained weights land in copy-on-write pages.
+    void* base = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) {
+        error = "cannot map " + path;
+        return false;
+    }
+    auto mapping = std::make_unique<Mapping>();
+    mapping->base = base;
+    mapping->size = static_cast<size_t>(st.st_size);
+    m_owned.clear();
+    m_map = std::move(mapping);
+    m_data = static_cast<const unsigned char*>(m_map->base);
+    m_size = m_map->size;
+    return Parse(error);
+#endif
 }
 
 bool Model::Load(std::vector<unsigned char> bytes, std::string& error)
 {
-    m_bytes = std::move(bytes);
+    m_map.reset();
+    m_owned = std::move(bytes);
+    m_data = m_owned.data();
+    m_size = m_owned.size();
+    return Parse(error);
+}
+
+bool Model::Parse(std::string& error)
+{
     m_tensors.clear();
-    if (m_bytes.size() < 12 || memcmp(m_bytes.data(), MAGIC, 8) != 0) {
+    if (m_size < 12 || memcmp(m_data, MAGIC, 8) != 0) {
         error = "not an .apm file";
         return false;
     }
-    const uint32_t hlen = ReadLE32(m_bytes.data() + 8);
-    if (12 + static_cast<uint64_t>(hlen) > m_bytes.size()) {
+    const uint32_t hlen = ReadLE32(m_data + 8);
+    if (12 + static_cast<uint64_t>(hlen) > m_size) {
         error = "truncated header";
         return false;
     }
     UniValue header;
-    if (!header.read(std::string(m_bytes.begin() + 12, m_bytes.begin() + 12 + hlen)) || !header.isObject()) {
+    if (!header.read(std::string(m_data + 12, m_data + 12 + hlen)) || !header.isObject()) {
         error = "bad header json";
         return false;
     }
@@ -131,14 +191,14 @@ bool Model::Load(std::vector<unsigned char> bytes, std::string& error)
         }
         const uint64_t off = static_cast<uint64_t>(e[3].get_int64());
         t.nbytes = static_cast<uint64_t>(e[4].get_int64());
-        if (DtypeSize(t.dtype) == 0 || count * DtypeSize(t.dtype) != t.nbytes || base + off + t.nbytes > m_bytes.size()) {
+        if (DtypeSize(t.dtype) == 0 || count * DtypeSize(t.dtype) != t.nbytes || base + off + t.nbytes > m_size) {
             error = "bad tensor " + e[0].get_str();
             return false;
         }
-        t.data = m_bytes.data() + base + off;
+        t.data = m_data + base + off;
         m_tensors[e[0].get_str()] = t;
     }
-    m_weights_root_hex = Blake3Hex(m_bytes.data(), m_bytes.size());
+    m_weights_root_hex = Blake3Hex(m_data, m_size);
     std::vector<unsigned char> id_pre{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'M', 'o', 'd', 'e', 'l', '/', 'v', '0'};
     for (size_t k = 0; k + 1 < m_weights_root_hex.size(); k += 2) {
         id_pre.push_back(static_cast<unsigned char>(std::stoi(m_weights_root_hex.substr(k, 2), nullptr, 16)));
@@ -156,8 +216,10 @@ const Tensor* Model::Get(const std::string& name) const
 unsigned char* Model::MutableData(const Tensor& t)
 {
     if (!t.data || t.nbytes == 0) return nullptr;
-    if (t.data < m_bytes.data() || t.data + t.nbytes > m_bytes.data() + m_bytes.size()) return nullptr;
-    return m_bytes.data() + (t.data - m_bytes.data());
+    if (t.data < m_data || t.data + t.nbytes > m_data + m_size) return nullptr;
+    // The mapping is private, so a write is a copy-on-write page: the round's
+    // trained weights are writable without the file on disk ever changing.
+    return const_cast<unsigned char*>(m_data) + (t.data - m_data);
 }
 
 } // namespace apm

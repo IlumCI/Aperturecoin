@@ -1436,4 +1436,39 @@ BOOST_AUTO_TEST_CASE(powv3_the_round_replays)
     BOOST_CHECK(!error.empty());
 }
 
+BOOST_AUTO_TEST_CASE(a_model_is_mapped_from_its_file)
+{
+    // A model loaded from a file is mapped, not copied, and the mapping is
+    // private: a round's write to a trained weight is copy-on-write, so the
+    // file on disk never changes. That is what lets a validator hold a model
+    // far larger than its RAM and still train a round against it.
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1);
+    const fs::path path = fs::temp_directory_path() / ("aperture-mapped-" + GetRandHash().GetHex() + ".apm");
+    {
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(image.data()), image.size());
+    }
+    apm::Model mapped;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(mapped.LoadFile(path.string(), error), error);
+    BOOST_CHECK_EQUAL(mapped.WeightsRootHex(), apm::Blake3Hex(image.data(), image.size()));
+    BOOST_CHECK_EQUAL_COLLECTIONS(mapped.Bytes().begin(), mapped.Bytes().end(), image.begin(), image.end());
+
+    const apm::Tensor* t = mapped.Get("norm");
+    BOOST_REQUIRE(t);
+    unsigned char* data = mapped.MutableData(*t);
+    BOOST_REQUIRE(data);
+    const unsigned char before = data[0];
+    data[0] ^= 0xff;
+    // The file's bytes are the ones we wrote.
+    std::vector<unsigned char> on_disk(image.size());
+    {
+        std::ifstream f(path, std::ios::binary);
+        BOOST_REQUIRE(f.read(reinterpret_cast<char*>(on_disk.data()), on_disk.size()));
+    }
+    BOOST_CHECK_EQUAL(apm::Blake3Hex(on_disk.data(), on_disk.size()), apm::Blake3Hex(image.data(), image.size()));
+    data[0] = before;
+    fs::remove(path);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
