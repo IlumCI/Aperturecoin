@@ -111,6 +111,12 @@ bool Model::LoadFile(const std::string& path, std::string& error)
         error = "cannot map " + path;
         return false;
     }
+    // The scan is planned: hint the kernel once, by whether the model fits.
+    const long pages = sysconf(_SC_AVPHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    const uint64_t available = pages > 0 && page_size > 0 ? uint64_t(pages) * uint64_t(page_size) : 0;
+    madvise(base, static_cast<size_t>(st.st_size),
+            MappingHint(static_cast<uint64_t>(st.st_size), available) == Hint::WILLNEED ? MADV_WILLNEED : MADV_SEQUENTIAL);
     auto mapping = std::make_unique<Mapping>();
     mapping->base = base;
     mapping->size = static_cast<size_t>(st.st_size);
@@ -120,6 +126,13 @@ bool Model::LoadFile(const std::string& path, std::string& error)
     m_size = m_map->size;
     return Parse(error);
 #endif
+}
+
+Model::Hint Model::MappingHint(uint64_t model_size, uint64_t available)
+{
+    // The page cache keeps what fits: with room, warm it and keep it; without,
+    // a cyclic scan can never reuse a page, so read ahead and let pages go.
+    return available > model_size ? Hint::WILLNEED : Hint::SEQUENTIAL;
 }
 
 bool Model::Load(std::vector<unsigned char> bytes, std::string& error)

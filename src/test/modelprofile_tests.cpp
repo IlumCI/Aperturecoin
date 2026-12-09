@@ -1471,4 +1471,19 @@ BOOST_AUTO_TEST_CASE(a_model_is_mapped_from_its_file)
     fs::remove(path);
 }
 
+BOOST_AUTO_TEST_CASE(the_mapping_hint_follows_whether_the_model_fits)
+{
+    // A model that fits in free memory is warmed and kept (WILLNEED); one that
+    // does not is read as a scan (SEQUENTIAL), because no eviction policy gives
+    // reuse across a repeated cyclic scan. The policy is what is tested here;
+    // the kernel's use of the hint is not observable from a test.
+    using Hint = apm::Model::Hint;
+    BOOST_CHECK(apm::Model::MappingHint(100, 200) == Hint::WILLNEED);
+    BOOST_CHECK(apm::Model::MappingHint(200, 100) == Hint::SEQUENTIAL);
+    // Exactly filling the memory is the scan case: there is no room to keep it.
+    BOOST_CHECK(apm::Model::MappingHint(100, 100) == Hint::SEQUENTIAL);
+    // A machine that reports nothing gets the scan hint, which is safe.
+    BOOST_CHECK(apm::Model::MappingHint(100, 0) == Hint::SEQUENTIAL);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

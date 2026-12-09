@@ -78,6 +78,19 @@ public:
     /** The image's bytes, so a caller can load the model again. */
     Span<const unsigned char> Bytes() const { return Span<const unsigned char>(m_data, m_size); }
 
+    /**
+     * The kernel hint for a mapping, decided by whether the model fits in the
+     * memory that is free.
+     *
+     * If it fits, the pages will be reused by every later pass, so the hint is
+     * WILLNEED: read it in early and keep it. If it does not, no eviction
+     * policy can give reuse across a cyclic scan, so the hint is SEQUENTIAL:
+     * the kernel may read ahead harder and drop pages behind, which is what a
+     * one-pass scan wants.
+     */
+    enum class Hint { WILLNEED, SEQUENTIAL };
+    static Hint MappingHint(uint64_t model_size, uint64_t available);
+
     /** BLAKE3 of the file, in the byte order of the hex string (RPC display). */
     const std::string& WeightsRootHex() const { return m_weights_root_hex; }
     const std::string& ModelIdHex() const { return m_model_id_hex; }
