@@ -34,7 +34,12 @@ Yes, with the numbers in `doc/pouw-v3.md` in mind:
 - **Disk.** The chain, the model and the corpus go on an SSD, never the SD
   card.
 - **The build.** Do not compile on the Pi: `make -j2` of this tree would take
-  hours. Use an arm64 GitHub Actions runner and download the artifact.
+  hours, and it would compete with everything else the machine runs. The
+  `linux-arm64` job in `.github/workflows/ci.yml` builds on a native arm64
+  runner and uploads `apertured-linux-arm64` - install that artifact.
+  (Cross-compiling from the x86 build machine works in principle, but needs
+  aarch64 Boost and OpenSSL to be built for the target first, which CI's
+  apt packages provide for free.)
 
 The one thing Cloudflare cannot do
 ---------------------------------

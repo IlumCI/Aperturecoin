@@ -38,6 +38,34 @@ jobs:
           path: /tmp/test_runner_*
           if-no-files-found: ignore
 
+  linux-arm64:
+    name: Linux arm64 build (for the self-hosted node)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libtool autotools-dev automake pkg-config bsdmainutils \
+            python3 libevent-dev libboost-dev libboost-system-dev libboost-filesystem-dev \
+            libboost-test-dev libboost-thread-dev libdb5.3++-dev libsqlite3-dev libfmt-dev libssl-dev
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --with-incompatible-bdb --disable-bench --without-miniupnpc --without-natpmp
+      - name: Build
+        run: make -j4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apertured-linux-arm64
+          path: |
+            src/apertured
+            src/aperture-cli
+            src/aperture-tx
+          if-no-files-found: error
+
   guix:
     name: Guix reproducible build (tags only)
     if: startsWith(github.ref, 'refs/tags/v')
