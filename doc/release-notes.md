@@ -1,109 +1,93 @@
-0.21.2 Release Notes
-====================
+ApertureCoin release notes
+==========================
 
-Bitcoin Core version 0.21.2 is now available from:
+The first release of ApertureCoin: a proof-of-work chain whose work is the
+training of its own model, and whose market pays for measured improvement.
 
-  <https://bitcoincore.org/bin/bitcoin-core-0.21.2/>
+The proof of work
+-----------------
 
-This minor release includes various bug fixes and performance
-improvements, as well as updated translations.
+Mining is training. Every block carries a batch of the epoch's corpus, and
+the miner's forward pass over that batch is simultaneously the training
+computation and the source of the proof-of-work tickets. Every node
+recomputes the activation panel the ticket is over, from the same batch and
+the same pinned weights, so a miner that never ran the forward pass cannot
+produce a block that is accepted. The tickets themselves are the
+Komargodski-Weinstein low-rank-noise construction, with one ticket per
+r x r output tile of every weight matmul in the pass.
 
-Please report bugs using the issue tracker at GitHub:
+There is no second proof of work: the chain has one, and it is this one.
 
-  <https://github.com/bitcoin/bitcoin/issues>
+The model profile
+-----------------
 
-To receive security and update notifications, please subscribe to:
+The chain's model is a decoder-only transformer in the integer profile
+"aperture-int-v1": int8 weights with power-of-two scales per output row,
+per-tensor activation scales, Q16 fixed-point activations, and integer
+arithmetic throughout. The same inputs reach the same weights on every
+implementation, which is what makes a round replayable and a panel
+recomputable.
 
-  <https://bitcoincore.org/en/list/announcements/join/>
+The profile supports a mixture of experts - a router, top-k routed experts
+that run grouped, a shared expert with its optional gate - with a documented
+straight-through estimator for the router's gradient. The training's forward
+and backward passes, the optimizer and the round are all implemented twice, in
+C++ and in Python, and the two are held together by golden vectors.
 
-How to Upgrade
-==============
+The research market
+-------------------
 
-If you are running an older version, shut it down. Wait until it has completely
-shut down (which might take a few minutes in some cases), then run the
-installer (on Windows) or just copy over `/Applications/Bitcoin-Qt` (on Mac)
-or `bitcoind`/`bitcoin-qt` (on Linux).
+Rounds are proposed, committed and settled on chain:
 
-Upgrading directly from a version of Bitcoin Core that has reached its EOL is
-possible, but it might take some time if the data directory needs to be migrated. Old
-wallet versions of Bitcoin Core are generally supported.
+- a proposer commits a round's plan (`APSC`), one canonical encoding of the
+  corpus, the incumbent, the optimizer's constants, the seed and the margin;
+- the round is re-executed deterministically, and a committee sampled from a
+  bonded registry attests to its result (`APSS`);
+- the settlement is paid by the coinbase from the research pool, to the
+  scripts the committee signed for, and a round can be disputed (`APSD`) and
+  resolved by a re-sampled committee that does not include the first one
+  (`APSR`);
+- the epoch's student can be the accepted round's result, checked at the
+  block that starts the epoch.
 
-Compatibility
-==============
+A bond is a chain-tracked output: the chain, not a script, decides whether it
+is returned to its owner after vesting or seized - for proven equivocation
+today, and for a lost dispute. A committee member that is sampled and stays
+silent is slashed out of the registry.
 
-Bitcoin Core is supported and extensively tested on operating systems
-using the Linux kernel, macOS 10.12+, and Windows 7 and newer.  Bitcoin
-Core should also work on most other Unix-like systems but is not as
-frequently tested on them.  It is not recommended to use Bitcoin Core on
-unsupported systems.
+The settlement machinery
+------------------------
 
-From Bitcoin Core 0.20.0 onwards, macOS versions earlier than 10.12 are no
-longer supported. Additionally, Bitcoin Core does not yet change appearance
-when macOS "dark mode" is activated.
+The chain carries native fungible tokens and NFTs with CashTokens semantics,
+tapscript covenants with introspection, refundable escrow, atomic
+pay-for-result and a sealed-order uniform-price batch auction. The compute
+market is built from them: jobs with checkable results, credits pegged to the
+dollar and minted against a burn of SCIENCE, and a market whose revenue is the
+credits it retires.
 
+The issuance
+------------
 
-0.21.2 change log
-=================
+A fair launch: no premine, no allocation, no pre-sale. Genesis pays only an
+unspendable output. The subsidy is 50 SCIENCE per block, halved every 1,051,200
+blocks (about four years at 120 seconds), for a supply of about 105.1M SCIENCE
+plus the development fund's share of it (1.5% until the first halving).
 
-### P2P protocol and network code
+What is not here
+----------------
 
-- #21644 use NetPermissions::HasFlag() in CConnman::Bind() (jonatack)
-- #22569 Rate limit the processing of rumoured addresses (sipa)
-
-### Wallet
-
-- #21907 Do not iterate a directory if having an error while accessing it (hebasto)
-
-### RPC
-
-- #19361 Reset scantxoutset progress before inferring descriptors (prusnak)
-
-### Build System
-
-- #21932 depends: update Qt 5.9 source url (kittywhiskers)
-- #22017 Update Windows code signing certificate (achow101)
-- #22191 Use custom MacOS code signing tool (achow101)
-- #22713 Fix build with Boost 1.77.0 (sizeofvoid)
-
-### Tests and QA
-
-- #20182 Build with --enable-werror by default, and document exceptions (hebasto)
-- #20535 Fix intermittent feature_taproot issue (MarcoFalke)
-- #21663 Fix macOS brew install command (hebasto)
-- #22279 add missing ECCVerifyHandle to base_encode_decode (apoelstra)
-- #22730 Run fuzzer task for the master branch only (hebasto)
-
-### GUI
-
-- #277 Do not use QClipboard::Selection on Windows and macOS. (hebasto)
-- #280 Remove user input from URI error message (prayank23)
-- #365 Draw "eye" sign at the beginning of watch-only addresses (hebasto)
-
-### Miscellaneous
-
-- #22002 Fix crash when parsing command line with -noincludeconf=0 (MarcoFalke)
-- #22137 util: Properly handle -noincludeconf on command line (take 2) (MarcoFalke)
-
+The inference marketplace of the earlier design - a pinned embedding model
+serving paid requests - is removed, and so is the embedding profile it ran on.
+The ApertureMatMul ticket machinery it shared stays, because the proof of
+useful work is built on it. Agent mandates and the HTTP 402 payment flows are
+removed as well; their underlying primitives stay.
 
 Credits
-=======
+-------
 
-Thanks to everyone who directly contributed to this release:
+ApertureCoin is built on Bitcoin Core and Litecoin, under the MIT license, and
+on the published work its design cites - in particular arXiv:2504.09971 for the
+matrix-multiplication proof of work and the Komargodski-Weinstein construction
+it extends.
 
-- Andrew Chow
-- Andrew Poelstra
-- fanquake
-- Hennadii Stepanov
-- Jon Atack
-- Kittywhiskers Van Gogh
-- Luke Dashjr
-- MarcoFalke
-- Pavol Rusnak
-- Pieter Wuille
-- prayank23
-- Rafael Sadowski
-- W. J. van der Laan
-
-
-As well as to everyone that helped with translations on
-[Transifex](https://www.transifex.com/bitcoin/bitcoin/).
+The software is provided as is, without warranty of any kind.
