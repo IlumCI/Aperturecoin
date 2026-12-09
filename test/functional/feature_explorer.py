@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -53,6 +54,26 @@ class ExplorerTest(BitcoinTestFramework):
             with urllib.request.urlopen(base + "/api/block/" + node.getbestblockhash(), timeout=30) as response:
                 blk = json.loads(response.read())
             assert_equal(blk["height"], node.getblockcount())
+
+            # A node that cannot be reached is reported, not hidden: the page
+            # shows the error and the API answers with it in JSON.
+            second = subprocess.Popen(
+                [sys.executable, EXPLORER, "--url", "http://127.0.0.1:%d" % rpc_port(0),
+                 "--cookie", os.path.join(node.datadir, "regtest", "missing.cookie"), "--port", "0"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                base2 = second.stdout.readline().split()[2].rstrip("/")
+                try:
+                    urllib.request.urlopen(base2 + "/api/state", timeout=30)
+                    self.fail("the API should have failed without a cookie")
+                except urllib.error.HTTPError as e:
+                    body = json.loads(e.read())
+                    assert "missing.cookie" in body["error"], body
+                with urllib.request.urlopen(base2 + "/", timeout=30) as response:
+                    assert_equal(response.status, 200)
+            finally:
+                second.terminate()
+                second.wait()
         finally:
             proc.terminate()
             proc.wait()

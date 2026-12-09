@@ -132,8 +132,15 @@ function table(headers, rows) {
 function short(h) { return h ? h.slice(0, 16) + '…' : ''; }
 async function load() {
   const s = await (await fetch('api/state')).json();
-  const r = s.research;
   root.className = '';
+  // The node may not be there yet (or may be restarting): the API says so in
+  // an error object, and the page shows it rather than crashing on the
+  // missing fields.
+  if (s.error) {
+    root.replaceChildren(card(el('h2', {}, 'The node is not answering'), el('p', { class: 'dim' }, s.error)));
+    return;
+  }
+  const r = s.research;
   root.replaceChildren(
     card(el('h2', {}, 'Chain'),
       table(['field', 'value'], [
