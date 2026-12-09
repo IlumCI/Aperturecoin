@@ -1,10 +1,14 @@
 Autoresearch, integrated
 ========================
 
-Status: **design draft.** The off-chain half of the loop exists
-(`micromax/tools/ar` for the owner's training, `contrib/aperture-model/distill.py
-plan` for the chain's own metric). The on-chain half - the settlement, the
-registry and the epoch schedule - is not built.
+Status: **the loop's on-chain half is built; its full market is not.** The
+registry, the settlement rule, the bond and its seizure, the dispute game and
+the pool's payout are in consensus (`src/research/`), and the off-chain half
+is `micromax/tools/ar` for the owner's training and
+`contrib/aperture-model/distill.py plan` for the chain's own metric. What is
+not built is the market's remaining edges (the dispute's bond payout, an
+experiment surface wider than the round's knobs) and the proposer that
+generates hypotheses.
 
 This document is the plan for it. It takes the loop's discipline from
 autoresearch and says what the chain keeps, what it drops, and how each piece
@@ -13,24 +17,39 @@ maps onto something the chain already has.
 What we take, and what we do not
 --------------------------------
 
-Autoresearch's discipline, in the words of `micromax/tools/ar/program.md`:
+Karpathy's `autoresearch` (March 2026, MIT) is a small single-GPU training
+repo with three files that matter: `prepare.py`, fixed, which holds the data
+preparation, the dataloader and the `val_bpb` evaluator; `train.py`, the one
+file the agent edits, holding the model, the optimizer and the loop; and
+`program.md`, the human's instruction surface, which is where the "research
+org" is actually programmed. The agent changes `train.py`, trains for a
+fixed five wall-clock minutes, reads `val_bpb`, and either commits the win
+or resets the loss - about a hundred experiments a night.
 
-- **one editable surface** - a typed knob schema, not a training script;
-- **a fixed budget per experiment** - the same compute, the same data, the
-  same count, so "keep" cannot mean "trained longer";
+Its discipline, which we keep:
+
+- **one editable surface** - in the original, a training file; in micromax,
+  a typed knob schema (the proposer is a 3B-active model that cannot edit
+  code, but it can fill a schema - and the chain's version is narrower still);
+- **a fixed budget per experiment** - a fixed wall-clock time in the
+  original, the same compute, data and count in micromax, so "keep" cannot
+  mean "trained longer". The chain's budget is the round's own epoch window;
 - **one scalar verdict with a decision** - KEEP / DISCARD / AMBIGUOUS - and an
-  append-only ledger;
+  appendable ledger (the original's is git, ours is the chain);
 - **never ask the human whether to continue** - a queue keeps the machine
   busy and the human only sees promotions.
 
-The chain keeps all four. What it does not keep:
+What the chain does not keep:
 
-- **The unbound metric.** This is autoresearch's known failure (issue #599):
-  an agent could lower `val_bpb` without improving the model. The chain binds
-  the metric twice over: the round's inputs are one canonical encoding whose
-  commitment goes on chain, and the round is *replayable* - a verifier
-  re-executes it and reaches the same weights bit for bit. A receipt says
-  what produced a number; a replay says the number is not a claim at all.
+- **The unenforced edit surface.** In the original, the "only edit
+  `train.py`" rule is an instruction in `program.md`, not a sandbox, and the
+  evaluator is imported by the file the agent edits - so the metric can be
+  moved without the model improving (the failure micromax's program cites as
+  issue #599). The chain binds the metric twice over: the round's inputs are
+  one canonical encoding whose commitment goes on chain, and the round is
+  *replayable* - a verifier re-executes it and reaches the same weights bit
+  for bit. A receipt says what produced a number; a replay says the number is
+  not a claim at all.
 - **The code-editing proposer.** The profile's code is consensus; no
   proposer may edit it. What a proposer may choose is the **plan**: the
   corpus, the incumbent, the optimizer's constants, the seed, the repetitions
@@ -38,6 +57,11 @@ The chain keeps all four. What it does not keep:
   honest name for what the chain's loop is.
 - **The branch-and-reset ledger.** The chain's ledger is the chain. A
   promotion is a registry entry, not a git checkout.
+
+The one thing the original has that the chain does not: an agent that
+*generates the hypotheses*. In the chain the hypothesis comes from whoever
+pays for the round - the market - and the chain prices and records the
+outcome rather than inventing the next idea.
 
 The mapping
 -----------
