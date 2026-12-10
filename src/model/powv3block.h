@@ -93,8 +93,11 @@ std::vector<unsigned char> SpecCommitment(const Consensus::Params& params);
 /**
  * The corpus window the height's block has.
  *
- * The epoch's blocks walk the corpus in order, so the window's base is the
- * height's offset into the corpus, taken in batches of the spec's size.
+ * The unit of work is a **step**: the stage blocks of one training step, one
+ * block per stage. The step's stages all train on the same batch - they are
+ * slices of one forward pass - so the window is derived from the step, not
+ * from the height, and a step's blocks share it. The epoch's steps walk the
+ * corpus in order, taken in batches of the spec's size, wrapping at its end.
  */
 uint64_t BatchBase(int height, const Consensus::Params& params);
 

@@ -21,6 +21,8 @@ Run: python3 test/test_powv3.py
 
 import numpy as np
 
+from . import stage
+
 
 def batch_trace(model, entries):
     """The batch's forward pass: every weight matmul's quantized input.
@@ -54,6 +56,41 @@ def batch_trace(model, entries):
             raise ValueError("the batch is empty")
         out.append((op, rows[op], d_ins[op], np.concatenate(q[op], axis=0)))
     return out
+
+
+def batch_boundaries(model, entries, plan):
+    """The commitment at every boundary of a stage plan, from one forward pass.
+
+    This mirrors the node's PoWBatchForward (src/model/powv3.cpp): a plan of
+    n stages gives n + 1 roots - the batch's embedding, the hand-off after
+    each stage, and the state the last stage produced. Each boundary block is
+    the batch's sequences concatenated in the batch's order, committed as one
+    (rows, hidden) matrix, exactly as stage.hash_boundary does.
+
+    Returns (trace, roots): the trace is the batch's panel trace, the same
+    one batch_trace returns.
+    """
+    assert plan and plan[0][0] == 0, "the plan does not start at layer 0"
+    assert plan[-1][1] == model.c["num_hidden_layers"], "the plan does not reach the last layer"
+    for a, b in zip(plan, plan[1:]):
+        assert a[1] == b[0], "the plan has a gap or an overlap"
+    boundaries = [st[0] for st in plan] + [plan[-1][1]]
+    trace = None
+    blocks = None
+    for ids in entries:
+        one, entry_blocks = model.training_trace(ids, boundaries)
+        if trace is None:
+            trace = one
+            blocks = [np.array(b, copy=True) for b in entry_blocks]
+        else:
+            if len(one) != len(trace):
+                raise ValueError("the training forward pass gave the wrong number of ops")
+            trace = [(op, r1 + r2, d, np.concatenate([q1, q2], axis=0))
+                     for (op, r1, d, q1), (_, r2, _, q2) in zip(trace, one)]
+            blocks = [np.concatenate([a, b], axis=0) for a, b in zip(blocks, entry_blocks)]
+    if trace is None:
+        raise ValueError("the batch is empty")
+    return trace, [stage.hash_boundary(b) for b in blocks]
 
 
 def panel(trace, op, tile_i, span_s, r):

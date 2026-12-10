@@ -106,8 +106,9 @@ So v3 makes the panel a **derived** quantity:
   node computes the same commitment from the same parameters.
 - The **block** carries the **batch**: the corpus sequences the miner
   computed over, each with its Merkle membership proof against the corpus's
-  root. The batch's window is derived from the **height**, so the miner does
-  not choose the data it computes over - it can only choose the nonce.
+  root. The batch's window is derived from the **height** (the step it
+  belongs to), so the miner does not choose the data it computes over - it
+  can only choose the nonce.
 - The node **recomputes the training's forward pass** over that batch and
   **recomputes the panel** from it, and compares the panel with the one the
   block carries. A block whose panel is not the model's activation panel is
@@ -344,11 +345,13 @@ before any computation happens, so job binding is total by construction, and
 the pool has nothing to enforce as a *policy*: there is only one panel that
 the chain accepts.
 
-The batch is fixed *by the height*, not by the miner: the epoch's blocks walk
-the corpus in order, one window per block, and the window wraps at the
-corpus's end. The block carries the window's sequences with their Merkle
-membership proofs, so the node can check that the batch is in the pinned
-corpus without downloading the corpus.
+The batch is fixed *by the height* - more precisely by the step the height
+belongs to - not by the miner: a step is the stage blocks of one training
+step, and all its stages are slices of one forward pass, so they share one
+batch. The epoch's steps walk the corpus in order, one window per step, and
+the window wraps at the corpus's end. The block carries the window's
+sequences with their Merkle membership proofs, so the node can check that the
+batch is in the pinned corpus without downloading the corpus.
 
 The knobs
 ---------

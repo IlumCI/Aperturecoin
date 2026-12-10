@@ -1180,6 +1180,52 @@ BOOST_AUTO_TEST_CASE(powv3_the_training_and_inference_forwards_agree)
     }
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_batch_boundaries)
+{
+    // The boundary commitments of a batch's forward pass, pinned in both
+    // implementations: the C++ PoWBatchForward and the Python
+    // batch_boundaries (contrib/aperture-model/test/test_powv3.py). The
+    // first root is the embedding and the last is the state after the last
+    // layer, so they do not depend on the plan; the middle ones are the
+    // hand-offs.
+    const auto model = TinyDecoderModel();
+    intmodel::PoWBatch batch;
+    for (const std::vector<uint32_t>& ids : {std::vector<uint32_t>{1,2,3,4,5,6,7,8,9},
+                                            std::vector<uint32_t>{10,11,12,13,14,15,16,17,18}}) {
+        intmodel::PoWBatchEntry e;
+        e.ids = ids;
+        batch.entries.push_back(std::move(e));
+    }
+    const uint32_t layers = model->Config().num_hidden_layers;
+    {
+        intmodel::BatchTrace trace;
+        std::vector<intmodel::IntModel::StateHash> roots;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(intmodel::PoWBatchForward(*model, batch, trace, intmodel::SplitStages(layers, 1), roots, error), error);
+        BOOST_REQUIRE_EQUAL(roots.size(), 2U);
+        BOOST_CHECK_EQUAL(HexStr(roots[0]), "2234989c000d5ffdb21fe61b79b46fb19b79e9c5f3c2a90857672e36aa8cb0cf");
+        BOOST_CHECK_EQUAL(HexStr(roots[1]), "efb08c6003c5113ef919d9bc4189759b42e512cfdf245a780310b38f69c993ba");
+    }
+    {
+        intmodel::BatchTrace trace;
+        std::vector<intmodel::IntModel::StateHash> roots;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(intmodel::PoWBatchForward(*model, batch, trace, intmodel::SplitStages(layers, 2), roots, error), error);
+        BOOST_REQUIRE_EQUAL(roots.size(), 3U);
+        BOOST_CHECK_EQUAL(HexStr(roots[0]), "2234989c000d5ffdb21fe61b79b46fb19b79e9c5f3c2a90857672e36aa8cb0cf");
+        BOOST_CHECK_EQUAL(HexStr(roots[1]), "133af0492ff59b68c4f66a6be9a4bae778b935e7470779edbecfa0e2e487a3bb");
+        BOOST_CHECK_EQUAL(HexStr(roots[2]), "efb08c6003c5113ef919d9bc4189759b42e512cfdf245a780310b38f69c993ba");
+    }
+    // A plan that does not cover the model is not a plan.
+    {
+        intmodel::BatchTrace trace;
+        std::vector<intmodel::IntModel::StateHash> roots;
+        std::string error;
+        BOOST_CHECK(!intmodel::PoWBatchForward(*model, batch, trace, {intmodel::Stage{0, 1}}, roots, error));
+        BOOST_CHECK(!error.empty());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed
@@ -1316,17 +1362,18 @@ BOOST_AUTO_TEST_CASE(powv3_batch_is_the_corpus_and_the_window)
 
 BOOST_AUTO_TEST_CASE(powv3_the_window_walks_the_corpus)
 {
-    // The epoch's blocks walk the corpus in order: each block's batch is
-    // the next batch_size sequences, and the walk wraps at the corpus's
-    // end. So two consecutive blocks do not mine over the same data.
+    // The epoch's steps walk the corpus in order: each step's batch is the
+    // next batch_size sequences, and the walk wraps at the corpus's end. A
+    // step is the stages' blocks, so consecutive blocks share a batch when
+    // the model has more than one stage - they are slices of one forward
+    // pass - and do not when it has one.
     Consensus::Params params;
     params.nPowV3Height = 100;
     params.powV3CorpusLen = 8;
     params.powV3BatchSize = 2;
 
-    // The block at the activation height takes the first window.
+    // One stage: one block per step, so every block takes the next window.
     BOOST_CHECK_EQUAL(powv3block::BatchBase(100, params), 0U);
-    // The next one takes the next window, not the same one.
     BOOST_CHECK_EQUAL(powv3block::BatchBase(101, params), 2U);
     BOOST_CHECK_EQUAL(powv3block::BatchBase(102, params), 4U);
     BOOST_CHECK_EQUAL(powv3block::BatchBase(103, params), 6U);
@@ -1334,6 +1381,19 @@ BOOST_AUTO_TEST_CASE(powv3_the_window_walks_the_corpus)
     BOOST_CHECK_EQUAL(powv3block::BatchBase(104, params), 0U);
     // A height before the activation has no window.
     BOOST_CHECK_EQUAL(powv3block::BatchBase(99, params), 0U);
+
+    // Two stages: the pair is one step, so the pair shares a window, and the
+    // next pair takes the next one.
+    params.powV3StageCount = 2;
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(100, params), 0U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(101, params), 0U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(102, params), 2U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(103, params), 2U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(104, params), 4U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(105, params), 4U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(106, params), 6U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(107, params), 6U);
+    BOOST_CHECK_EQUAL(powv3block::BatchBase(108, params), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(powv3_panel_mismatch_is_refused)

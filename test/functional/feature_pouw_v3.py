@@ -90,12 +90,59 @@ def stage_script(index, input_root, output_root):
 
 
 def window_batch(height):
-    """The batch the height's window gives, with its membership proofs."""
-    base = ((height - ACTIVATION) * BATCH_SIZE) % CORPUS_LEN
+    """The batch the height's step gives, with its membership proofs."""
+    step = (height - ACTIVATION) // len(STAGE_ORDER)
+    base = (step * BATCH_SIZE) % CORPUS_LEN
     entries = []
     for index in v3.batch_window(base, BATCH_SIZE, CORPUS_LEN):
         entries.append((index, SEQUENCES[index], v3.corpus_proof(SEQUENCES, index)))
     return entries
+
+
+def script_body(script, tag):
+    """The pushes after the script's tag, concatenated.
+
+    The body is split into pushes only to keep each under the push limit, so
+    the encoding is the concatenation.
+    """
+    assert script[0] == 0x6a and script[2:6] == tag, script.hex()
+    body = b""
+    pc = 6
+    while pc < len(script):
+        op = script[pc]
+        pc += 1
+        if op < 0x4c:
+            n = op
+        elif op == 0x4c:
+            n = script[pc]
+            pc += 1
+        elif op == 0x4d:
+            n = int.from_bytes(script[pc:pc + 2], "little")
+            pc += 2
+        else:
+            n = int.from_bytes(script[pc:pc + 4], "little")
+            pc += 4
+        body += script[pc:pc + n]
+        pc += n
+    return body
+
+
+def block_batch(node, height):
+    """The batch a block carries, as its canonical encoding."""
+    blk = node.getblock(node.getblockhash(height), 2)
+    out = [o for o in blk["tx"][0]["vout"]
+           if bytes.fromhex(o["scriptPubKey"]["hex"])[:6] == b"\x6a\x04APBW"]
+    return v3.BATCH_TAG + script_body(bytes.fromhex(out[0]["scriptPubKey"]["hex"]), b"APBW")
+
+
+def block_stage(node, height):
+    """(index, input_root, output_root) a block carries."""
+    blk = node.getblock(node.getblockhash(height), 2)
+    out = [o for o in blk["tx"][0]["vout"]
+           if bytes.fromhex(o["scriptPubKey"]["hex"])[:6] == b"\x6a\x04APST"]
+    record = v3.STAGE_RECORD_TAG + script_body(bytes.fromhex(out[0]["scriptPubKey"]["hex"]), b"APST")
+    index = struct.unpack("<I", record[len(v3.STAGE_RECORD_TAG):][:4])[0]
+    return index, record[len(v3.STAGE_RECORD_TAG) + 4:][:32], record[len(v3.STAGE_RECORD_TAG) + 36:]
 
 
 class PoUWv3Test(BitcoinTestFramework):
@@ -202,6 +249,16 @@ class PoUWv3Test(BitcoinTestFramework):
         assert_equal(record, v3.stage_record_encode(stage_index, stage_in, stage_out))
         assert_equal(stage_index, v3.stage_index_for_height(block["height"], STAGE_ORDER))
         assert stage_in != stage_out, "a stage's input and output differ"
+
+        self.log.info("A step's stages share the batch and chain their boundaries")
+        # The unit of work is a step: the two blocks at ACTIVATION and
+        # ACTIVATION + 1 are the two stages of step 0. They are slices of one
+        # forward pass, so they train on the same batch, and the hand-off is a
+        # commitment: stage 0's output root is stage 1's input root.
+        assert_equal(block_batch(n0, ACTIVATION), block_batch(n0, ACTIVATION + 1))
+        by_index = {block_stage(n0, h)[0]: block_stage(n0, h) for h in (ACTIVATION, ACTIVATION + 1)}
+        assert_equal(sorted(by_index), [0, 1])
+        assert_equal(by_index[0][2], by_index[1][1])
 
         self.log.info("A block that publishes the wrong stage is refused")
         # The stage is not the miner's choice, exactly as the batch is not:

@@ -378,7 +378,7 @@ class IntModel:
             out.extend([H, H, H, QD, H, H, FF])
         return out
 
-    def training_trace(self, ids):
+    def training_trace(self, ids, boundaries=None):
         """The training forward pass: every weight matmul's quantized input.
 
         This is the forward pass the backward pass differentiates, so the
@@ -391,20 +391,35 @@ class IntModel:
         the rows are the positions; the d_in is the width of the activation
         the matmul consumed; the q is the int8 activation, row after row.
 
+        boundaries: optional layer indices, ascending, each in
+        [0, num_hidden_layers]. When given, the return is (trace, blocks):
+        one (P, hidden) block per boundary, the state entering that layer
+        (0 is the embedding, L is after the last layer). This is what a
+        pipeline stage commits to; the C++ twin is IntModel::TrainingTrace's
+        boundary overload.
+
         The decoder head is not among them: it is not ticket-eligible.
         """
         c = self.c
         T = len(ids)
         assert 1 < T <= c["max_positions"]
+        if boundaries is not None:
+            assert all(0 <= b <= c["num_hidden_layers"] for b in boundaries), "a boundary is outside the model"
+            assert all(a < b for a, b in zip(boundaries, boundaries[1:])), "boundaries are not ascending"
         d_ins = self.op_d_ins()
         P = T - 1
         ids_f = np.asarray(ids)[:P]
         eq = self.t["embed.q"][ids_f].astype(np.int64)
         es = np.asarray(self.t["embed.s"][ids_f], dtype=np.int64)
         x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+        blocks = {}
+        if boundaries is not None and 0 in boundaries:
+            blocks[0] = np.array(x, copy=True)
         trace = []
         for i in range(c["num_hidden_layers"]):
             x, cache = self._layer_fwd(x, i)
+            if boundaries is not None and (i + 1) in boundaries:
+                blocks[i + 1] = np.array(x, copy=True)
             _, q_q, _, k_q, _, v_q, _ = cache["qkv"]
             _, o_q, _ = cache["o_proj"]
             _, _, g_q, _, _, u_q, _ = cache["ffn"]
@@ -415,6 +430,8 @@ class IntModel:
                 # (T, d_in), row after row.
                 trace.append((base + j, P, d_ins[base + j],
                               one.reshape(P, d_ins[base + j])))
+        if boundaries is not None:
+            return trace, [blocks[b] for b in boundaries]
         return trace
 
     def _layer_fwd(self, x, i):

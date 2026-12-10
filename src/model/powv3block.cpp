@@ -202,12 +202,11 @@ uint64_t BatchBase(int height, const Consensus::Params& params)
     if (params.powV3CorpusLen == 0 || params.powV3BatchSize == 0) return 0;
     const int64_t offset = static_cast<int64_t>(height) - params.nPowV3Height;
     if (offset < 0) return 0;
-    // The epoch's blocks walk the corpus in order: each block's batch is the
-    // next batch_size sequences, and the walk wraps at the corpus's end. So
-    // the base is the height's offset multiplied by the batch's size - one
-    // window per block, not one window per batch_size blocks.
-    const uint64_t base = (static_cast<uint64_t>(offset) * params.powV3BatchSize) % params.powV3CorpusLen;
-    return base;
+    // A step is the stages' blocks: one batch per step, so the stages of a
+    // step train on the same sequences and their boundary commitments chain.
+    const uint32_t stages = params.powV3StageCount == 0 ? 1 : params.powV3StageCount;
+    const uint64_t step = static_cast<uint64_t>(offset) / stages;
+    return (step * params.powV3BatchSize) % params.powV3CorpusLen;
 }
 
 std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Params& params, const intmodel::IntModel& model, bool fCheckPanel)

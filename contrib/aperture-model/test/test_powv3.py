@@ -27,8 +27,10 @@ from aperture_sdk.powv3 import (PoWSpec, PoWBatch, PoWBatchEntry,  # noqa: E402
                                 stage_index_for_height)
 from aperture_sdk.round import Corpus  # noqa: E402
 from aperture_model import apm  # noqa: E402
-from aperture_model.powv3 import batch_trace, panel, panel_matches  # noqa: E402
+from aperture_model.powv3 import (batch_boundaries, batch_trace, panel,  # noqa: E402
+                                  panel_matches)
 from aperture_model.qwen3 import IntModel, tiny_decoder_model  # noqa: E402
+from aperture_model.stage import split_stages  # noqa: E402
 
 # The golden values, from the node's implementation
 # (src/test/modelprofile_tests.cpp).
@@ -279,6 +281,51 @@ class PoWPanelTest(unittest.TestCase):
         trace = batch_trace(self.model, self.entries)
         rows = trace[0][1]
         self.assertIsNone(panel(trace, 0, rows // 8, 0, 8))
+
+
+class PoWBoundaryTest(unittest.TestCase):
+    """The boundary commitments of the batch's forward pass, one per stage.
+
+    The C++ twin is PoWBatchForward (src/model/powv3.cpp); the golden values
+    are the same pinned ones as the node's test, over the tiny decoder model
+    and the same two sequences, so the two implementations have to agree byte
+    for byte.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.dir.name, "tiny_decoder.apm")
+        tiny_decoder_model(cls.path)
+        cls.model = IntModel(cls.path)
+        cls.entries = [list(range(1, 10)), list(range(10, 19))]
+
+    def test_boundaries_golden(self):
+        layers = self.model.c["num_hidden_layers"]
+        trace1, roots1 = batch_boundaries(self.model, self.entries, split_stages(layers, 1))
+        self.assertEqual([r.hex() for r in roots1],
+                         ["2234989c000d5ffdb21fe61b79b46fb19b79e9c5f3c2a90857672e36aa8cb0cf",
+                          "efb08c6003c5113ef919d9bc4189759b42e512cfdf245a780310b38f69c993ba"])
+        trace2, roots2 = batch_boundaries(self.model, self.entries, split_stages(layers, 2))
+        self.assertEqual([r.hex() for r in roots2],
+                         ["2234989c000d5ffdb21fe61b79b46fb19b79e9c5f3c2a90857672e36aa8cb0cf",
+                          "133af0492ff59b68c4f66a6be9a4bae778b935e7470779edbecfa0e2e487a3bb",
+                          "efb08c6003c5113ef919d9bc4189759b42e512cfdf245a780310b38f69c993ba"])
+        # The ends do not depend on the plan: the embedding and the final
+        # state. The middle one is the hand-off, which is the whole point.
+        self.assertEqual(roots1[0], roots2[0])
+        self.assertEqual(roots1[-1], roots2[-1])
+        # The boundary trace is the panel trace, so the panel cut from it is
+        # the panel cut from batch_trace's.
+        plain = batch_trace(self.model, self.entries)
+        self.assertEqual(apm.blake3_hex(panel(trace2, 0, 0, 0, 8).tobytes()),
+                         apm.blake3_hex(panel(plain, 0, 0, 0, 8).tobytes()))
+
+    def test_plan_must_cover_the_model(self):
+        with self.assertRaises(AssertionError):
+            batch_boundaries(self.model, self.entries, [(0, 1)])
+        with self.assertRaises(AssertionError):
+            batch_boundaries(self.model, self.entries, [(0, 1), (1, 1)])
 
 
 if __name__ == "__main__":
