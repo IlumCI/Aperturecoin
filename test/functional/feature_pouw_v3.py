@@ -260,6 +260,23 @@ class PoUWv3Test(BitcoinTestFramework):
         assert_equal(sorted(by_index), [0, 1])
         assert_equal(by_index[0][2], by_index[1][1])
 
+        self.log.info("The block template names the next block's stage")
+        # An external miner gets the stage record from getblocktemplate and
+        # has to carry it in the coinbase; the block it mines must then be
+        # the template's.
+        next_height = n0.getblockcount() + 1
+        tmpl = n0.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(bytes.fromhex(tmpl["powv3"]["spec_root"]), SPEC_ROOT)
+        assert_equal(tmpl["powv3"]["batch"], [ids for _, ids, _ in window_batch(next_height)])
+        tmpl_stage = tmpl["powv3"]["stage"]
+        assert_equal(tmpl_stage["index"], v3.stage_index_for_height(next_height, STAGE_ORDER))
+        n0.generatetoaddress(1, addr)
+        self.sync_blocks()
+        mined = block_stage(n0, next_height)
+        assert_equal(mined[0], tmpl_stage["index"])
+        assert_equal(mined[1].hex(), tmpl_stage["input_root"])
+        assert_equal(mined[2].hex(), tmpl_stage["output_root"])
+
         self.log.info("A block that publishes the wrong stage is refused")
         # The stage is not the miner's choice, exactly as the batch is not:
         # the height walks the epoch's order, and the block publishes the
@@ -284,6 +301,10 @@ class PoUWv3Test(BitcoinTestFramework):
         header = FromHex(CBlockHeader(), n0.getblockheader(tip_hash, False))
         op, i, j, s = struct.unpack("<4H", header.powv3[32:40])
         panel = [b - 256 if b > 127 else b for b in header.powv3[41:]]
+        # The tip's own stage record: the block is re-mined at the same
+        # height, so the height's stage is the same, and the roots are the
+        # real ones with one byte changed.
+        stage_index, stage_in, stage_out = block_stage(n0, height)
         n0.invalidateblock(tip_hash)
         bad_out = bytes([stage_out[0] ^ 1]) + stage_out[1:]
         block = self.python_block(n0, panel, op=op, i=i, s=s, stage=(stage_index, stage_in, bad_out))
