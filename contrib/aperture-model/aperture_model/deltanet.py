@@ -55,7 +55,10 @@ def softplus(x):
     """
     x = np.asarray(x, dtype=I64)
     e = I.iexp_neg(-np.abs(x))
-    ln = ilog(I.ONE + e)
+    # The profile's exp overshoots 1 slightly at 0 (it is a polynomial), so
+    # the argument is clamped into ilog's domain; the clamp moves the result
+    # by less than a few Q16 units.
+    ln = ilog(np.minimum(I.ONE + e, 2 * I.ONE))
     return np.where(x >= 0, x + ln, ln)
 
 

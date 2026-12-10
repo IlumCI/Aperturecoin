@@ -67,7 +67,9 @@ class LogTest(unittest.TestCase):
             D.ilog(np.int64(2 * ONE + 1))
 
     def test_softplus_matches_float(self):
-        xs = np.arange(-10 * ONE, 10 * ONE + 1, 293, dtype=np.int64)
+        # 320 divides 10 * ONE, so the range includes 0 - where the profile's
+        # exp overshoots 1 and the clamp matters.
+        xs = np.arange(-10 * ONE, 10 * ONE + 1, 320, dtype=np.int64)
         got = D.softplus(xs)
         want = np.log1p(np.exp(xs.astype(np.float64) / ONE)) * ONE
         # The profile's exp is a polynomial with about 2^-12 relative error,
@@ -180,6 +182,62 @@ class DeltaRuleTest(unittest.TestCase):
         zf = z / ONE
         want = of / rms * (gain / ONE) * (zf / (1 + np.exp(-zf)))
         self.assertLessEqual(np.max(np.abs(got - want * ONE)) / ONE, 0.05)
+
+
+class GoldenTest(unittest.TestCase):
+    """The exact values both implementations must reproduce.
+
+    These are literals, not computed, so a change in either implementation
+    is a failure rather than a silent new baseline. The C++ twin's test
+    carries the same literals.
+    """
+
+    def test_ilog(self):
+        ys = np.array([65536, 77881, 87381, 98304, 131072], dtype=np.int64)
+        self.assertEqual(D.ilog(ys).tolist(), [0, 11310, 18854, 26572, 45424])
+
+    def test_softplus(self):
+        xs = np.array([-196608, -65536, 0, 65536, 196608], dtype=np.int64)
+        self.assertEqual(D.softplus(xs).tolist(), [3190, 20542, 45424, 86078, 199798])
+
+    def test_l2norm(self):
+        x = np.array([[196608, -327680, 458752, 720896]], dtype=np.int64)
+        self.assertEqual(D.l2norm(x).reshape(-1).tolist(), [13765, -22942, 32119, 50473])
+
+    def test_conv(self):
+        x = np.array([[65536, -131072], [196608, 262144], [-327680, 393216],
+                      [458752, -524288]], dtype=np.int64)
+        w = np.array([[65536, 32768], [-32768, 131072], [16384, -16384]], dtype=np.int64)
+        self.assertEqual(D.conv1d_causal(x, w).reshape(-1).tolist(),
+                         [65536, -65536, 163840, -131072, -409600, 753664, 671744, 458752])
+
+    def test_delta_rule(self):
+        q = np.array([[[65536, 0, 32768, -32768]], [[32768, 16384, 0, 65536]]], dtype=np.int64)
+        k = np.array([[[58618, 29309, 0, 0]], [[0, 53511, 26755, -26755]]], dtype=np.int64)
+        v = np.array([[[131072, -65536, 0, 32768], [65536, 65536, -131072, 0]],
+                      [[0, 196608, 65536, -65536], [-32768, 0, 131072, 65536]]], dtype=np.int64)
+        alpha = np.array([[65536, 57344], [32768, 49152]], dtype=np.int64)
+        beta = np.array([[65536, 32768], [21845, 65536]], dtype=np.int64)
+        o, S = D.delta_rule(q, k, v, alpha, beta)
+        self.assertEqual(o.reshape(-1).tolist(),
+                         [58618, -29309, 0, 14655, 14655, 14655, -29309, 0,
+                          19133, -16254, -2229, 7013, 11130, 7786, -28947, -6688])
+        self.assertEqual(S.reshape(-1).tolist(),
+                         [58618, 22796, -3257, 3257, -29309, 42112, 28383, -28383,
+                          0, 17837, 8918, -8918, 14655, -12137, -9732, 9732,
+                          21982, -23092, -17041, 17041, 21982, 3664, -3664, 3664,
+                          -43963, 99696, 60838, -60838, 0, 53511, 26755, -26755])
+
+    def test_gated_norm(self):
+        o = np.array([[[58618, -29309, 0, 14655], [14655, 14655, -29309, 0]],
+                      [[19133, -16254, -2229, 7013], [11130, 7786, -28947, -6688]],
+                      ], dtype=np.int64)
+        z = np.array([[[65536, -65536, 32768, 0], [21845, 21845, 21845, 21845]],
+                      [[-32768, 16384, 0, 65536], [0, 0, 65536, -65536]]], dtype=np.int64)
+        gain = np.array([65536, 32768, 131072, 98304], dtype=np.int64)
+        self.assertEqual(D.gated_norm(o, z, gain).reshape(-1).tolist(),
+                         [83624, 7697, 0, 0, 10390, 5195, -41560, 0,
+                          -18065, -5719, 0, 38524, 0, 0, -169790, 10832])
 
 
 if __name__ == "__main__":

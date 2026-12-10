@@ -246,7 +246,8 @@ forward's `RmsNormRow` with `layers.N.norm` as the gain.
   number of terms is part of the profile.
 - `softplus(x) = ln(1 + exp(x))`, Q16: `x >= 0` gives
   `x + ilog(ONE + iexp_neg(-x))`, and `x < 0` gives
-  `ilog(ONE + iexp_neg(x))`.
+  `ilog(ONE + iexp_neg(x))`, with the argument clamped to `2 * ONE` because
+  the profile's `exp` overshoots 1 slightly at 0.
 
 Their backward passes are `dilog/ dy = rdiv(dlog, y)` and
 `dsoftplus/dx = sigmoid(x)`, so no new backward primitive is needed.
