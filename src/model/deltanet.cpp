@@ -48,7 +48,7 @@ int64_t Softplus(int64_t x)
     return x >= 0 ? x + ln : ln;
 }
 
-void L2Norm(std::vector<int64_t>& x)
+int64_t L2Norm(std::vector<int64_t>& x)
 {
     int64_t mx = 0;
     for (const int64_t v : x) mx = std::max(mx, v < 0 ? -v : v);
@@ -63,10 +63,11 @@ void L2Norm(std::vector<int64_t>& x)
     const int64_t n = intmodel::ISqrt(ss);
     if (n == 0) {
         std::fill(x.begin(), x.end(), 0);
-        return;
+        return 0;
     }
     const int64_t den = n << shift;
     for (int64_t& v : x) v = intmodel::RDiv(v * ONE, den);
+    return den;
 }
 
 std::vector<int64_t> Conv1dCausal(const std::vector<int64_t>& x, size_t rows, size_t channels,

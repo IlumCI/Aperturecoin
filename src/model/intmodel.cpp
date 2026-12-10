@@ -79,6 +79,152 @@ void RmsNormRow(int64_t* x, size_t d, const apm::Tensor& g)
     for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
 }
 
+void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
+{
+    int64_t mx = 0;
+    for (size_t c = 0; c < d; ++c) mx = std::max(mx, x[c] < 0 ? -x[c] : x[c]);
+    const int shift = std::max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (size_t c = 0; c < d; ++c) {
+        const int64_t xs = x[c] >> shift;
+        ss += xs * xs;
+    }
+    const int64_t mean = ss / static_cast<int64_t>(d);
+    int64_t rms = ISqrt(mean + (EPS_Q32 >> std::min(2 * shift, 62)));
+    rms = std::max<int64_t>(rms, 1) << shift;
+    for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
+    rms_out = rms;
+}
+
+/** The linear-attention layer's forward cache (Gated DeltaNet). */
+struct LinearCache {
+    std::vector<int64_t> q, k, v, z;    //!< post conv, silu and norm
+    std::vector<int64_t> conv;          //!< the conv's output before the silu: T x CH
+    std::vector<int64_t> beta, alpha;   //!< T x NV
+    std::vector<int64_t> sp, a_arg;     //!< softplus(a + dt) and its argument: T x NV
+    std::vector<int64_t> o;             //!< the delta rule's output: T x NV*DV
+    std::vector<int64_t> on_rms;        //!< the output norm's rms: T * NV
+    std::vector<int64_t> q_den, k_den;  //!< the L2 denominators: T * NK
+    std::vector<int8_t> qp_q, kp_q, vp_q, zp_q, bp_q, ap_q, o_q;
+    std::vector<int64_t> qp_m, kp_m, vp_m, zp_m, bp_m, ap_m, o_m;
+};
+
+/**
+ * The Gated DeltaNet block, after the projections and before the output
+ * projection: the conv, the norms, the gates, the delta rule and the z-gated
+ * norm. Shared by the inference forward (IntModel::LinearAttention) and the
+ * training forward (LayerFwd), so the two cannot disagree; `cache` is null on
+ * the inference path.
+ */
+void DeltaNetCore(const apm::Model& model, const std::string& p, size_t T,
+                  const Mat& qp, const Mat& kp, const Mat& vp, const Mat& zp,
+                  const Mat& bp, const Mat& ap, Mat& out, LinearCache* cache)
+{
+    const apm::Config& c = model.GetConfig();
+    const size_t NK = c.linear_attention_k_heads, NV = c.linear_attention_v_heads;
+    const size_t DK = c.linear_attention_key_dim, DV = c.linear_attention_value_dim;
+    const size_t KW = c.linear_attention_conv_kernel;
+    const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+
+    // The causal conv over [q, k, v], with the weight's per-channel exponent.
+    Mat mixed(T * CH);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t ch = 0; ch < CH; ++ch) {
+            mixed[t * CH + ch] = ch < KD ? qp[t * KD + ch]
+                                 : ch < 2 * KD ? kp[t * KD + ch - KD]
+                                               : vp[t * VD + ch - 2 * KD];
+        }
+    }
+    const apm::Tensor& cw = *model.Get(p + "conv.q");
+    const apm::Tensor& cs = *model.Get(p + "conv.s");
+    Mat conv(T * CH, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t j = 0; j < KW; ++j) {
+            if (t < j) continue;
+            for (size_t ch = 0; ch < CH; ++ch) {
+                conv[t * CH + ch] += static_cast<int64_t>(cw.i8()[j * CH + ch]) * mixed[(t - j) * CH + ch];
+            }
+        }
+    }
+    for (size_t i = 0; i < conv.size(); ++i) {
+        const int64_t e = cs.i64(i % CH);
+        conv[i] = e >= 0 ? (conv[i] << e) : RDiv(conv[i], int64_t{1} << -e);
+    }
+    if (cache) cache->conv = conv;
+    for (size_t i = 0; i < conv.size(); ++i) conv[i] = Silu(conv[i]);
+
+    // q and k are L2-normalized per k head; v is taken as it is.
+    Mat q(T * KD), k(T * KD), v(T * VD);
+    if (cache) {
+        cache->q_den.assign(T * NK, 0);
+        cache->k_den.assign(T * NK, 0);
+    }
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t kh = 0; kh < NK; ++kh) {
+            std::vector<int64_t> qr(&conv[t * CH + kh * DK], &conv[t * CH + (kh + 1) * DK]);
+            const int64_t qden = deltanet::L2Norm(qr);
+            if (cache) cache->q_den[t * NK + kh] = qden;
+            std::copy(qr.begin(), qr.end(), &q[t * KD + kh * DK]);
+            std::vector<int64_t> kr(&conv[t * CH + KD + kh * DK], &conv[t * CH + KD + (kh + 1) * DK]);
+            const int64_t kden = deltanet::L2Norm(kr);
+            if (cache) cache->k_den[t * NK + kh] = kden;
+            std::copy(kr.begin(), kr.end(), &k[t * KD + kh * DK]);
+        }
+        for (size_t d = 0; d < VD; ++d) v[t * VD + d] = conv[t * CH + 2 * KD + d];
+    }
+
+    // The gates: beta is a sigmoid, and alpha is exp(-A softplus(a + dt))
+    // with A >= 0, so the exponent is non-positive and IExpNeg is exact.
+    const apm::Tensor& dt = *model.Get(p + "dt_bias");
+    const apm::Tensor& as = *model.Get(p + "a_scale");
+    Mat alpha(T * NV), beta(T * NV);
+    if (cache) {
+        cache->sp.assign(T * NV, 0);
+        cache->a_arg.assign(T * NV, 0);
+    }
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NV; ++hh) {
+            beta[t * NV + hh] = Sigmoid(bp[t * NV + hh]);
+            const int64_t arg = ap[t * NV + hh] + dt.i64(hh);
+            const int64_t sp = deltanet::Softplus(arg);
+            if (cache) {
+                cache->a_arg[t * NV + hh] = arg;
+                cache->sp[t * NV + hh] = sp;
+            }
+            alpha[t * NV + hh] = IExpNeg(RDiv(as.i64(hh) * sp, ONE));
+        }
+    }
+    if (cache) {
+        cache->q = q;
+        cache->k = k;
+        cache->v = v;
+        cache->z = zp;
+        cache->alpha = alpha;
+        cache->beta = beta;
+    }
+
+    // The delta rule, then the z-gated norm.
+    std::vector<int64_t> state(NV * DV * DK, 0), o;
+    deltanet::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o);
+    if (cache) cache->o = o;
+    out.assign(T * VD, 0);
+    const apm::Tensor& gain = *model.Get(p + "norm");
+    if (cache) cache->on_rms.assign(T * NV, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NV; ++hh) {
+            std::vector<int64_t> orow(&o[(t * NV + hh) * DV], &o[(t * NV + hh + 1) * DV]);
+            if (cache) {
+                RmsNormRowFwd(orow.data(), DV, gain, cache->on_rms[t * NV + hh]);
+            } else {
+                RmsNormRow(orow.data(), DV, gain);
+            }
+            for (size_t d = 0; d < DV; ++d) {
+                out[t * VD + hh * DV + d] = RDiv(orow[d] * Silu(zp[t * VD + hh * DV + d]), ONE);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int64_t FloorDiv(int64_t a, int64_t b)
@@ -631,10 +777,7 @@ void IntModel::LinearAttention(uint32_t l, const Mat& h, size_t T, uint16_t op0,
 {
     const apm::Config& c = Config();
     const size_t H = c.hidden_size;
-    const size_t NK = c.linear_attention_k_heads, NV = c.linear_attention_v_heads;
-    const size_t DK = c.linear_attention_key_dim, DV = c.linear_attention_value_dim;
-    const size_t KW = c.linear_attention_conv_kernel;
-    const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+    const size_t VD = c.linear_attention_v_heads * c.linear_attention_value_dim;
     const std::string p = strprintf("layers.%u.", l);
     auto linear = [&](const Mat& in, size_t din, uint16_t op) {
         std::vector<int8_t> q;
@@ -654,78 +797,10 @@ void IntModel::LinearAttention(uint32_t l, const Mat& h, size_t T, uint16_t op0,
     const Mat zp = linear(h, H, op0 + 3);
     const Mat bp = linear(h, H, op0 + 4);
     const Mat ap = linear(h, H, op0 + 5);
-
-    // The causal conv over [q, k, v] and then the SiLU. The conv's weight is
-    // an int8 count with a per-channel power-of-two exponent, like every
-    // weight: the value is count * 2^exponent.
-    Mat mixed(T * CH);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t ch = 0; ch < CH; ++ch) {
-            mixed[t * CH + ch] = ch < KD ? qp[t * KD + ch]
-                                 : ch < 2 * KD ? kp[t * KD + ch - KD]
-                                               : vp[t * VD + ch - 2 * KD];
-        }
-    }
-    const apm::Tensor& cw = *m_model->Get(p + "conv.q");
-    const apm::Tensor& cs = *m_model->Get(p + "conv.s");
-    Mat conv(T * CH, 0);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t j = 0; j < KW; ++j) {
-            if (t < j) continue;
-            for (size_t ch = 0; ch < CH; ++ch) {
-                conv[t * CH + ch] += static_cast<int64_t>(cw.i8()[j * CH + ch]) * mixed[(t - j) * CH + ch];
-            }
-        }
-    }
-    for (size_t i = 0; i < conv.size(); ++i) {
-        const int64_t e = cs.i64(i % CH);
-        conv[i] = e >= 0 ? (conv[i] << e) : RDiv(conv[i], int64_t{1} << -e);
-        conv[i] = Silu(conv[i]);
-    }
-
-    // q and k are L2-normalized per k head; v is taken as it is.
-    Mat q(T * KD), k(T * KD), v(T * VD);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t kh = 0; kh < NK; ++kh) {
-            std::vector<int64_t> qr(&conv[t * CH + kh * DK], &conv[t * CH + (kh + 1) * DK]);
-            deltanet::L2Norm(qr);
-            std::copy(qr.begin(), qr.end(), &q[t * KD + kh * DK]);
-            std::vector<int64_t> kr(&conv[t * CH + KD + kh * DK], &conv[t * CH + KD + (kh + 1) * DK]);
-            deltanet::L2Norm(kr);
-            std::copy(kr.begin(), kr.end(), &k[t * KD + kh * DK]);
-        }
-        for (size_t d = 0; d < VD; ++d) v[t * VD + d] = conv[t * CH + 2 * KD + d];
-    }
-
-    // The gates: beta is a sigmoid, and alpha is exp(-A softplus(a + dt))
-    // with A >= 0, so the exponent is non-positive and IExpNeg is exact.
-    const apm::Tensor& dt = *m_model->Get(p + "dt_bias");
-    const apm::Tensor& as = *m_model->Get(p + "a_scale");
-    std::vector<int64_t> alpha(T * NV), beta(T * NV);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t hh = 0; hh < NV; ++hh) {
-            beta[t * NV + hh] = Sigmoid(bp[t * NV + hh]);
-            const int64_t sp = deltanet::Softplus(ap[t * NV + hh] + dt.i64(hh));
-            alpha[t * NV + hh] = IExpNeg(RDiv(as.i64(hh) * sp, ONE));
-        }
-    }
-
-    // The delta rule, then the z-gated norm and the output projection.
-    std::vector<int64_t> state(NV * DV * DK, 0), o;
-    deltanet::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o);
-    const apm::Tensor& gain = *m_model->Get(p + "norm");
-    Mat on(T * VD);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t hh = 0; hh < NV; ++hh) {
-            std::vector<int64_t> orow(&o[(t * NV + hh) * DV], &o[(t * NV + hh + 1) * DV]);
-            RmsNormRow(orow.data(), DV, gain);
-            for (size_t d = 0; d < DV; ++d) {
-                on[t * VD + hh * DV + d] = RDiv(orow[d] * Silu(zp[t * VD + hh * DV + d]), ONE);
-            }
-        }
-    }
-    const Mat out = linear(on, VD, op0 + 6);
-    for (size_t z = 0; z < x.size(); ++z) x[z] += out[z];
+    Mat flat;
+    DeltaNetCore(*m_model, p, T, qp, kp, vp, zp, bp, ap, flat, nullptr);
+    const Mat o = linear(flat, VD, op0 + 6);
+    for (size_t z = 0; z < x.size(); ++z) x[z] += o[z];
 }
 
 std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
@@ -821,22 +896,6 @@ uint32_t IntModel::Decode(const std::vector<uint32_t>& ids) const
 namespace {
 
 /** RMSNorm over one row, returning the rms that was used. */
-void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
-{
-    int64_t mx = 0;
-    for (size_t c = 0; c < d; ++c) mx = std::max(mx, x[c] < 0 ? -x[c] : x[c]);
-    const int shift = std::max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
-    int64_t ss = 0;
-    for (size_t c = 0; c < d; ++c) {
-        const int64_t xs = x[c] >> shift;
-        ss += xs * xs;
-    }
-    const int64_t mean = ss / static_cast<int64_t>(d);
-    int64_t rms = ISqrt(mean + (EPS_Q32 >> std::min(2 * shift, 62)));
-    rms = std::max<int64_t>(rms, 1) << shift;
-    for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
-    rms_out = rms;
-}
 
 /**
  * The gradient of RMSNorm over one row.
@@ -1067,6 +1126,7 @@ void QuantizeGradRows(const std::vector<int64_t>& raw, size_t rows, size_t cols,
 
 /** What one layer's backward pass needs from its forward pass. */
 struct LayerCache {
+    LinearCache dn;             //!< the linear-attention layer, when this layer is one
     std::vector<int64_t> x;      //!< the layer's input
     std::vector<int64_t> h;      //!< the input norm's output
     std::vector<int64_t> h_rms;  //!< the rms of the input norm
@@ -1138,6 +1198,11 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     const size_t FF = cfg.intermediate_size;
     const std::string p = strprintf("layers.%u.", l);
     const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
+    // The feed-forward block's ops follow the attention half's; a hybrid
+    // stack's half has a different width. The backward of a linear layer is
+    // not implemented yet (Backprop refuses a hybrid model), but the op
+    // bases have to be right for the layers it does run.
+    const uint16_t ffn0 = static_cast<uint16_t>(op0 + (cfg.IsLinearLayer(l) ? 7 : 4));
 
     c.x = x;
     c.h = x;
@@ -1145,6 +1210,24 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     for (size_t t = 0; t < T; ++t)
         RmsNormRowFwd(&c.h[t * H], H, *ctx.model->Get(p + "input_norm"), c.h_rms[t]);
 
+    if (cfg.IsLinearLayer(l)) {
+        const size_t KD = cfg.linear_attention_k_heads * cfg.linear_attention_key_dim;
+        const size_t VD = cfg.linear_attention_v_heads * cfg.linear_attention_value_dim;
+        const size_t NV = cfg.linear_attention_v_heads;
+        Mat qp, kp, vp, zp, bp, ap;
+        LinearFwd(c.h.data(), T, H, KD, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], c.dn.qp_q, c.dn.qp_m, qp, ctx.products);
+        LinearFwd(c.h.data(), T, H, KD, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], c.dn.kp_q, c.dn.kp_m, kp, ctx.products);
+        LinearFwd(c.h.data(), T, H, VD, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], c.dn.vp_q, c.dn.vp_m, vp, ctx.products);
+        LinearFwd(c.h.data(), T, H, VD, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], c.dn.zp_q, c.dn.zp_m, zp, ctx.products);
+        LinearFwd(c.h.data(), T, H, NV, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], c.dn.bp_q, c.dn.bp_m, bp, ctx.products);
+        LinearFwd(c.h.data(), T, H, NV, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], c.dn.ap_q, c.dn.ap_m, ap, ctx.products);
+        Mat flat;
+        DeltaNetCore(*ctx.model, p, T, qp, kp, vp, zp, bp, ap, flat, &c.dn);
+        Mat o;
+        LinearFwd(flat.data(), T, VD, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], c.dn.o_q, c.dn.o_m, o, ctx.products);
+        c.x1.assign(T * H, 0);
+        for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+    } else {
     Mat q, k, v;
     LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], c.q_q, c.m_q, q, ctx.products);
     LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], c.q_k, c.m_k, k, ctx.products);
@@ -1217,6 +1300,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], c.o_q, c.o_m, o, ctx.products);
     c.x1.assign(T * H, 0);
     for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+    }
 
     c.h2 = c.x1;
     c.h2_rms.resize(T);
@@ -1228,7 +1312,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         const uint32_t E = cfg.num_experts, K = cfg.num_experts_per_tok;
         const size_t EF = cfg.moe_intermediate_size;
         Mat router;
-        LinearFwd(c.h2.data(), T, H, E, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], c.router_q, c.router_m,
+        LinearFwd(c.h2.data(), T, H, E, (*ctx.ops)[ffn0], *(*ctx.scales)[ffn0], c.router_q, c.router_m,
                   router, ctx.products);
         c.router_logits = router;
         c.moe_chosen.assign(T, {});
@@ -1249,7 +1333,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
             ec.h.resize(n * H);
             for (size_t i = 0; i < n; ++i)
                 std::copy(&c.h2[ec.tokens[i] * H], &c.h2[ec.tokens[i] * H] + H, &ec.h[i * H]);
-            const uint16_t ebase = static_cast<uint16_t>(op0 + 5 + 3 * e);
+            const uint16_t ebase = static_cast<uint16_t>(ffn0 + 1 + 3 * e);
             LinearFwd(ec.h.data(), n, H, EF, (*ctx.ops)[ebase + 0], *(*ctx.scales)[ebase + 0], ec.g_q, ec.g_m, ec.g, ctx.products);
             LinearFwd(ec.h.data(), n, H, EF, (*ctx.ops)[ebase + 1], *(*ctx.scales)[ebase + 1], ec.u_q, ec.u_m, ec.u, ctx.products);
             ec.gu.assign(n * EF, 0);
@@ -1265,7 +1349,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         }
         if (cfg.shared_expert_intermediate_size > 0) {
             const size_t SEF = cfg.shared_expert_intermediate_size;
-            uint16_t sbase = static_cast<uint16_t>(op0 + 5 + 3 * E);
+            uint16_t sbase = static_cast<uint16_t>(ffn0 + 1 + 3 * E);
             c.sh_gate_weight.assign(T, ONE);
             if (cfg.shared_expert_gate) {
                 Mat gs;
@@ -1288,15 +1372,15 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     }
 
     Mat g, u;
-    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], c.g_q, c.g_m, g, ctx.products);
-    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], c.u_q, c.u_m, u, ctx.products);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[ffn0 + 0], *(*ctx.scales)[ffn0 + 0], c.g_q, c.g_m, g, ctx.products);
+    LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[ffn0 + 1], *(*ctx.scales)[ffn0 + 1], c.u_q, c.u_m, u, ctx.products);
     c.g = g;
     c.u = u;
     c.gu.assign(T * FF, 0);
     for (size_t i = 0; i < T * FF; ++i) c.gu[i] = RDiv(Silu(g[i]) * u[i], ONE);
 
     Mat dn;
-    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], c.dn_q, c.dn_m, dn, ctx.products);
+    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[ffn0 + 2], *(*ctx.scales)[ffn0 + 2], c.dn_q, c.dn_m, dn, ctx.products);
     x.assign(T * H, 0);
     for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + dn[i];
 }
@@ -1310,6 +1394,11 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     const size_t FF = cfg.intermediate_size;
     const std::string p = strprintf("layers.%u.", l);
     const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
+    // The feed-forward block's ops follow the attention half's; a hybrid
+    // stack's half has a different width. The backward of a linear layer is
+    // not implemented yet (Backprop refuses a hybrid model), but the op bases
+    // have to be right for the layers it does run.
+    const uint16_t ffn0 = static_cast<uint16_t>(op0 + (cfg.IsLinearLayer(l) ? 7 : 4));
 
     // --- the feed-forward part
     Mat dh2(T * H, 0);
@@ -1338,7 +1427,7 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
                 }
                 dlogits[t * E + e] = RDiv(dp, ONE);
             }
-            const uint16_t ebase = static_cast<uint16_t>(op0 + 5 + 3 * e);
+            const uint16_t ebase = static_cast<uint16_t>(ffn0 + 1 + 3 * e);
             const std::string ep = strprintf("%sexperts.%u.", p.c_str(), e);
             Mat dgu, ddown;
             LinearBwd(ddn, ec.dn_m, ec.gu, (*ctx.ops)[ebase + 2], *(*ctx.scales)[ebase + 2], n, EF, H, dgu, ddown);
@@ -1365,7 +1454,7 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
             const size_t SEF = cfg.shared_expert_intermediate_size;
             // The op order mirrors the forward's exactly: the gate first (if
             // there is one), then the three projections.
-            uint16_t sbase = static_cast<uint16_t>(op0 + 5 + 3 * E);
+            uint16_t sbase = static_cast<uint16_t>(ffn0 + 1 + 3 * E);
             const uint16_t gate_op = sbase;
             if (cfg.shared_expert_gate) ++sbase;
             Mat dsd(T * H);
@@ -1557,13 +1646,27 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
         const unsigned int rows = static_cast<unsigned int>(P);
         // The quantized inputs, in forward order: the trace's op is the
         // matmul's index in the model, which is the index the ticket names.
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 0), rows, static_cast<unsigned int>(H), c.q_q});
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 1), rows, static_cast<unsigned int>(H), c.q_k});
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 2), rows, static_cast<unsigned int>(H), c.q_v});
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 3), rows, static_cast<unsigned int>(QD), c.o_q});
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 4), rows, static_cast<unsigned int>(H), c.g_q});
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 5), rows, static_cast<unsigned int>(H), c.u_q});
-        trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 6), rows, static_cast<unsigned int>(FF), c.dn_q});
+        const uint16_t ffn0 = static_cast<uint16_t>(op0 + (cfg.IsLinearLayer(l) ? 7 : 4));
+        if (cfg.IsLinearLayer(l)) {
+            // The linear-attention half's seven matmuls, in op order.
+            const unsigned int VD = static_cast<unsigned int>(cfg.linear_attention_v_heads *
+                                                              cfg.linear_attention_value_dim);
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 0), rows, static_cast<unsigned int>(H), c.dn.qp_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 1), rows, static_cast<unsigned int>(H), c.dn.kp_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 2), rows, static_cast<unsigned int>(H), c.dn.vp_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 3), rows, static_cast<unsigned int>(H), c.dn.zp_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 4), rows, static_cast<unsigned int>(H), c.dn.bp_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 5), rows, static_cast<unsigned int>(H), c.dn.ap_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 6), rows, VD, c.dn.o_q});
+        } else {
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 0), rows, static_cast<unsigned int>(H), c.q_q});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 1), rows, static_cast<unsigned int>(H), c.q_k});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 2), rows, static_cast<unsigned int>(H), c.q_v});
+            trace->push_back(OpTrace{static_cast<uint16_t>(op0 + 3), rows, static_cast<unsigned int>(QD), c.o_q});
+        }
+        trace->push_back(OpTrace{static_cast<uint16_t>(ffn0 + 0), rows, static_cast<unsigned int>(H), c.g_q});
+        trace->push_back(OpTrace{static_cast<uint16_t>(ffn0 + 1), rows, static_cast<unsigned int>(H), c.u_q});
+        trace->push_back(OpTrace{static_cast<uint16_t>(ffn0 + 2), rows, static_cast<unsigned int>(FF), c.dn_q});
     }
     return true;
 }
@@ -1574,13 +1677,6 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
                               std::string& error) const
 {
     trace.clear();
-    if (Config().linear_attention_period > 1) {
-        // The inference forward of a linear-attention layer exists; its
-        // training forward and backward do not yet, and computing the
-        // attention one instead would be a wrong answer, not a missing one.
-        error = "the linear-attention training forward is not implemented";
-        return false;
-    }
     const size_t T = ids.size();
     if (T < 2) {
         error = "the training forward pass needs a sequence of at least two tokens";

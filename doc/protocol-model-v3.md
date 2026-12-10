@@ -289,12 +289,15 @@ the Python reference in `contrib/aperture-model/aperture_model/deltanet.py`
 and the C++ in `src/model/intmodel.cpp` have to agree bit for bit, and the
 golden vectors decide it.
 
-Status: **the equations are specified and the inference forward is
-implemented in both languages** (`IntModel::LinearAttention`,
-`IntModel.linear_attn`), with a hybrid fixture pinned by the image's weights
-root and the logits' hash in both tests. The training forward, the backward
-pass and the GPU kernel are not implemented. The full-attention layers of the
-hybrid are the existing profile, unchanged.
+Status: **the equations are specified and the forward is implemented in both
+languages, inference and training** (`IntModel::LinearAttention`,
+`IntModel.linear_attn`; `DeltaNetCore` and `_delta_net_core` are the shared
+core, and the training forward also emits the proof-of-work trace). The hybrid
+fixture is pinned by the image's weights root, the logits' hash and two panel
+hashes in both tests. The backward pass and the GPU kernel are not
+implemented, and a hybrid model's backward refuses rather than computing the
+attention one. The full-attention layers of the hybrid are the existing
+profile, unchanged.
 
 Forward pass
 ------------

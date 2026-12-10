@@ -407,18 +407,53 @@ class IntModel:
         The C++ twin is IntModel::LinearAttention (src/model/intmodel.cpp);
         the two do the same arithmetic in the same order.
         """
-        c = self.c
-        NK, NV = c["linear_attention_k_heads"], c["linear_attention_v_heads"]
-        DK, DV = c["linear_attention_key_dim"], c["linear_attention_value_dim"]
-        CK = c["linear_attention_conv_kernel"]
-        KD, VD = NK * DK, NV * DV
-        CH = 2 * KD + VD
         qp = self.linear(h, p + "q_proj")
         kp = self.linear(h, p + "k_proj")
         vp = self.linear(h, p + "v_proj")
         zp = self.linear(h, p + "z_proj")
         bp = self.linear(h, p + "b_proj")
         ap = self.linear(h, p + "a_proj")
+        y = self._delta_net_core(p, T, qp, kp, vp, zp, bp, ap)
+        return self.linear(y, p + "o_proj")
+
+    def _linear_attn_train(self, x, i):
+        """The linear-attention half of a layer's training forward.
+
+        Mirrors the inference forward and the node's DeltaNetCore; the
+        projections go through `_lin` so the trace keeps their quantized
+        inputs, which is what the proof of work's panel is cut from.
+        Returns (x after the block, cache).
+        """
+        c = self.c
+        T = x.shape[0]
+        p = f"layers.{i}."
+        VD = c["linear_attention_v_heads"] * c["linear_attention_value_dim"]
+        h = I.rmsnorm(x, self.t[p + "input_norm"])
+        qp, qq, qm = self._lin(h, p + "q_proj")
+        kp, kq, km = self._lin(h, p + "k_proj")
+        vp, vq, vm = self._lin(h, p + "v_proj")
+        zp, zq, zm = self._lin(h, p + "z_proj")
+        bp, bq, bm = self._lin(h, p + "b_proj")
+        ap, aq, am = self._lin(h, p + "a_proj")
+        y = self._delta_net_core(p, T, qp, kp, vp, zp, bp, ap)
+        o, oq, om = self._lin(y, p + "o_proj")
+        cache = {"proj_q": [qq, kq, vq, zq, bq, aq, oq],
+                 "proj_m": [qm, km, vm, zm, bm, am, om],
+                 "proj_in": [h, h, h, h, h, h, y], "proj_out": VD}
+        return x + o, cache
+
+    def _delta_net_core(self, p, T, qp, kp, vp, zp, bp, ap):
+        """The block after the projections: conv, norms, gates, delta rule, gated norm.
+
+        Shared by the inference forward and the training forward, so the two
+        cannot disagree - the C++ twin is DeltaNetCore.
+        """
+        c = self.c
+        NK, NV = c["linear_attention_k_heads"], c["linear_attention_v_heads"]
+        DK, DV = c["linear_attention_key_dim"], c["linear_attention_value_dim"]
+        CK = c["linear_attention_conv_kernel"]
+        KD, VD = NK * DK, NV * DV
+        CH = 2 * KD + VD
         mixed = np.concatenate([qp[:, :KD], kp, vp], axis=1)
         cw = self.t[p + "conv.q"].astype(np.int64)
         ce = np.asarray(self.t[p + "conv.s"], dtype=np.int64)
@@ -452,7 +487,7 @@ class IntModel:
             for hh in range(NV):
                 row = I.rmsnorm(o[t, hh], gain)
                 y[t, hh * DV:(hh + 1) * DV] = I.rdiv(row * I.silu(zp[t, hh * DV:(hh + 1) * DV]), I.ONE)
-        return self.linear(y, p + "o_proj")
+        return y
 
     def logits(self, ids):
         """The decoder head's logits for the last token, one per vocabulary entry."""
@@ -513,10 +548,25 @@ class IntModel:
         H = c["hidden_size"]
         QD = c["num_attention_heads"] * c["head_dim"]
         FF = c["intermediate_size"]
+        VD = c.get("linear_attention_v_heads", 0) * c.get("linear_attention_value_dim", 0)
         out = []
-        for _ in range(c["num_hidden_layers"]):
-            out.extend([H, H, H, QD, H, H, FF])
+        for l in range(c["num_hidden_layers"]):
+            # A linear-attention layer's seven matmuls: q, k, v, z, b, a and
+            # the output. The output consumes the gated norm of v.
+            out.extend([H, H, H, H, H, H, VD] if self.is_linear_layer(l) else [H, H, H, QD])
+            out.extend([H, H, FF])
         return out
+
+    def layer_op_base(self, l):
+        """The first op of layer l: the prefix sum of the per-layer op counts."""
+        c = self.c
+        E = c.get("num_experts", 0)
+        ffn = 3 if E <= 1 else 1 + 3 * E + (
+            3 + (1 if c.get("shared_expert_gate", 0) else 0) if c.get("shared_expert_intermediate_size", 0) > 0 else 0)
+        n = 0
+        for i in range(l):
+            n += (7 if self.is_linear_layer(i) else 4) + ffn
+        return n
 
     def training_trace(self, ids, boundaries=None):
         """The training forward pass: every weight matmul's quantized input.
@@ -557,20 +607,31 @@ class IntModel:
             blocks[0] = np.array(x, copy=True)
         trace = []
         for i in range(c["num_hidden_layers"]):
-            assert not self.is_linear_layer(i), "the linear-attention training forward is not implemented"
-            x, cache = self._layer_fwd(x, i)
+            base = self.layer_op_base(i)
+            if self.is_linear_layer(i):
+                x, cache = self._linear_attn_train(x, i)
+                for j, one in enumerate(cache["proj_q"]):
+                    trace.append((base + j, P, d_ins[base + j],
+                                  one.reshape(P, d_ins[base + j])))
+                x, cache = self._ffn_fwd(x, i, cache)
+                ffn_base = base + 7
+            else:
+                x, cache = self._layer_fwd(x, i)
+                _, q_q, _, k_q, _, v_q, _ = cache["qkv"]
+                _, o_q, _ = cache["o_proj"]
+                for j, one in enumerate((q_q, k_q, v_q, o_q)):
+                    trace.append((base + j, P, d_ins[base + j],
+                                  one.reshape(P, d_ins[base + j])))
+                ffn_base = base + 4
             if boundaries is not None and (i + 1) in boundaries:
                 blocks[i + 1] = np.array(x, copy=True)
-            _, q_q, _, k_q, _, v_q, _ = cache["qkv"]
-            _, o_q, _ = cache["o_proj"]
             _, _, g_q, _, _, u_q, _ = cache["ffn"]
             _, dn_q, _ = cache["down_proj"]
-            base = i * 7
-            for j, one in enumerate((q_q, k_q, v_q, o_q, g_q, u_q, dn_q)):
+            for j, one in enumerate((g_q, u_q, dn_q)):
                 # The quantization is (T, groups, GROUP); the activation is
                 # (T, d_in), row after row.
-                trace.append((base + j, P, d_ins[base + j],
-                              one.reshape(P, d_ins[base + j])))
+                trace.append((ffn_base + j, P, d_ins[ffn_base + j],
+                              one.reshape(P, d_ins[ffn_base + j])))
         if boundaries is not None:
             return trace, [blocks[b] for b in boundaries]
         return trace
@@ -613,6 +674,17 @@ class IntModel:
         cache["o_proj"] = (att.reshape(T, H * D), o_q, o_m)
         x1 = x + o
 
+        return self._ffn_fwd(x1, i, cache)
+
+    def _ffn_fwd(self, x1, i, cache):
+        """The feed-forward block of a layer, from the post-norm input.
+
+        Shared by the attention and the linear-attention layers, so the two
+        cannot disagree about it.
+        """
+        c = self.c
+        T = x1.shape[0]
+        p = f"layers.{i}."
         h2, h2_rms = I.rmsnorm_fwd(x1, self.t[p + "post_norm"])
         cache["post_norm"] = (x1, h2_rms)
         E = c.get("num_experts", 0)
@@ -836,7 +908,7 @@ class IntModel:
         # --- the layers
         caches = []
         for i in range(c["num_hidden_layers"]):
-            assert not self.is_linear_layer(i), "the linear-attention training forward is not implemented"
+            assert not self.is_linear_layer(i), "the linear-attention backward pass is not implemented"
             x, cache = self._layer_fwd(x, i)
             caches.append(cache)
 

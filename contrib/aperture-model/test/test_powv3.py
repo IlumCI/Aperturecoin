@@ -362,11 +362,19 @@ class HybridLayerTest(unittest.TestCase):
         self.assertEqual(apm.blake3_hex(np.asarray(logits, dtype=np.int64).tobytes()),
                          "a84e1a950a50e05d666219af79947ed41ad322ae66d83b12f46f3dd0a1f1dcb6")
 
-    def test_the_training_forward_refuses(self):
-        # The linear-attention training forward is not implemented, and the
-        # reference says so rather than running the attention path on it.
-        with self.assertRaises(AssertionError):
-            self.model.training_trace([1, 2, 3])
+    def test_the_training_forward(self):
+        # The training forward covers every op of the model, linear-attention
+        # layers included: the layer's seven projections and the feed-forward
+        # block, in op order. The panels are pinned, shared with the node's test.
+        ids = [ord(ch) for ch in "ApertureCoin"] + [self.model.c["eos_token_id"]]
+        trace = self.model.training_trace(ids)
+        self.assertEqual(len(trace), len(self.model.op_d_ins()))
+        self.assertEqual([t[0] for t in trace], list(range(len(trace))))
+        for op, golden in ((0, "6de0626278eac7d554498428f68b9c65f19b5f82dd1b13151a47f96a93e7ad4a"),
+                           (10, "ef2bc5cbc73babec6be8582723bee8e1fc58b2231fa39ad9dde8fffcaf861907")):
+            pn = panel(trace, op, 0, 0, 8)
+            self.assertIsNotNone(pn)
+            self.assertEqual(apm.blake3_hex(pn.tobytes()), golden)
 
 
 if __name__ == "__main__":

@@ -31,8 +31,11 @@ int64_t ILog(int64_t y);
 /** ln(1 + exp(x)) in Q16. */
 int64_t Softplus(int64_t x);
 
-/** L2-normalize one Q16 row in place. */
-void L2Norm(std::vector<int64_t>& x);
+/**
+ * L2-normalize one Q16 row in place, returning the denominator it divided
+ * by (zero for a zero row), which the backward needs.
+ */
+int64_t L2Norm(std::vector<int64_t>& x);
 
 /**
  * Causal depthwise conv.

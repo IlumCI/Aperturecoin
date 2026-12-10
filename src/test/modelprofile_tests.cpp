@@ -1162,22 +1162,32 @@ BOOST_AUTO_TEST_CASE(powv3_the_training_and_inference_forwards_agree)
     // forward (RunStage -> Layer). If the two disagreed by one bit, an honest
     // stage could never be verified, so they have to be identical at every
     // layer boundary.
-    const auto model = TinyDecoderModel();
-    const std::vector<uint32_t> ids = model->TokenizeBytes("proof of useful work");
-    const size_t T = ids.size(), P = T - 1;
-    const uint32_t layers = model->Config().num_hidden_layers;
-    std::vector<uint32_t> boundaries;
-    for (uint32_t l = 0; l <= layers; ++l) boundaries.push_back(l);
-    std::vector<intmodel::OpTrace> trace;
-    std::vector<std::vector<int64_t>> blocks;
-    std::string error;
-    BOOST_REQUIRE_MESSAGE(model->TrainingTrace(ids, trace, boundaries, blocks, error), error);
-    BOOST_REQUIRE_EQUAL(blocks.size(), boundaries.size());
-    std::vector<int64_t> x = model->Tokens(std::vector<uint32_t>(ids.begin(), ids.begin() + P));
-    BOOST_CHECK(blocks[0] == x);
-    for (uint32_t l = 0; l < layers; ++l) {
-        model->Layer(l, x, P);
-        BOOST_CHECK_MESSAGE(x == blocks[l + 1], "the forwards disagree at layer " << l);
+    // Both fixtures: the plain decoder and the hybrid, whose linear
+    // attention has its own training and inference implementations that the
+    // shared core keeps together.
+    for (const std::vector<unsigned char>& image : {intmodel::BuildTinyDecoderModel(1),
+                                                   intmodel::BuildTinyHybridModel(1)}) {
+        auto apm_model = std::make_unique<apm::Model>();
+        std::string error;
+        BOOST_REQUIRE(apm_model->Load(image, error));
+        intmodel::IntModel model;
+        BOOST_REQUIRE(model.Init(std::move(apm_model), error));
+        const std::vector<uint32_t> ids = model.TokenizeBytes("proof of useful work");
+        const size_t T = ids.size(), P = T - 1;
+        const uint32_t layers = model.Config().num_hidden_layers;
+        std::vector<uint32_t> boundaries;
+        for (uint32_t l = 0; l <= layers; ++l) boundaries.push_back(l);
+        std::vector<intmodel::OpTrace> trace;
+        std::vector<std::vector<int64_t>> blocks;
+        BOOST_REQUIRE_MESSAGE(model.TrainingTrace(ids, trace, boundaries, blocks, error), error);
+        BOOST_REQUIRE_EQUAL(blocks.size(), boundaries.size());
+        BOOST_CHECK_EQUAL(trace.size(), model.Ops().size());
+        std::vector<int64_t> x = model.Tokens(std::vector<uint32_t>(ids.begin(), ids.begin() + P));
+        BOOST_CHECK(blocks[0] == x);
+        for (uint32_t l = 0; l < layers; ++l) {
+            model.Layer(l, x, P);
+            BOOST_CHECK_MESSAGE(x == blocks[l + 1], "the forwards disagree at layer " << l);
+        }
     }
 }
 
@@ -1307,10 +1317,19 @@ BOOST_AUTO_TEST_CASE(powv3_the_hybrid_layer_forward)
     BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(logits.data()),
                                     logits.size() * sizeof(int64_t)),
                       "a84e1a950a50e05d666219af79947ed41ad322ae66d83b12f46f3dd0a1f1dcb6");
-    // The training forward refuses a hybrid model rather than running the
-    // attention path on a linear-attention layer.
+    // The training forward covers every op of the model, linear-attention
+    // layers included. Its panels are pinned by the same goldens as the
+    // Python twin's.
     std::vector<intmodel::OpTrace> trace;
-    BOOST_CHECK(!model.TrainingTrace(ids, trace, error));
+    BOOST_REQUIRE_MESSAGE(model.TrainingTrace(ids, trace, error), error);
+    BOOST_CHECK_EQUAL(trace.size(), model.Ops().size());
+    for (size_t j = 0; j < trace.size(); ++j) BOOST_CHECK_EQUAL(trace[j].op, j);
+    for (const auto& [op, golden] : {std::pair<uint16_t, const char*>{0, "6de0626278eac7d554498428f68b9c65f19b5f82dd1b13151a47f96a93e7ad4a"},
+                                    {10, "ef2bc5cbc73babec6be8582723bee8e1fc58b2231fa39ad9dde8fffcaf861907"}}) {
+        std::vector<int8_t> panel;
+        BOOST_REQUIRE(intmodel::PoWPanel(trace, op, 0, 0, 8, panel));
+        BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(panel.data()), panel.size()), golden);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(powv3_block_body)

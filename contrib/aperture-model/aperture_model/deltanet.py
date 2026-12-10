@@ -63,11 +63,17 @@ def softplus(x):
 
 
 def l2norm(x):
-    """L2-normalize each row of x (Q16) over the last axis.
+    """L2-normalize each row of x (Q16) over the last axis."""
+    return l2norm_with_den(x)[0]
+
+
+def l2norm_with_den(x):
+    """L2-normalize, and return the denominators too (the backward needs them).
 
     The same shift trick as the RMSNorm: shift the row right until its
     largest value is at most 2^24, so the sum of squares stays exact in
-    int64, then divide by the norm carried back to Q16.
+    int64, then divide by the norm carried back to Q16. The denominator is
+    the norm in Q16 per row, zero for a zero row.
     """
     x = np.asarray(x, dtype=I64)
     mx = np.max(np.abs(x), axis=-1, keepdims=True)
@@ -76,7 +82,7 @@ def l2norm(x):
     ss = np.sum(xs * xs, axis=-1, keepdims=True)
     n = I.isqrt(ss)
     den = n << s
-    return np.where(n == 0, 0, I.rdiv(x * I.ONE, np.where(den == 0, 1, den)))
+    return np.where(n == 0, 0, I.rdiv(x * I.ONE, np.where(den == 0, 1, den))), den
 
 
 def conv1d_causal(x, w):
