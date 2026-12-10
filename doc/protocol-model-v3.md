@@ -149,6 +149,146 @@ reference agree on every gradient tensor of the tiny fixture.
 A node that does not understand this profile refuses the file rather than
 compute a different answer from the one the profile describes.
 
+The Gated DeltaNet layer
+------------------------
+
+A decoder layer may be a **linear-attention** layer instead of a softmax one.
+The model is hybrid: the header carries `linear_attention_period`, and layer
+`N` is linear attention unless `(N + 1) % linear_attention_period == 0`, which
+is full attention. A period of 0 means every layer is linear attention; 1
+means every layer is full attention. This is the pattern the Felixitas GGUF
+declares (`attention.recurrent_layers` is `[1,1,1,0]` repeated, so the period
+is 4).
+
+The linear-attention layer is a **gated delta net** (Yang, Kautz and
+Hatamizadeh, [arXiv:2412.06464](https://arxiv.org/abs/2412.06464)), the
+recurrence
+
+```
+S_t = alpha_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T
+o_t = scale * S_t^T q_t
+```
+
+with `alpha_t` the decay gate, `beta_t` the write strength, `S` the
+`d_v x d_k` state, and `scale = 1/sqrt(d_k)`. The header's fields are
+`linear_attention_k_heads`, `linear_attention_v_heads`,
+`linear_attention_key_dim`, `linear_attention_value_dim` and
+`linear_attention_conv_kernel`; `v_heads` is a multiple of `k_heads`, and v
+head `h` reads k head `h / (v_heads / k_heads)`.
+
+**The tensors of a linear-attention layer.** The projections are weight
+matmuls like every other, with the same int8 quantization:
+
+| Tensor | Shape | Meaning |
+|---|---|---|
+| `layers.N.q_proj` | `[k_heads * d_k, hidden]` | query |
+| `layers.N.k_proj` | `[k_heads * d_k, hidden]` | key |
+| `layers.N.v_proj` | `[v_heads * d_v, hidden]` | value |
+| `layers.N.z_proj` | `[v_heads * d_v, hidden]` | the output gate |
+| `layers.N.b_proj` | `[v_heads, hidden]` | the beta logits |
+| `layers.N.a_proj` | `[v_heads, hidden]` | the alpha logits |
+| `layers.N.conv` | `[conv_kernel, 2 * k_heads * d_k + v_heads * d_v]` | the causal depthwise conv over q, k, v |
+| `layers.N.dt_bias` | `[v_heads]` | the alpha bias |
+| `layers.N.a_log` | `[v_heads]` | the alpha scale (negative after `-exp`) |
+| `layers.N.norm` | `[d_v]` | the z-gated norm's gain |
+| `layers.N.o_proj` | `[hidden, v_heads * d_v]` | the output |
+
+**The forward, step by step.** Every value below is Q16 int64 and every
+scale change is `rdiv`, exactly as elsewhere in this profile.
+
+1. `q = q_proj(x)`, `k = k_proj(x)`, `v = v_proj(x)`, `z = z_proj(x)`,
+   `b = b_proj(x)`, `a = a_proj(x)`.
+2. The causal depthwise conv runs over the concatenation `[q, k, v]`:
+   `c_t = sum_{j=0}^{conv-1} w_j x_{t-j}` with `x_{<0} = 0` at the start of a
+   sequence, and then `q = silu(c_q)`, `k = silu(c_k)`, `v = silu(c_v)`.
+3. `q` and `k` are L2-normalized per k head, in Q16 (below).
+4. `beta = sigmoid(b)`.
+5. `gate = -exp(a_log) * softplus(a + dt_bias)`, and `alpha = iexp_neg(gate)`
+   (`gate <= 0`, so `alpha` is in `(0, 1]`).
+6. The recurrence, per v head and per sequence, with the state starting at
+   zero for every sequence of a training batch.
+
+**The L2 norm.** Per k head over `d_k` values:
+
+```
+mx  = max_i |x_i|
+s   = max(bitlen(mx) - 24, 0)
+ss  = sum_i (x_i >> s)^2            exact int64
+n   = isqrt(ss)                     floor
+y_i = n == 0 ? 0 : rdiv(x_i * ONE, n << s)
+```
+
+The shift keeps `ss` inside 2^48, as the RMSNorm's does, and `n << s` is the
+norm in Q16.
+
+**The recurrence**, one token at a time, for each v head:
+
+```
+kv_j    = rdiv(sum_i S[i][j] * k_i, ONE)
+delta_j = rdiv((v_j - kv_j) * beta, ONE)
+S[i][j] = rdiv(S[i][j] * alpha, ONE) + rdiv(k_i * delta_j, ONE)
+o_j     = rdiv(rdiv(scale * sum_i S[i][j] * q_i, ONE), ONE)
+```
+
+The sums are exact int64 in increasing `i`, the state is updated in place
+before `o` is read (the paper's `S_t`, not `S_{t-1}`), and `scale` is the
+integer `attention_scale(d_k)`.
+
+**The output.** `o` is RMS-normalized per v head over `d_v`, multiplied by
+`silu(z)` elementwise, and projected by `o_proj`. The normalization is the
+forward's `RmsNormRow` with `layers.N.norm` as the gain.
+
+**The new ops.** Two integer functions are not in the profile yet:
+
+- `ilog(y)` for `y` in `[ONE, 2 * ONE]`, Q16: natural log. With
+  `z = rdiv((y - ONE) * ONE, y + ONE)` (so `0 <= z <= ONE/3`),
+  `ilog(y) = 2 * (z + z^3/3 + z^5/5 + ... )`, each term `rdiv`ed in Q16. The
+  number of terms is part of the profile.
+- `softplus(x) = ln(1 + exp(x))`, Q16: `x >= 0` gives
+  `x + ilog(ONE + iexp_neg(-x))`, and `x < 0` gives
+  `ilog(ONE + iexp_neg(x))`.
+
+Their backward passes are `dilog/ dy = rdiv(dlog, y)` and
+`dsoftplus/dx = sigmoid(x)`, so no new backward primitive is needed.
+
+**The backward pass.** The recurrence's gradient is the reverse-time
+recursion. With `A = S_{t-1}`, `S = S_t`, `G = dL/dS` (after the output's own
+contribution), and `D = (v - alpha A k) * beta` the delta the step applied:
+
+```
+dS += scale * q dO^T                     the output reads S
+dq  = scale * S dO
+```
+
+Stated per element, with the update written out,
+`S[i][j] = alpha A[i][j] - alpha beta (A k)[i] k[j] + beta v[i] k[j]`:
+
+```
+dA[i][q] = alpha (G[i][q] - beta k[q] (G[i] . k))
+dv[i]    = beta (G k)[i]
+dbeta    = (v - alpha A k) . (G k)
+dalpha   = <G, A> - beta (A k) . (G k)
+dk[q]    = beta sum_i v[i] G[i][q]
+           - alpha beta sum_i A[i][q] (G k)[i]
+           - alpha beta sum_i (A k)[i] G[i][q]
+```
+
+Then `dalpha` becomes `dgate = alpha dalpha` (because `alpha = exp(gate)`),
+and `gate = -exp(a_log) softplus(a + dt_bias)` gives
+`d(a + dt_bias) = dgate * (-exp(a_log)) * sigmoid(a + dt_bias)` and
+`d(a_log) = dgate * (-exp(a_log)) * softplus(a + dt_bias)`. The rest is the
+profile's ordinary backward pass: the L2 norm, the conv, the SiLU, the
+projections and the z-gated norm.
+
+The integer form's rounding points are pinned by the two implementations:
+the Python reference in `contrib/aperture-model/aperture_model/deltanet.py`
+and the C++ in `src/model/intmodel.cpp` have to agree bit for bit, and the
+golden vectors decide it.
+
+Status: **the equations are specified and the Python forward reference is
+implemented**; the C++ layer and the backward pass are not. The full-attention
+layers of the hybrid are the existing profile, unchanged.
+
 Forward pass
 ------------
 
