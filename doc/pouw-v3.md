@@ -4,9 +4,13 @@ ApertureMatMul v3: proof of useful work by model training (specification draft)
 Status: **the proof of work is implemented; the round's activation is not.**
 The consensus half of this document - the spec, the batch, the recomputed
 panel and the ticket over it - is in the tree and regtest-verified
-(`src/model/powv3*.{h,cpp}`, `test/functional/feature_pouw_v3.py`). What
-is not yet implemented is the chain's record of accepted rounds and the
-activation rule that turns a round's result into the next epoch's incumbent.
+(`src/model/powv3*.{h,cpp}`, `test/functional/feature_pouw_v3.py`). The
+pipeline-stage split and its boundary commitment are implemented and tested
+in both implementations (`src/model/stage.{h,cpp}`,
+`contrib/aperture-model/test/test_stage.py`), but nothing in consensus uses
+them yet. What is not yet implemented is the chain's record of accepted
+rounds, the stage schedule, and the activation rule that turns a round's
+result into the next epoch's incumbent.
 
 **v3 is the chain's proof of work.** The inference workload that preceded it
 is gone from the tree, and this document is what replaces it: **training
@@ -29,9 +33,16 @@ reopened here:
   human may roll back and may change the spec, but does not gate each
   generation. A forward gate would make the chain's usefulness depend on a
   single operator, which is a liability for a long-lived chain.
-- **The pinned model stays small.** The pinned artifact is a student of at most
-  about 0.5B parameters in the integer profile, so that a validating node and
-  a committee re-execution both fit on ordinary hardware.
+- **The pinned model's size is a trade with verification.** An earlier draft
+  pinned a student of at most about 0.5B parameters so that a validating node
+  could re-execute it per block. The owner's decision makes the flagship's
+  training the mined work, and the flagship is Felixitas-class: 18.5B
+  parameters, about 1.3B active. That cannot be re-executed per block by every
+  node, so the work is split into pipeline stages and the model-dependent
+  check moves to the stage's holder and the committee (below). Every node still
+  checks the cheap structure. This is the one place where the design trades
+  absolute verification for scale, and it is stated as a trade rather than
+  hidden.
 
 Why this is not Pearl
 ---------------------
@@ -792,6 +803,72 @@ Not implemented:
 fold, the noise derivation, the BLAKE3 primitives, the CPU kernels and their
 VNNI dispatch, the header's ticket fields, the panel trimming, the in-node
 miner, and the Stratum V2 extension.
+
+Stages: work larger than one node
+---------------------------------
+
+The pinned artifact's size is bounded by what a node can hold, and that bound
+is the one thing about this design that does not scale. The owner's decision
+is that mining itself is the flagship's training, and the flagship is a
+Felixitas-class model: 18.5B parameters over 128 experts, about 1.3B active,
+18.5 GB int8. No validating node holds that, and none should have to.
+
+The mechanism is a **pipeline stage**: a contiguous range of layers that runs
+over a block of activations and hands its output to the next stage. A worker
+owns one stage and holds only that stage's weights; a six-layer stage of the
+flagship is about 2.3 GB, which a small machine can hold.
+
+The hand-off is a commitment, not a message. `src/model/stage.{h,cpp}` and
+`contrib/aperture-model/aperture_model/stage.py` are the two implementations of
+
+    BLAKE3("ApertureBoundary/v1" || rows u64 LE || cols u64 LE || x as int64 LE)
+
+over the activation block at a boundary. The commitment does not name the
+stage: a stage's output and the next stage's input are the same numbers, so
+they are the same commitment, and which layers a worker ran is carried by the
+block rather than by the root. The shape is in the hash, so a reshape is a
+different commitment.
+
+What this buys, exactly:
+
+- **A plan's run is bit for bit the whole stack's run.** Splitting the tiny
+  model into any number of stages, including one stage per layer and plans
+  with an empty stage, reproduces the full forward pass exactly. Pinned in
+  both implementations (`stage_*` in `src/test/modelprofile_tests.cpp`,
+  `test/test_stage.py`).
+- **A stage-holder verifies its own stage.** `VerifyStage` is given the
+  activations at the stage's input and the roots the claimant committed to; it
+  checks the input root, re-runs the stage and checks the output root. It needs
+  that stage and nothing else. This is the shard-local check, and it is why
+  verification scales with the work instead of against it.
+- **A fabricated claim is refused.** A made-up input root, a made-up output
+  root, and a stage held from a different model are all rejected - the last one
+  is the important one, because it is what a claimant with the wrong weights
+  would be trying.
+
+What it does not buy, stated plainly:
+
+- **A node that holds no stage verifies only the structure.** The aggregate
+  equality, the inclusion proofs and the ticket are cheap and universal; the
+  model-dependent claim is not. A node without weights is trusting the
+  committee, and the dispute game is what makes that trust recoverable. The
+  anti-Pearl property is therefore statistical and economic at flagship scale,
+  not absolute.
+- **Stages pipeline, they do not parallelise a single step's latency.** Stage
+  k+1 needs stage k's output, so the fleet runs different steps of different
+  stages at once: throughput is one step per stage-time, latency is the number
+  of stages times the stage-time. That is the shape that makes "a cog in a
+  bigger machine" literal - a worker owns a stage and contributes a slice of
+  every step rather than a slice of one.
+- **The weight-gradient claim is still not checkable per stage.** This header
+  is the forward hand-off. The update is the fixed-order sum over the stages,
+  and its aggregate is the proof-of-work's job.
+
+Status: **the stage split and its boundary commitment are implemented and
+tested in both implementations**; nothing in consensus uses them yet. The
+block does not yet carry a stage's contribution, the epoch does not yet
+schedule stages, and the sampled re-execution and re-pointed fraud proof that
+make the statistical claim enforceable are not built.
 
 Implementation plan
 -------------------

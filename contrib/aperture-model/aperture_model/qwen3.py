@@ -310,16 +310,20 @@ class IntModel:
             out += I.rdiv(sd * gw[:, None], I.ONE)
         return out
 
+    def tokens(self, ids):
+        """The embedding of a token sequence: (T, H), Q16 (the C++ Tokens)."""
+        ids = np.asarray(ids)
+        eq = self.t["embed.q"][ids].astype(np.int64)
+        es = np.asarray(self.t["embed.s"][ids], dtype=np.int64)
+        return I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+
     def logits(self, ids):
         """The decoder head's logits for the last token, one per vocabulary entry."""
         c = self.c
         T = len(ids)
         assert 0 < T <= c["max_positions"]
         H, KV, D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
-        ids = np.asarray(ids)
-        eq = self.t["embed.q"][ids].astype(np.int64)
-        es = np.asarray(self.t["embed.s"][ids], dtype=np.int64)
-        x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
+        x = self.tokens(ids)
         mask = np.tril(np.ones((T, T), dtype=bool))
         for i in range(c["num_hidden_layers"]):
             p = f"layers.{i}."

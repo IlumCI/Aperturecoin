@@ -11,6 +11,7 @@
 #include <model/powv3.h>
 #include <consensus/params.h>
 #include <model/powv3block.h>
+#include <model/stage.h>
 #include <model/roundmodel.h>
 #include <model/round.h>
 #include <test/util/setup_common.h>
@@ -38,6 +39,23 @@ const std::pair<const char*, uint32_t> TINY_DECODER_TOKENS[] = {
     {"", 177U},
     {"ApertureCoin", 177U},
     {"The quick brown fox jumps over the lazy dog.", 110U},
+};
+
+// The stage boundaries over the tiny decoder model and "ApertureCoin", from
+// contrib/aperture-model/test/test_stage.py: the final hidden state, the
+// two-stage plan's boundaries (the embedding, layer 0's output, the final
+// state), and the three-stage plan's, whose middle stage is empty.
+const char* const STAGE_FINAL_GOLDEN = "65f34f035e44ee4463d2f948adf35532bc67e8ea293c6e9f9867b7f596044600";
+const char* const STAGE_TWO_STAGE[] = {
+    "7d8c8b50aee3eb54f1ae8321dd8288055c2f2261768cce7f1f4ec2d41b84ed2d",
+    "0117d239ac0d41c403cd2a25c3e18e24992a5a1ae1d549e02c48757c5b279638",
+    "65f34f035e44ee4463d2f948adf35532bc67e8ea293c6e9f9867b7f596044600",
+};
+const char* const STAGE_THREE_STAGE[] = {
+    "7d8c8b50aee3eb54f1ae8321dd8288055c2f2261768cce7f1f4ec2d41b84ed2d",
+    "7d8c8b50aee3eb54f1ae8321dd8288055c2f2261768cce7f1f4ec2d41b84ed2d",
+    "0117d239ac0d41c403cd2a25c3e18e24992a5a1ae1d549e02c48757c5b279638",
+    "65f34f035e44ee4463d2f948adf35532bc67e8ea293c6e9f9867b7f596044600",
 };
 
 // The backward pass's golden values (doc/protocol-model-v3.md): the gradients
@@ -1469,6 +1487,132 @@ BOOST_AUTO_TEST_CASE(a_model_is_mapped_from_its_file)
     BOOST_CHECK_EQUAL(apm::Blake3Hex(on_disk.data(), on_disk.size()), apm::Blake3Hex(image.data(), image.size()));
     data[0] = before;
     fs::remove(path);
+}
+
+BOOST_AUTO_TEST_CASE(stage_split_covers_the_model)
+{
+    using namespace intmodel;
+    // A plan is contiguous, covers [0, layers) and is balanced. An off-by-one
+    // in the split is the bug that would make a stage silently skip or repeat
+    // a layer.
+    for (uint32_t layers : {1U, 2U, 7U}) {
+        for (uint32_t n : {1U, 2U, 3U, 7U, 9U}) {
+            const std::vector<Stage> plan = SplitStages(layers, n);
+            BOOST_REQUIRE_EQUAL(plan.size(), n);
+            BOOST_CHECK_EQUAL(plan.front().first, 0U);
+            BOOST_CHECK_EQUAL(plan.back().last, layers);
+            uint32_t max_size = 0, min_size = UINT32_MAX;
+            for (size_t i = 0; i < plan.size(); ++i) {
+                BOOST_CHECK(plan[i].first <= plan[i].last);
+                if (i + 1 < plan.size()) BOOST_CHECK_EQUAL(plan[i].last, plan[i + 1].first);
+                max_size = std::max(max_size, plan[i].last - plan[i].first);
+                min_size = std::min(min_size, plan[i].last - plan[i].first);
+            }
+            BOOST_CHECK_LE(max_size - min_size, 1U);
+        }
+    }
+    BOOST_CHECK(SplitStages(4, 0).empty());
+}
+
+BOOST_AUTO_TEST_CASE(stage_run_reproduces_the_full_forward)
+{
+    using namespace intmodel;
+    // The distinct work a stage runner does is the split; the arithmetic is
+    // the model's. So the property is: any plan's run is bit for bit the whole
+    // stack's run, and every hand-off root is the value it claims to be. The
+    // pinned roots anchor both implementations to the same bytes.
+    const auto model = TinyDecoderModel();
+    const std::vector<uint32_t> ids = model->TokenizeBytes("ApertureCoin");
+    const size_t T = ids.size(), H = model->Config().hidden_size;
+    const std::vector<int64_t> x0 = model->Tokens(ids);
+    const uint32_t layers = model->Config().num_hidden_layers;
+    std::vector<int64_t> whole = x0;
+    for (uint32_t l = 0; l < layers; ++l) model->Layer(l, whole, T);
+    BOOST_CHECK_EQUAL(HexStr(HashBoundary(whole, T, H)), STAGE_FINAL_GOLDEN);
+    {
+        std::vector<int64_t> x = x0;
+        std::vector<StageResult> results;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RunStages(*model, SplitStages(layers, 2), x, T, H, results, error), error);
+        BOOST_REQUIRE_EQUAL(results.size(), 2U);
+        BOOST_CHECK_EQUAL(HexStr(results[0].input_root), STAGE_TWO_STAGE[0]);
+        BOOST_CHECK_EQUAL(HexStr(results[0].output_root), STAGE_TWO_STAGE[1]);
+        BOOST_CHECK_EQUAL(HexStr(results[1].output_root), STAGE_TWO_STAGE[2]);
+        BOOST_CHECK(x == whole);
+    }
+    {
+        std::vector<int64_t> x = x0;
+        std::vector<StageResult> results;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RunStages(*model, SplitStages(layers, 3), x, T, H, results, error), error);
+        BOOST_REQUIRE_EQUAL(results.size(), 3U);
+        BOOST_CHECK_EQUAL(HexStr(results[0].input_root), STAGE_THREE_STAGE[0]);
+        BOOST_CHECK(HexStr(results[0].output_root) == HexStr(results[0].input_root));
+        BOOST_CHECK_EQUAL(HexStr(results[1].output_root), STAGE_THREE_STAGE[2]);
+        BOOST_CHECK_EQUAL(HexStr(results[2].output_root), STAGE_THREE_STAGE[3]);
+        BOOST_CHECK(x == whole);
+    }
+    for (uint32_t n = 1; n <= layers; ++n) {
+        std::vector<int64_t> x = x0;
+        std::vector<StageResult> results;
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RunStages(*model, SplitStages(layers, n), x, T, H, results, error), error);
+        BOOST_CHECK(x == whole);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(stage_boundary_root_binds_its_content_and_its_shape)
+{
+    using namespace intmodel;
+    const auto model = TinyDecoderModel();
+    const std::vector<uint32_t> ids = model->TokenizeBytes("ApertureCoin");
+    const size_t T = ids.size(), H = model->Config().hidden_size;
+    std::vector<int64_t> x = model->Tokens(ids);
+    const IntModel::StateHash base = HashBoundary(x, T, H);
+    std::vector<int64_t> same = x;
+    BOOST_CHECK(base == HashBoundary(same, T, H));
+    same[0] += 1;
+    BOOST_CHECK(base != HashBoundary(same, T, H));
+    same = x;
+    same.back() -= 1;
+    BOOST_CHECK(base != HashBoundary(same, T, H));
+    // The shape is in the hash: the same bytes read as a different block are
+    // a different commitment.
+    BOOST_CHECK(base != HashBoundary(x, T * 2, H / 2));
+}
+
+BOOST_AUTO_TEST_CASE(stage_verify_rejects_a_fabricated_claim)
+{
+    using namespace intmodel;
+    const auto model = TinyDecoderModel();
+    const std::vector<uint32_t> ids = model->TokenizeBytes("ApertureCoin");
+    const size_t T = ids.size(), H = model->Config().hidden_size;
+    const std::vector<int64_t> x = model->Tokens(ids);
+    const Stage stage{0, 1};
+    std::vector<int64_t> run = x;
+    StageResult result;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(RunStage(*model, stage, run, T, H, result, error), error);
+    std::string why;
+    BOOST_CHECK(VerifyStage(*model, stage, x, T, H, result.input_root, result.output_root, why));
+    const IntModel::StateHash zero{};
+    BOOST_CHECK(!VerifyStage(*model, stage, x, T, H, zero, result.output_root, why));
+    BOOST_CHECK(!why.empty());
+    why.clear();
+    BOOST_CHECK(!VerifyStage(*model, stage, x, T, H, result.input_root, zero, why));
+    BOOST_CHECK(!why.empty());
+    // The weights are what the verifier is checking: the same activations and
+    // the same claims, but the stage held from a different model.
+    auto other_apm = std::make_unique<apm::Model>();
+    BOOST_REQUIRE(other_apm->Load(BuildTinyDecoderModel(2), error));
+    auto other = std::make_unique<IntModel>();
+    BOOST_REQUIRE_MESSAGE(other->Init(std::move(other_apm), error), error);
+    BOOST_CHECK(!VerifyStage(*other, stage, x, T, H, result.input_root, result.output_root, why));
+    // A plan that skips a layer, or does not start at layer 0, is not a plan.
+    std::vector<int64_t> skip = x;
+    std::vector<StageResult> results;
+    BOOST_CHECK(!RunStages(*model, {Stage{0, 1}, Stage{1, 1}}, skip, T, H, results, error));
+    BOOST_CHECK(!RunStages(*model, {Stage{1, 2}}, skip, T, H, results, error));
 }
 
 BOOST_AUTO_TEST_CASE(the_mapping_hint_follows_whether_the_model_fits)

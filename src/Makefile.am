@@ -515,6 +515,7 @@ libbitcoin_common_a_SOURCES = \
   model/powv3block.cpp \
   model/powv3mine.cpp \
   model/round.cpp \
+  model/stage.cpp \
   research/attestation.cpp \
   research/settlement.cpp \
   research/evaluator.cpp \
