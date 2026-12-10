@@ -59,13 +59,27 @@ bool Solve(CBlock& block, const intmodel::BatchTrace& trace, const Consensus::Pa
     block.SerializeSeedInputV3(seed_input);
     matmulpow_ticket::SeedV3(seed_input, sizeof(seed_input), sigma);
     std::vector<matmulpow_ticket::OpInput> inputs;
+    // The ticket has to be over an op the block's stage actually computed: a
+    // stage-holder holds its own stage's weights, so it cannot produce
+    // another stage's panel. The block says which stage it publishes, and the
+    // epoch's plan says which ops that stage is.
+    const std::vector<intmodel::PoWStage> records = powv3block::CollectStages(block);
+    if (records.size() != 1) return false;
+    const intmodel::IntModel* model = roundmodel::GetRoundModel();
+    if (!model) return false;
+    const intmodel::PoWSpec spec = powv3block::SpecFromParams(params);
+    const std::vector<intmodel::Stage> plan = intmodel::PlanStages(spec, model->Config().num_hidden_layers);
+    if (records[0].index >= plan.size()) return false;
+    const intmodel::Stage stage = plan[records[0].index];
     for (const intmodel::OpTrace& tr : trace) {
+        if (!powv3block::StageContainsOp(*model, stage, tr.op)) continue;
         // The tiles that lie inside the activation's rows: the kernel pads
         // the rows up to a multiple of the rank, and a ticket over the
         // padding is a ticket over a panel the miner could produce without
         // running the forward pass at all.
         inputs.push_back(matmulpow_ticket::OpInput{tr.op, tr.rows, tr.q.data(), true});
     }
+    if (inputs.empty()) return false;
     bool negative, overflow;
     arith_uint256 target;
     target.SetCompact(block.nBits, &negative, &overflow);

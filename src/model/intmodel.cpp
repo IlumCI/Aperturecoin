@@ -1432,6 +1432,61 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
     return true;
 }
 
+bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
+                             const std::vector<uint32_t>& boundaries,
+                             std::vector<std::vector<int64_t>>& blocks, std::string& error) const
+{
+    trace.clear();
+    blocks.clear();
+    const apm::Config& c = Config();
+    const size_t T = ids.size();
+    if (T < 2) {
+        error = "the training forward pass needs a sequence of at least two tokens";
+        return false;
+    }
+    if (!ValidInput(ids)) {
+        error = "the sequence does not fit the model";
+        return false;
+    }
+    for (size_t i = 0; i < boundaries.size(); ++i) {
+        if (boundaries[i] > c.num_hidden_layers) {
+            error = "a boundary is outside the model";
+            return false;
+        }
+        if (i > 0 && boundaries[i] <= boundaries[i - 1]) {
+            error = "the boundaries are not in ascending order";
+            return false;
+        }
+    }
+    const size_t P = T - 1;
+    const std::vector<uint32_t> ids_f(ids.begin(), ids.begin() + P);
+
+    BackwardCtx ctx;
+    ctx.model = m_model.get();
+    ctx.ops = &m_ops;
+    ctx.scales = &m_scales;
+    ctx.head_op = &m_head->op;
+    ctx.head_scale = m_head->scale;
+    ctx.isq = m_isq;
+    ctx.products = m_products;
+
+    Mat x = Tokens(ids_f);
+    std::vector<LayerCache> caches;
+    TrainForward(ctx, x, P, caches, &trace);
+    // The state entering layer b is the layer cache's input, and the state
+    // after the last layer is the forward's own x. Both are the same numbers
+    // the trace was cut from, so a boundary and a panel cannot disagree.
+    blocks.reserve(boundaries.size());
+    for (uint32_t b : boundaries) {
+        if (b == c.num_hidden_layers) {
+            blocks.push_back(x);
+        } else {
+            blocks.push_back(caches[b].x);
+        }
+    }
+    return true;
+}
+
 bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
                         std::vector<Gradient>& grads, std::string& error) const
 {

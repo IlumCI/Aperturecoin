@@ -45,8 +45,25 @@ EPS_Q16 = 1
 # The built-in corpus: eight sequences of nine tokens (src/model/round.cpp).
 SEQUENCES = [list(range(1 + 9 * s, 10 + 9 * s)) for s in range(8)]
 
+# The epoch's pipeline: the built-in tiny decoder has two layers, so two
+# stages are one layer each, and the heights alternate between them. The
+# walk is in the spec, so the block's stage is not the miner's choice.
+STAGE_ORDER = (0, 1)
+LAYERS = 2
+OPS_PER_LAYER = 7
+
 SPEC_ROOT = v3.spec_commitment(CORPUS_ROOT, WEIGHTS_ROOT, SEED, CORPUS_LEN, BATCH_SIZE,
-                               LR_Q16, BETA1_Q16, BETA2_Q16, EPS_Q16)
+                               LR_Q16, BETA1_Q16, BETA2_Q16, EPS_Q16, STAGE_ORDER)
+
+
+def stage_plan():
+    """The epoch's plan: the balanced split of the model's layers."""
+    return v3.plan_stages(LAYERS, len(STAGE_ORDER))
+
+
+def first_op_of_stage(index):
+    """The first weight matmul of a stage, so the block can publish its panel."""
+    return stage_plan()[index][0] * OPS_PER_LAYER
 
 
 def batch_script(entries):
@@ -58,6 +75,17 @@ def batch_script(entries):
     body = v3.batch_encode(entries)
     body = body[len(v3.BATCH_TAG):]
     pushes = [b"APBW"] + [body[k:k + 520] for k in range(0, len(body), 520)]
+    return CScript([OP_RETURN] + pushes)
+
+
+def stage_script(index, input_root, output_root):
+    """The stage's output script: OP_RETURN "APST" <the record's encoding>.
+
+    The record's tag is the script's own push, so the body is the encoding
+    without it.
+    """
+    body = v3.stage_record_encode(index, input_root, output_root)[len(v3.STAGE_RECORD_TAG):]
+    pushes = [b"APST"] + [body[k:k + 520] for k in range(0, len(body), 520)]
     return CScript([OP_RETURN] + pushes)
 
 
@@ -79,12 +107,15 @@ class PoUWv3Test(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
-    def python_block(self, node, panel, batch=None, op=0):
+    def python_block(self, node, panel, batch=None, op=0, i=0, s=0, stage=None, with_stage=True):
         """A v3 block mined in Python, over the given panel.
 
         The panel is the model's activation panel when the caller passes the
         real one, and a panel of zeroes otherwise - which is what a
-        Pearl-style miner would publish.
+        Pearl-style miner would publish. The stage record's roots are the
+        caller's: a block that is meant to fail before the stage check can
+        carry anything, and a block that is meant to fail on the roots is
+        given the real ones with one byte changed.
         """
         tip = node.getbestblockhash()
         height = node.getblockcount() + 1
@@ -92,6 +123,10 @@ class PoUWv3Test(BitcoinTestFramework):
         if batch is None:
             batch = window_batch(height)
         coinbase.vout.append(CTxOut(0, batch_script(batch)))
+        if stage is None:
+            stage = (v3.stage_index_for_height(height, STAGE_ORDER), b"\x00" * 32, b"\x00" * 32)
+        if with_stage:
+            coinbase.vout.append(CTxOut(0, stage_script(*stage)))
         coinbase.rehash()
         block = create_block(int(tip, 16), coinbase, node.getblock(tip)["mediantime"] + 1, version=0x20000000)
         # The v3 flag, so the node expects the v3 header extension.
@@ -106,8 +141,8 @@ class PoUWv3Test(BitcoinTestFramework):
                 block.hashMerkleRoot.to_bytes(32, "little") + struct.pack("<III", block.nTime, block.nBits, block.nNonce)
             sigma = v3.seed(header80, SPEC_ROOT)
             for j in range(op_desc[1] // RANK):
-                if v3.ticket_pow(sigma, RANK, op, op_desc, 0, j, 0, panel) <= target:
-                    block.powv3 = v3.ser_extension(SPEC_ROOT, op, 0, j, 0, panel)
+                if v3.ticket_pow(sigma, RANK, op, op_desc, i, j, s, panel) <= target:
+                    block.powv3 = v3.ser_extension(SPEC_ROOT, op, i, j, s, panel)
                     block.rehash()
                     return block
             block.nNonce += 1
@@ -148,6 +183,58 @@ class PoUWv3Test(BitcoinTestFramework):
         assert_equal(int.from_bytes(body[1:3], "little"), len(body) - 3)
         assert_equal(v3.BATCH_TAG + body[3:], v3.batch_encode(window_batch(ACTIVATION + 1)))
 
+        self.log.info("The block carries the stage the height demands")
+        block = n0.getblock(n0.getbestblockhash(), 2)
+        outputs = [o for o in block["tx"][0]["vout"]
+                   if bytes.fromhex(o["scriptPubKey"]["hex"])[:6] == b"\x6a\x04APST"]
+        assert_equal(len(outputs), 1)
+        # The script is OP_RETURN "APST" <the record's encoding, in pushes>,
+        # and the record's own tag is the script's tag.
+        script = bytes.fromhex(outputs[0]["scriptPubKey"]["hex"])
+        assert_equal(script[:6], b"\x6a\x04APST")
+        body = script[6:]
+        assert_equal(body[0], 0x44)  # a 68-byte push: the index and two roots
+        assert_equal(len(body), 1 + 4 + 32 + 32)
+        record = v3.STAGE_RECORD_TAG + body[1:]
+        stage_index = struct.unpack("<I", record[len(v3.STAGE_RECORD_TAG):][:4])[0]
+        stage_in = record[len(v3.STAGE_RECORD_TAG) + 4:][:32]
+        stage_out = record[len(v3.STAGE_RECORD_TAG) + 36:]
+        assert_equal(record, v3.stage_record_encode(stage_index, stage_in, stage_out))
+        assert_equal(stage_index, v3.stage_index_for_height(block["height"], STAGE_ORDER))
+        assert stage_in != stage_out, "a stage's input and output differ"
+
+        self.log.info("A block that publishes the wrong stage is refused")
+        # The stage is not the miner's choice, exactly as the batch is not:
+        # the height walks the epoch's order, and the block publishes the
+        # stage at that offset.
+        next_height = n0.getblockcount() + 1
+        wanted = v3.stage_index_for_height(next_height, STAGE_ORDER)
+        wrong = (wanted + 1) % len(STAGE_ORDER)
+        block = self.python_block(n0, [0] * (RANK * RANK),
+                                  stage=(wrong, b"\x00" * 32, b"\x00" * 32))
+        assert_equal(n0.submitblock(block.serialize().hex()), "bad-powv3-stage-index")
+
+        self.log.info("A block with no stage is refused")
+        block = self.python_block(n0, [0] * (RANK * RANK), with_stage=False)
+        assert_equal(n0.submitblock(block.serialize().hex()), "bad-powv3-stage-count")
+
+        self.log.info("A stage claim with a fabricated output root is refused")
+        # A real panel and a real batch, so the only wrong thing is the root
+        # the block commits to: the node re-runs the forward pass and finds
+        # the stage's hand-off is not what the block claims.
+        height = n0.getblockcount()
+        tip_hash = n0.getbestblockhash()
+        header = FromHex(CBlockHeader(), n0.getblockheader(tip_hash, False))
+        op, i, j, s = struct.unpack("<4H", header.powv3[32:40])
+        panel = [b - 256 if b > 127 else b for b in header.powv3[41:]]
+        n0.invalidateblock(tip_hash)
+        bad_out = bytes([stage_out[0] ^ 1]) + stage_out[1:]
+        block = self.python_block(n0, panel, op=op, i=i, s=s, stage=(stage_index, stage_in, bad_out))
+        assert_equal(n0.submitblock(block.serialize().hex()), "bad-powv3-stage-roots")
+        n0.reconsiderblock(tip_hash)
+        self.sync_blocks()
+        assert_equal(n0.getblockcount(), height)
+
         self.log.info("Python and C++ compute the same ticket hash over the real panel")
         for h in (ACTIVATION, ACTIVATION + 1):
             bh = n0.getblockhash(h)
@@ -165,10 +252,20 @@ class PoUWv3Test(BitcoinTestFramework):
         # one and the block's proof of work passes - and the node recomputes
         # the panel from the training's forward pass and finds it is not the
         # model's. This is the anti-Pearl check: a miner that never ran the
-        # forward pass cannot produce a valid block.
-        block = self.python_block(n0, [0] * (RANK * RANK))
+        # forward pass cannot produce a valid block. The op has to be one of
+        # the block's own stage's, or the block is refused for that instead.
+        next_height = n0.getblockcount() + 1
+        wanted = v3.stage_index_for_height(next_height, STAGE_ORDER)
+        block = self.python_block(n0, [0] * (RANK * RANK), op=first_op_of_stage(wanted))
         assert_equal(n0.submitblock(block.serialize().hex()),
                      "bad-powv3-panel (the panel is not the model's activation panel for this batch)")
+
+        self.log.info("A ticket over another stage's op is refused")
+        # The worker holds its stage's weights, so a panel from outside its
+        # range is work it did not do - even before the panel is checked.
+        other = (wanted + 1) % len(STAGE_ORDER)
+        block = self.python_block(n0, [0] * (RANK * RANK), op=first_op_of_stage(other))
+        assert_equal(n0.submitblock(block.serialize().hex()), "bad-powv3-stage-op")
 
         self.log.info("A block whose batch is not the height's window is refused")
         block = self.python_block(n0, [0] * (RANK * RANK), batch=window_batch(ACTIVATION + 4))

@@ -335,6 +335,10 @@ public:
         consensus.powV3CorpusLen = 8;
         consensus.powV3WeightsRoot = "7ee7c0f31f908cfd0cd9311450ba8c5e0121a1502829a583b15cc3650ae646e6"; // tiny_decoder_model(seed=1)
         consensus.powV3BatchSize = 2;
+        // Two stages: the tiny decoder's two layers, one per stage, so the
+        // heights alternate between them. The count is in the epoch's spec,
+        // so the node and the test derive the same plan and the same walk.
+        consensus.powV3StageCount = 2;
         consensus.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
         consensus.powV3LrQ16 = 4096;
         consensus.powV3Beta1Q16 = 58982;

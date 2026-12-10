@@ -225,6 +225,24 @@ public:
     bool TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
                        std::string& error) const;
 
+    /**
+     * The training forward pass, plus the hidden state at layer boundaries.
+     *
+     * `boundaries` are layer indices in ascending order, each in
+     * [0, num_hidden_layers]; the index L is the state after the last layer
+     * and 0 is the embedding. `blocks` receives one P x H block per boundary,
+     * in the same order, where P is the sequence length minus the target token
+     * - the same positions the trace covers.
+     *
+     * This is what a pipeline stage commits to: the block entering a stage's
+     * first layer and the block leaving its last one are both boundaries, so
+     * a stage-holder can check a stage from the committed input alone
+     * (src/model/stage.h, doc/pouw-v3.md "Stages").
+     */
+    bool TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
+                       const std::vector<uint32_t>& boundaries,
+                       std::vector<std::vector<int64_t>>& blocks, std::string& error) const;
+
     /** BLAKE3("ApertureGrad/v1" || rows u32 LE || cols u32 LE || name || exps || q). */
     static StateHash HashGradient(const Gradient& g);
 

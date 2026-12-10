@@ -902,10 +902,11 @@ BOOST_AUTO_TEST_CASE(powv3_spec_golden)
     spec.knobs.beta1_q16 = 58982;
     spec.knobs.beta2_q16 = 58982;
     spec.knobs.eps_q16 = 1;
+    spec.stage_order = {0};
     BOOST_REQUIRE(spec.Valid());
-    BOOST_CHECK_EQUAL(spec.Encode().size(), 18U + 32U * 3U + 8U + 4U + 8U * 4U);
+    BOOST_CHECK_EQUAL(spec.Encode().size(), 18U + 32U * 3U + 8U + 4U + 8U * 4U + 4U + 4U);
     BOOST_CHECK_EQUAL(HexStr(spec.Commitment()),
-                      "a14aa75e96fd6220cbb01cfe61daf608f85ca5a67843870a7f57df739521836f");
+                      "dcc40b7dcca2e19fb4909110fba05ca3a8c87127ac71944b48381fe502c3a8e3");
     // And the commitment is the hash of the canonical encoding, nothing else.
     BOOST_CHECK_EQUAL(apm::Blake3Hex(spec.Encode().data(), spec.Encode().size()),
                       HexStr(spec.Commitment()));
@@ -930,6 +931,14 @@ BOOST_AUTO_TEST_CASE(powv3_spec_golden)
     bad = spec;
     bad.knobs.lr_q16 = 4097;
     BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    // The epoch's pipeline is in the spec too: a different walk is a
+    // different epoch.
+    bad = spec;
+    bad.stage_order = {0, 1};
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
+    bad = spec;
+    bad.stage_order = {1, 0};
+    BOOST_CHECK(bad.Commitment() != spec.Commitment());
 
     // A spec that is not well formed is refused.
     bad = spec;
@@ -944,6 +953,20 @@ BOOST_AUTO_TEST_CASE(powv3_spec_golden)
     bad = spec;
     bad.knobs.lr_q16 = 0;
     BOOST_CHECK(!bad.Valid());
+    // The stage order is a permutation of its own indices, and an empty
+    // order is not a spec.
+    bad = spec;
+    bad.stage_order.clear();
+    BOOST_CHECK(!bad.Valid());
+    bad = spec;
+    bad.stage_order = {0, 0};
+    BOOST_CHECK(!bad.Valid());
+    bad = spec;
+    bad.stage_order = {0, 2};
+    BOOST_CHECK(!bad.Valid());
+    bad = spec;
+    bad.stage_order = {1, 0};
+    BOOST_CHECK(bad.Valid());
 }
 
 BOOST_AUTO_TEST_CASE(powv3_batch_golden)
@@ -1131,6 +1154,32 @@ BOOST_AUTO_TEST_CASE(powv3_panel_is_the_training_forward)
     BOOST_CHECK(training[0].rows < inference[0].rows);
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_training_and_inference_forwards_agree)
+{
+    // The block's boundary commitments come from the training forward
+    // (PoWBatchForward), and a stage-holder verifies them with the inference
+    // forward (RunStage -> Layer). If the two disagreed by one bit, an honest
+    // stage could never be verified, so they have to be identical at every
+    // layer boundary.
+    const auto model = TinyDecoderModel();
+    const std::vector<uint32_t> ids = model->TokenizeBytes("proof of useful work");
+    const size_t T = ids.size(), P = T - 1;
+    const uint32_t layers = model->Config().num_hidden_layers;
+    std::vector<uint32_t> boundaries;
+    for (uint32_t l = 0; l <= layers; ++l) boundaries.push_back(l);
+    std::vector<intmodel::OpTrace> trace;
+    std::vector<std::vector<int64_t>> blocks;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(model->TrainingTrace(ids, trace, boundaries, blocks, error), error);
+    BOOST_REQUIRE_EQUAL(blocks.size(), boundaries.size());
+    std::vector<int64_t> x = model->Tokens(std::vector<uint32_t>(ids.begin(), ids.begin() + P));
+    BOOST_CHECK(blocks[0] == x);
+    for (uint32_t l = 0; l < layers; ++l) {
+        model->Layer(l, x, P);
+        BOOST_CHECK_MESSAGE(x == blocks[l + 1], "the forwards disagree at layer " << l);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed
@@ -1186,6 +1235,47 @@ BOOST_AUTO_TEST_CASE(powv3_block_body)
         encoding[0] = 'X';
         intmodel::PoWBatch garbage;
         BOOST_CHECK(!intmodel::PoWBatch::Decode(encoding, garbage));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(powv3_stage_script_round_trips)
+{
+    // The stage record is the block's claim about the hand-off, so the script
+    // has to round-trip and a body that is not a canonical record has to be
+    // refused - a second reading of the same block would let a miner publish
+    // one stage and have it read as another.
+    intmodel::PoWStage stage;
+    stage.index = 3;
+    stage.input_root.assign(32, 0x11);
+    stage.output_root.assign(32, 0x22);
+    BOOST_REQUIRE(stage.Valid());
+    const CScript script = powv3block::MakeStageScript(stage);
+    BOOST_REQUIRE(powv3block::IsStageScript(script));
+    intmodel::PoWStage parsed;
+    BOOST_REQUIRE(powv3block::ParseStageScript(script, parsed));
+    BOOST_CHECK(parsed == stage);
+
+    CScript no_tag = script;
+    no_tag[2] = 'X';
+    BOOST_CHECK(!powv3block::IsStageScript(no_tag));
+    intmodel::PoWStage unused;
+    BOOST_CHECK(!powv3block::ParseStageScript(no_tag, unused));
+    CScript not_return = script;
+    not_return[0] = OP_DUP;
+    BOOST_CHECK(!powv3block::ParseStageScript(not_return, unused));
+    // A trailing byte: the record has exactly one reading.
+    {
+        std::vector<unsigned char> encoding = stage.Encode();
+        encoding.push_back(0);
+        intmodel::PoWStage trailing;
+        BOOST_CHECK(!intmodel::PoWStage::Decode(encoding, trailing));
+    }
+    // A record of another tag is not this record.
+    {
+        std::vector<unsigned char> encoding = stage.Encode();
+        encoding[0] = 'X';
+        intmodel::PoWStage garbage;
+        BOOST_CHECK(!intmodel::PoWStage::Decode(encoding, garbage));
     }
 }
 
@@ -1370,14 +1460,17 @@ BOOST_AUTO_TEST_CASE(powv3_the_spec_of_the_chain)
     params.powV3Beta1Q16 = 58982;
     params.powV3Beta2Q16 = 58982;
     params.powV3EpsQ16 = 1;
+    params.powV3StageCount = 3;
 
     const intmodel::PoWSpec spec = powv3block::SpecFromParams(params);
     BOOST_REQUIRE(spec.Valid());
+    BOOST_CHECK_EQUAL(spec.stage_order.size(), 3U);
     BOOST_CHECK_EQUAL(HexStr(spec.Commitment()),
-                      "73124750697eee8238070b9b4793606e93105d36edd2bf26344855104ac7e54c");
+                      "524441ed56a663c2d632b445ebf0ccd02bc1b3fad889a37ef165aab3aefac912");
     // The encoding, so the SDK's counterpart can be checked against it: the
-    // tag, the three roots, the corpus's length, the batch's size and the
-    // four optimizer's constants.
+    // tag, the three roots, the corpus's length, the batch's size, the four
+    // optimizer's constants, and the stage walk (the identity order over the
+    // declared count).
     BOOST_CHECK_EQUAL(HexStr(spec.Encode()),
                       "4170657274757265506f57537065632f7631"
                       "a08e92ca61d8e87caa408572908a859e6afeed9593d6dd8ab3a3914a74b4336c"
@@ -1388,7 +1481,57 @@ BOOST_AUTO_TEST_CASE(powv3_the_spec_of_the_chain)
                       "0010000000000000"
                       "66e6000000000000"
                       "66e6000000000000"
-                      "0100000000000000");
+                      "0100000000000000"
+                      "03000000"
+                      "00000000"
+                      "01000000"
+                      "02000000");
+}
+
+BOOST_AUTO_TEST_CASE(powv3_the_height_names_the_stage)
+{
+    // The epoch's plan fixes the split, and the height fixes which stage a
+    // block publishes. Neither is the miner's choice, which is the whole
+    // point: a miner cannot publish the stage it happens to hold.
+    intmodel::PoWSpec spec;
+    spec.stage_order = {2, 0, 1};
+    const std::vector<intmodel::Stage> plan = intmodel::PlanStages(spec, 7);
+    BOOST_REQUIRE_EQUAL(plan.size(), 3U);
+    BOOST_CHECK_EQUAL(plan.front().first, 0U);
+    BOOST_CHECK_EQUAL(plan.back().last, 7U);
+    BOOST_CHECK_EQUAL(intmodel::StageIndexForHeight(0, spec), 2U);
+    BOOST_CHECK_EQUAL(intmodel::StageIndexForHeight(1, spec), 0U);
+    BOOST_CHECK_EQUAL(intmodel::StageIndexForHeight(4, spec), 0U);
+    BOOST_CHECK_EQUAL(intmodel::StageIndexForHeight(-1, spec), 1U);
+    // A single-stage epoch is the whole model on every height.
+    spec.stage_order = {0};
+    BOOST_CHECK_EQUAL(intmodel::PlanStages(spec, 7).size(), 1U);
+    BOOST_CHECK_EQUAL(intmodel::StageIndexForHeight(12345, spec), 0U);
+    // A spec with no plan has no stages to run.
+    spec.stage_order.clear();
+    BOOST_CHECK(intmodel::PlanStages(spec, 7).empty());
+    // More stages than layers is not a plan either: the empty stage has no
+    // weight matmul, so no ticket could be searched for it.
+    spec.stage_order = {0, 1, 2};
+    BOOST_CHECK(intmodel::PlanStages(spec, 2).empty());
+    BOOST_CHECK_EQUAL(intmodel::PlanStages(spec, 3).size(), 3U);
+}
+
+BOOST_AUTO_TEST_CASE(powv3_a_stage_owns_its_ops)
+{
+    // The panel a block publishes has to be an activation of the stage it
+    // claims: a worker that holds stage k cannot run stage k+1's matmuls, so
+    // a ticket outside k's layers is work the block did not do.
+    const auto model = TinyDecoderModel();
+    const uint32_t per_layer = intmodel::IntModel::OpsPerLayer(model->Config());
+    BOOST_CHECK_EQUAL(per_layer, 7U); // the tiny decoder is dense
+    BOOST_CHECK(powv3block::StageContainsOp(*model, {0, 1}, 0));
+    BOOST_CHECK(powv3block::StageContainsOp(*model, {0, 1}, per_layer - 1));
+    BOOST_CHECK(!powv3block::StageContainsOp(*model, {0, 1}, per_layer));
+    BOOST_CHECK(powv3block::StageContainsOp(*model, {1, 2}, per_layer));
+    BOOST_CHECK(!powv3block::StageContainsOp(*model, {1, 2}, per_layer - 1));
+    // An empty stage runs nothing, so it owns no op.
+    BOOST_CHECK(!powv3block::StageContainsOp(*model, {1, 1}, per_layer));
 }
 
 BOOST_AUTO_TEST_CASE(powv3_the_round_replays)

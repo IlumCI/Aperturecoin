@@ -15,6 +15,7 @@ namespace {
 
 const char* const SPEC_TAG = "AperturePoWSpec/v1";
 const char* const BATCH_TAG = "AperturePoWBatch/v1";
+const char* const STAGE_RECORD_TAG = "AperturePoWStage/v1";
 
 void PushU32(std::vector<unsigned char>& out, uint32_t v)
 {
@@ -45,6 +46,10 @@ std::vector<unsigned char> PoWSpec::Encode() const
     PushU64(out, static_cast<uint64_t>(knobs.beta1_q16));
     PushU64(out, static_cast<uint64_t>(knobs.beta2_q16));
     PushU64(out, static_cast<uint64_t>(knobs.eps_q16));
+    // The epoch's pipeline, at the end so the fields before it are unchanged:
+    // how many stages, and the order the heights walk them in.
+    PushU32(out, static_cast<uint32_t>(stage_order.size()));
+    for (uint32_t s : stage_order) PushU32(out, s);
     return out;
 }
 
@@ -61,9 +66,66 @@ std::vector<unsigned char> PoWSpec::Commitment() const
 
 bool PoWSpec::Valid() const
 {
-    return corpus_root.size() == 32 && weights_root.size() == 32 && seed.size() == 32 &&
-           corpus_len > 0 && batch_size > 0 && knobs.lr_q16 > 0 && knobs.beta1_q16 > 0 &&
-           knobs.beta2_q16 > 0 && knobs.eps_q16 >= 0;
+    if (!(corpus_root.size() == 32 && weights_root.size() == 32 && seed.size() == 32 &&
+          corpus_len > 0 && batch_size > 0 && knobs.lr_q16 > 0 && knobs.beta1_q16 > 0 &&
+          knobs.beta2_q16 > 0 && knobs.eps_q16 >= 0)) {
+        return false;
+    }
+    // The stage order has to be a permutation of its own indices: every stage
+    // is published once per walk, no stage is skipped and none is published
+    // twice at another's expense. An empty order is not a spec.
+    if (stage_order.empty()) return false;
+    std::vector<unsigned char> seen(stage_order.size(), 0);
+    for (uint32_t s : stage_order) {
+        if (s >= stage_order.size() || seen[s]) return false;
+        seen[s] = 1;
+    }
+    return true;
+}
+
+std::vector<Stage> PlanStages(const PoWSpec& spec, uint32_t layers)
+{
+    if (spec.stage_order.empty() || layers == 0) return {};
+    std::vector<Stage> plan = SplitStages(layers, static_cast<uint32_t>(spec.stage_order.size()));
+    // A stage with no layers has no ticket to search for: the height that
+    // demanded it could never be mined, so the count exceeding the layers is
+    // not a plan.
+    for (const Stage& s : plan) {
+        if (s.first == s.last) return {};
+    }
+    return plan;
+}
+
+uint32_t StageIndexForHeight(int height, const PoWSpec& spec)
+{
+    if (spec.stage_order.empty()) return 0;
+    const int64_t n = static_cast<int64_t>(spec.stage_order.size());
+    // The walk is cyclic and the height is the only input, so two nodes agree
+    // without agreeing on an epoch base. C++'s % is not a modulo for a
+    // negative left side; the adjustment makes it one.
+    const int64_t k = ((static_cast<int64_t>(height) % n) + n) % n;
+    return spec.stage_order[static_cast<size_t>(k)];
+}
+
+std::vector<unsigned char> PoWStage::Encode() const
+{
+    std::vector<unsigned char> out;
+    out.insert(out.end(), STAGE_RECORD_TAG, STAGE_RECORD_TAG + std::char_traits<char>::length(STAGE_RECORD_TAG));
+    PushU32(out, index);
+    out.insert(out.end(), input_root.begin(), input_root.end());
+    out.insert(out.end(), output_root.begin(), output_root.end());
+    return out;
+}
+
+bool PoWStage::Decode(const std::vector<unsigned char>& encoding, PoWStage& out)
+{
+    const size_t tag_len = std::char_traits<char>::length(STAGE_RECORD_TAG);
+    if (encoding.size() != tag_len + 4 + 32 + 32) return false;
+    if (memcmp(encoding.data(), STAGE_RECORD_TAG, tag_len) != 0) return false;
+    out.index = ReadLE32(encoding.data() + tag_len);
+    out.input_root.assign(encoding.begin() + tag_len + 4, encoding.begin() + tag_len + 4 + 32);
+    out.output_root.assign(encoding.begin() + tag_len + 4 + 32, encoding.end());
+    return true;
 }
 
 std::vector<unsigned char> PoWBatch::Encode() const
@@ -202,9 +264,34 @@ std::vector<uint64_t> PoWBatchWindow(uint64_t base, uint32_t count, uint64_t cor
     return window;
 }
 
-bool PoWBatchTrace(const IntModel& model, const PoWBatch& batch, BatchTrace& trace, std::string& error)
+bool PoWBatchForward(const IntModel& model, const PoWBatch& batch, BatchTrace& trace,
+                     const std::vector<Stage>& plan, std::vector<IntModel::StateHash>& roots,
+                     std::string& error)
 {
     trace.clear();
+    roots.clear();
+    const size_t H = model.Config().hidden_size;
+    // The plan's boundaries, in layer indices: the input of the first stage,
+    // the input of every later stage and the output of the last one. A plan
+    // that is not contiguous and does not cover the model is not a plan.
+    std::vector<uint32_t> boundaries;
+    if (!plan.empty()) {
+        if (plan.front().first != 0 || plan.back().last != model.Config().num_hidden_layers) {
+            error = "the stage plan does not cover the model";
+            return false;
+        }
+        for (size_t i = 0; i < plan.size(); ++i) {
+            if (i > 0 && plan[i].first != plan[i - 1].last) {
+                error = "the stage plan has a gap or an overlap";
+                return false;
+            }
+            boundaries.push_back(plan[i].first);
+        }
+        boundaries.push_back(plan.back().last);
+    }
+    std::vector<std::vector<int64_t>> blocks(boundaries.size());
+    size_t total_rows = 0;
+
     // One entry per weight matmul of the model, in the model's op order: the
     // ticket names the op, and the panel is cut from that op's activation.
     const size_t nops = model.Ops().size();
@@ -214,7 +301,33 @@ bool PoWBatchTrace(const IntModel& model, const PoWBatch& batch, BatchTrace& tra
 
     for (const PoWBatchEntry& e : batch.entries) {
         std::vector<OpTrace> one;
-        if (!model.TrainingTrace(e.ids, one, error)) return false;
+        if (boundaries.empty()) {
+            if (!model.TrainingTrace(e.ids, one, error)) return false;
+        } else {
+            std::vector<std::vector<int64_t>> entry_blocks;
+            if (!model.TrainingTrace(e.ids, one, boundaries, entry_blocks, error)) return false;
+            if (entry_blocks.size() != boundaries.size()) {
+                error = "the training forward pass gave the wrong number of boundaries";
+                return false;
+            }
+            for (size_t b = 0; b < entry_blocks.size(); ++b) {
+                if (entry_blocks[b].size() % H != 0) {
+                    error = "a boundary block is not a hidden state";
+                    return false;
+                }
+                if (entry_blocks[b].empty()) {
+                    error = "a boundary block has no rows";
+                    return false;
+                }
+                // The rows of the batch's sequences, concatenated in the
+                // batch's order: the boundary a block publishes is the
+                // boundary its trace was cut from. The block is the matrix
+                // the concatenation is, so its shape is the total rows - the
+                // sequences need not have the same length.
+                blocks[b].insert(blocks[b].end(), entry_blocks[b].begin(), entry_blocks[b].end());
+            }
+            total_rows += entry_blocks[0].size() / H;
+        }
         if (one.size() != nops) {
             error = "the training forward pass gave the wrong number of ops";
             return false;
@@ -226,9 +339,6 @@ bool PoWBatchTrace(const IntModel& model, const PoWBatch& batch, BatchTrace& tra
                 error = "the training forward pass gave inconsistent activation widths";
                 return false;
             }
-            // The rows of the batch's sequences, concatenated in the batch's
-            // order: the same concatenation the proof of work's kernel makes
-            // over the block's requests.
             q[i].insert(q[i].end(), one[i].q.begin(), one[i].q.end());
             rows[i] += one[i].rows;
         }
@@ -243,7 +353,27 @@ bool PoWBatchTrace(const IntModel& model, const PoWBatch& batch, BatchTrace& tra
         t.q = std::move(q[i]);
         trace.push_back(std::move(t));
     }
+    if (!boundaries.empty()) {
+        if (total_rows == 0) {
+            error = "the batch is empty";
+            return false;
+        }
+        roots.reserve(blocks.size());
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            if (blocks[b].size() != total_rows * H) {
+                error = "a boundary block was not filled";
+                return false;
+            }
+            roots.push_back(HashBoundary(blocks[b], total_rows, H));
+        }
+    }
     return true;
+}
+
+bool PoWBatchTrace(const IntModel& model, const PoWBatch& batch, BatchTrace& trace, std::string& error)
+{
+    std::vector<IntModel::StateHash> roots;
+    return PoWBatchForward(model, batch, trace, std::vector<Stage>{}, roots, error);
 }
 
 bool PoWPanel(const BatchTrace& trace, uint16_t op, uint32_t tile_i, uint32_t span_s,

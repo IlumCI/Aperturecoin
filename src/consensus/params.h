@@ -173,6 +173,17 @@ struct Params {
      */
     uint32_t powV3BatchSize{0};
     /**
+     * The epoch's pipeline: how many contiguous layer ranges the model is
+     * split into. The plan is the balanced split of the model's layers, and
+     * the heights walk it in order - the stage a block publishes is derived
+     * from the height, exactly as its batch is.
+     *
+     * One stage is the whole model, which is the single-stage case an earlier
+     * chain ran; more stages are how a model larger than a node's RAM is
+     * trained and verified (doc/pouw-v3.md, "Stages").
+     */
+    uint32_t powV3StageCount{1};
+    /**
      * The epoch's seed (hex) and the optimizer's constants, which the round's
      * knobs fix.
      */

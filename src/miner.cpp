@@ -80,18 +80,41 @@ bool FillPowV3Body(CBlock& block, int height, intmodel::BatchTrace& trace, std::
     // and their membership proofs.
     intmodel::PoWBatch batch;
     if (!powv3mine::BuildBatch(params, height, batch, error)) return false;
-    // The training's forward pass over it: the trace the ticket is searched
-    // over and the panel cut from.
-    if (!intmodel::PoWBatchTrace(*model, batch, trace, error)) return false;
-    // The batch goes into the coinbase, and the header names the spec.
-    // The old batch is removed first: the body is filled again by the
-    // generateblock RPC, and two batches in one block would be refused.
+    // The training's forward pass over it, in one pass: the trace the ticket
+    // is searched over and the panel cut from, and the boundary commitments
+    // the stage claim is about.
+    const intmodel::PoWSpec spec = powv3block::SpecFromParams(params);
+    const std::vector<intmodel::Stage> plan = intmodel::PlanStages(spec, model->Config().num_hidden_layers);
+    if (plan.empty()) {
+        error = "the epoch's spec has no stage plan";
+        return false;
+    }
+    std::vector<intmodel::IntModel::StateHash> roots;
+    if (!intmodel::PoWBatchForward(*model, batch, trace, plan, roots, error)) return false;
+    const uint32_t stage_index = intmodel::StageIndexForHeight(height, spec);
+    if (stage_index >= plan.size() || roots.size() != plan.size() + 1) {
+        error = "the epoch's stage plan does not match the model";
+        return false;
+    }
+    intmodel::PoWStage stage;
+    stage.index = stage_index;
+    stage.input_root.assign(roots[stage_index].begin(), roots[stage_index].end());
+    stage.output_root.assign(roots[stage_index + 1].begin(), roots[stage_index + 1].end());
+    // The batch and the stage go into the coinbase, and the header names the
+    // spec. The old ones are removed first: the body is filled again by the
+    // generateblock RPC, and two batches or two stages in one block would be
+    // refused.
     CMutableTransaction cb{*block.vtx.at(0)};
     intmodel::PoWBatch old;
+    intmodel::PoWStage old_stage;
     cb.vout.erase(std::remove_if(cb.vout.begin(), cb.vout.end(),
-                                 [&](const CTxOut& o) { return powv3block::ParseBatchScript(o.scriptPubKey, old); }),
+                                 [&](const CTxOut& o) {
+                                     return powv3block::ParseBatchScript(o.scriptPubKey, old) ||
+                                            powv3block::ParseStageScript(o.scriptPubKey, old_stage);
+                                 }),
                   cb.vout.end());
     cb.vout.emplace_back(0, powv3block::MakeBatchScript(batch));
+    cb.vout.emplace_back(0, powv3block::MakeStageScript(stage));
     block.vtx[0] = MakeTransactionRef(std::move(cb));
     block.powv3.spec_root = uint256(powv3block::SpecCommitment(params));
     return true;

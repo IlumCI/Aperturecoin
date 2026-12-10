@@ -37,6 +37,9 @@ namespace powv3block {
 /** The tag of the batch's output script. */
 static constexpr unsigned char BATCH_TAG[4] = {'A', 'P', 'B', 'W'};
 
+/** The tag of the stage's output script. */
+static constexpr unsigned char STAGE_TAG[4] = {'A', 'P', 'S', 'T'};
+
 /** The maximum size of one push, as in the v2 body. */
 static constexpr unsigned int MAX_PUSH = 520;
 
@@ -51,6 +54,29 @@ CScript MakeBatchScript(const intmodel::PoWBatch& batch);
 
 /** The batch outputs of a block, in block order. */
 std::vector<intmodel::PoWBatch> CollectBatches(const CBlock& block);
+
+/** Whether the script is the stage's output script. */
+bool IsStageScript(const CScript& script);
+
+/** Read the stage out of the output script. */
+bool ParseStageScript(const CScript& script, intmodel::PoWStage& out);
+
+/** Write the stage into the output script. */
+CScript MakeStageScript(const intmodel::PoWStage& stage);
+
+/** The stage outputs of a block, in block order. */
+std::vector<intmodel::PoWStage> CollectStages(const CBlock& block);
+
+/**
+ * Whether `op` is a weight matmul of the stage's layers.
+ *
+ * A stage-holder holds its stage's weights, so the panel it can compute is
+ * one of its own ops'. The check is what stops a block from publishing work
+ * its stage did not do, and it is the op half of the stage schedule: the
+ * block says which stage it publishes and the plan says which ops that stage
+ * is.
+ */
+bool StageContainsOp(const intmodel::IntModel& model, const intmodel::Stage& stage, uint16_t op);
 
 /**
  * The epoch's spec, from the chain's parameters.

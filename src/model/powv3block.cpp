@@ -101,6 +101,69 @@ std::vector<intmodel::PoWBatch> CollectBatches(const CBlock& block)
     return out;
 }
 
+bool IsStageScript(const CScript& script)
+{
+    return script.size() >= 6 && script[0] == OP_RETURN && script[1] == 4 && memcmp(&script[2], STAGE_TAG, 4) == 0;
+}
+
+bool ParseStageScript(const CScript& script, intmodel::PoWStage& out)
+{
+    if (!IsStageScript(script)) return false;
+    CScript::const_iterator pc = script.begin();
+    opcodetype op;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, op) || op != OP_RETURN) return false;
+    if (!script.GetOp(pc, op, data) || data.size() != 4 || memcmp(data.data(), STAGE_TAG, 4) != 0) return false;
+    std::vector<unsigned char> body;
+    while (pc < script.end()) {
+        if (!script.GetOp(pc, op, data) || op > OP_PUSHDATA4) return false;
+        body.insert(body.end(), data.begin(), data.end());
+    }
+    // The body is the record without its tag, so the tag goes back, and the
+    // encoding has to read back as the record it is: a body with a trailing
+    // byte would otherwise be a second reading of the same block.
+    const char* const tag = "AperturePoWStage/v1";
+    std::vector<unsigned char> encoding(tag, tag + std::char_traits<char>::length(tag));
+    encoding.insert(encoding.end(), body.begin(), body.end());
+    intmodel::PoWStage parsed;
+    if (!intmodel::PoWStage::Decode(encoding, parsed)) return false;
+    if (parsed.Encode() != encoding) return false;
+    out = std::move(parsed);
+    return true;
+}
+
+CScript MakeStageScript(const intmodel::PoWStage& stage)
+{
+    const std::vector<unsigned char> encoding = stage.Encode();
+    const char* const tag = "AperturePoWStage/v1";
+    const size_t tag_len = std::char_traits<char>::length(tag);
+    CScript s;
+    s << OP_RETURN << std::vector<unsigned char>(STAGE_TAG, STAGE_TAG + 4);
+    for (size_t off = tag_len; off < encoding.size(); off += MAX_PUSH) {
+        const size_t n = std::min<size_t>(MAX_PUSH, encoding.size() - off);
+        s << std::vector<unsigned char>(encoding.begin() + off, encoding.begin() + off + n);
+    }
+    return s;
+}
+
+std::vector<intmodel::PoWStage> CollectStages(const CBlock& block)
+{
+    std::vector<intmodel::PoWStage> out;
+    if (block.vtx.empty()) return out;
+    for (const CTxOut& o : block.vtx[0]->vout) {
+        intmodel::PoWStage st;
+        if (ParseStageScript(o.scriptPubKey, st)) out.push_back(std::move(st));
+    }
+    return out;
+}
+
+bool StageContainsOp(const intmodel::IntModel& model, const intmodel::Stage& stage, uint16_t op)
+{
+    const uint32_t first = intmodel::IntModel::LayerOpBase(model.Config(), stage.first);
+    const uint32_t last = intmodel::IntModel::LayerOpBase(model.Config(), stage.last);
+    return op >= first && op < last;
+}
+
 intmodel::PoWSpec SpecFromParams(const Consensus::Params& params)
 {
     intmodel::PoWSpec spec;
@@ -115,6 +178,13 @@ intmodel::PoWSpec SpecFromParams(const Consensus::Params& params)
     ParseHex(params.powV3WeightsRoot, spec.weights_root);
     spec.corpus_len = params.powV3CorpusLen;
     spec.batch_size = params.powV3BatchSize;
+    // The epoch's pipeline: the identity order over the declared stage count
+    // (doc/pouw-v3.md, "Stages"). A permutation would be as valid, but there
+    // is nothing to gain from one: every stage runs once per round either way,
+    // and the spec commits to whichever order it names.
+    const uint32_t stages = params.powV3StageCount == 0 ? 1 : params.powV3StageCount;
+    spec.stage_order.resize(stages);
+    for (uint32_t i = 0; i < stages; ++i) spec.stage_order[i] = i;
     spec.knobs.lr_q16 = params.powV3LrQ16;
     spec.knobs.beta1_q16 = params.powV3Beta1Q16;
     spec.knobs.beta2_q16 = params.powV3Beta2Q16;
@@ -160,6 +230,16 @@ std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Pa
         return "bad-powv3-window";
     }
 
+    // And the stage: the block publishes the stage the height demands, with
+    // the commitments at its two boundaries. The index is checked against the
+    // height, so the miner does not choose the work, and the roots are checked
+    // against the batch's forward pass below.
+    const std::vector<intmodel::PoWStage> stages = CollectStages(block);
+    if (stages.size() != 1) return "bad-powv3-stage-count";
+    const uint32_t wanted = intmodel::StageIndexForHeight(height, spec);
+    if (stages[0].index != wanted) return "bad-powv3-stage-index";
+    if (!stages[0].Valid()) return "bad-powv3-stage";
+
     // And the panel: recomputed from the model's forward pass over the
     // batch, so a miner that never ran the forward pass cannot produce a
     // valid block.
@@ -167,16 +247,57 @@ std::string CheckBlockPowV3(const CBlock& block, int height, const Consensus::Pa
     // the block's body is final, so the check is skipped while the block
     // is still being assembled.
     if (!fCheckPanel) return "";
+    // One forward pass gives both the trace the panel is cut from and the
+    // boundary commitments the stage claim is about: a validator that checked
+    // them separately would compute the model twice.
+    const std::vector<intmodel::Stage> plan = intmodel::PlanStages(spec, model.Config().num_hidden_layers);
+    if (plan.size() != spec.stage_order.size()) return "bad-powv3-stage-plan";
+    intmodel::BatchTrace trace;
+    std::vector<intmodel::IntModel::StateHash> roots;
+    std::string error;
+    if (!intmodel::PoWBatchForward(model, batch, trace, plan, roots, error)) {
+        return "bad-powv3-forward (" + error + ")";
+    }
+    if (roots.size() != plan.size() + 1) return "bad-powv3-stage-roots";
+    if (stages[0].index >= plan.size()) return "bad-powv3-stage-index";
+    // The ticket is over an op of the block's own stage, not another
+    // stage's: a stage-holder holds its stage's weights, so a panel outside
+    // its range is work it did not do.
+    const intmodel::Stage& stage = plan[stages[0].index];
+    if (!StageContainsOp(model, stage, block.powv3.op)) return "bad-powv3-stage-op";
     // The rank is the *round* model's rank, not the market's: the v3 proof
     // of work runs on the round's model, and the panel is an activation of
     // that model. Using the market's rank here would size the panel from
     // the wrong model.
     const unsigned int r = matmulpow_ticket::GetRank();
     if (block.powv3.panel.size() != r * r) return "bad-powv3-panel-size";
-    std::string why;
-    if (!intmodel::PoWPanelMatches(model, batch, block.powv3.op, block.powv3.tile_i, block.powv3.span_s, r,
-                                   block.powv3.panel, why)) {
-        return "bad-powv3-panel (" + why + ")";
+    std::vector<int8_t> panel;
+    if (!intmodel::PoWPanel(trace, block.powv3.op, block.powv3.tile_i, block.powv3.span_s, r, panel)) {
+        return "bad-powv3-panel (the ticket names a tile that is not in the activation)";
+    }
+    // The activation's width has to be the op's width: the kernel takes the
+    // tile's stride from the op, so a panel cut with another stride is not the
+    // panel the kernel computed.
+    const std::vector<matmulpow_ticket::Op>& ops = model.Ops();
+    if (block.powv3.op >= ops.size()) return "bad-powv3-panel (the ticket names an op the model does not have)";
+    for (const intmodel::OpTrace& t : trace) {
+        if (t.op == block.powv3.op && t.d_in != ops[block.powv3.op].d_in) {
+            return "bad-powv3-panel (the activation's width is not the op's width)";
+        }
+    }
+    if (block.powv3.panel != panel) {
+        return "bad-powv3-panel (the panel is not the model's activation panel for this batch)";
+    }
+    // The panel is the model's, so the forward pass was real; and the stage
+    // claim is the hand-off of that same pass. Checking it last keeps the
+    // anti-Pearl reason the block's reason when the panel is fabricated.
+    const auto& claimed_in = stages[0].input_root;
+    const auto& claimed_out = stages[0].output_root;
+    const auto& want_in = roots[stages[0].index];
+    const auto& want_out = roots[stages[0].index + 1];
+    if (memcmp(claimed_in.data(), want_in.data(), want_in.size()) != 0 ||
+        memcmp(claimed_out.data(), want_out.data(), want_out.size()) != 0) {
+        return "bad-powv3-stage-roots";
     }
     return "";
 }

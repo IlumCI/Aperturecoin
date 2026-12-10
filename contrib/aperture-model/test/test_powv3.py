@@ -23,7 +23,8 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "aperture-sdk"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from aperture_sdk.powv3 import (PoWSpec, PoWBatch, PoWBatchEntry,  # noqa: E402
-                                batch_window)
+                                PoWStage, batch_window, plan_stages,
+                                stage_index_for_height)
 from aperture_sdk.round import Corpus  # noqa: E402
 from aperture_model import apm  # noqa: E402
 from aperture_model.powv3 import batch_trace, panel, panel_matches  # noqa: E402
@@ -40,7 +41,7 @@ LR_Q16 = 4096
 BETA1_Q16 = 58982
 BETA2_Q16 = 58982
 EPS_Q16 = 1
-GOLDEN_SPEC_COMMITMENT = "a14aa75e96fd6220cbb01cfe61daf608f85ca5a67843870a7f57df739521836f"
+GOLDEN_SPEC_COMMITMENT = "dcc40b7dcca2e19fb4909110fba05ca3a8c87127ac71944b48381fe502c3a8e3"
 
 # The corpus the batch's sequences are in: four sequences of five tokens.
 SEQUENCES = [
@@ -87,7 +88,65 @@ class PoWSpecTest(unittest.TestCase):
         # Every field is fixed width, so the encoding's length follows from
         # the fields and nothing else can be read into it.
         s = spec()
-        self.assertEqual(len(s.encode()), len(b"AperturePoWSpec/v1") + 32 * 3 + 8 + 4 + 8 * 4)
+        self.assertEqual(len(s.encode()), len(b"AperturePoWSpec/v1") + 32 * 3 + 8 + 4 + 8 * 4
+                         + 4 + 4 * len(s.stage_order))
+
+    def test_stage_order_is_part_of_the_spec(self):
+        # The epoch's pipeline is fixed before any work: the count and the
+        # walk. A different walk is a different spec, and an order that is
+        # not a permutation of its own indices is not a spec.
+        s = spec()
+        self.assertTrue(s.valid())
+        self.assertEqual(s.stage_order, (0,))
+        two = PoWSpec(CORPUS_ROOT, WEIGHTS_ROOT, SEED, CORPUS_LEN, BATCH_SIZE,
+                      LR_Q16, BETA1_Q16, BETA2_Q16, EPS_Q16, stage_order=(1, 0))
+        self.assertTrue(two.valid())
+        self.assertNotEqual(s.commitment(), two.commitment())
+        for bad in [(), (0, 0), (0, 2), (1,)]:
+            self.assertFalse(PoWSpec(CORPUS_ROOT, WEIGHTS_ROOT, SEED, CORPUS_LEN, BATCH_SIZE,
+                                     LR_Q16, BETA1_Q16, BETA2_Q16, EPS_Q16,
+                                     stage_order=bad).valid())
+
+    def test_plan_stages_covers_the_model(self):
+        # The plan is contiguous, balanced, non-empty, starts at 0 and ends at
+        # layers: the same rule the node's PlanStages implements.
+        for layers in (1, 2, 7):
+            for n in (1, 2, 3, 7, 9):
+                order = tuple(range(n))
+                plan = plan_stages(layers, order)
+                if n > layers:
+                    # An empty stage has no ticket, so it is not a plan.
+                    self.assertEqual(plan, [])
+                    continue
+                self.assertEqual(len(plan), n)
+                self.assertEqual(plan[0][0], 0)
+                self.assertEqual(plan[-1][1], layers)
+                sizes = []
+                for i, (first, last) in enumerate(plan):
+                    self.assertLess(first, last)
+                    sizes.append(last - first)
+                    if i + 1 < n:
+                        self.assertEqual(last, plan[i + 1][0])
+                self.assertLessEqual(max(sizes) - min(sizes), 1)
+        self.assertEqual(plan_stages(4, ()), [])
+
+    def test_stage_index_follows_the_height(self):
+        # The heights walk the order cyclically, and the height is the only
+        # input, so two nodes agree without an epoch base.
+        self.assertEqual(stage_index_for_height(0, [2, 0, 1]), 2)
+        self.assertEqual(stage_index_for_height(4, [2, 0, 1]), 0)
+        self.assertEqual(stage_index_for_height(-1, [2, 0, 1]), 1)
+        self.assertEqual(stage_index_for_height(7, [0]), 0)
+
+    def test_stage_record_has_one_reading(self):
+        # The stage a block carries is one fixed-width record, so a body with
+        # a trailing byte is not a second reading of the same stage.
+        s = PoWStage(3, bytes(range(32)), bytes(range(32, 64)))
+        self.assertTrue(s.valid())
+        self.assertEqual(PoWStage.decode(s.encode()), s)
+        self.assertIsNone(PoWStage.decode(s.encode() + b"\x00"))
+        self.assertIsNone(PoWStage.decode(s.encode()[:-1]))
+        self.assertIsNone(PoWStage.decode(b"AperturePoWStage/v2" + s.encode()[20:]))
 
     def test_valid(self):
         self.assertFalse(PoWSpec(b"", WEIGHTS_ROOT, SEED, CORPUS_LEN, BATCH_SIZE,

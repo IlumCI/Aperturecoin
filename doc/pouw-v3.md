@@ -5,12 +5,13 @@ Status: **the proof of work is implemented; the round's activation is not.**
 The consensus half of this document - the spec, the batch, the recomputed
 panel and the ticket over it - is in the tree and regtest-verified
 (`src/model/powv3*.{h,cpp}`, `test/functional/feature_pouw_v3.py`). The
-pipeline-stage split and its boundary commitment are implemented and tested
+pipeline-stage split, its boundary commitment and its schedule are implemented
 in both implementations (`src/model/stage.{h,cpp}`,
-`contrib/aperture-model/test/test_stage.py`), but nothing in consensus uses
-them yet. What is not yet implemented is the chain's record of accepted
-rounds, the stage schedule, and the activation rule that turns a round's
-result into the next epoch's incumbent.
+`contrib/aperture-model/test/test_stage.py`) and the schedule is in consensus:
+the epoch's spec fixes the stage count and the walk, the height demands the
+stage, and the block carries that stage's boundary commitments. What is not yet
+implemented is the chain's record of accepted rounds and the activation rule
+that turns a round's result into the next epoch's incumbent.
 
 **v3 is the chain's proof of work.** The inference workload that preceded it
 is gone from the tree, and this document is what replaces it: **training
@@ -319,10 +320,12 @@ parameter. It contains:
 | `corpus_len` | How many sequences the corpus has. |
 | `batch_size` | How many corpus sequences a block's batch has. |
 | `knobs` | The optimizer's constants: the learning rate, the two betas and the epsilon. |
+| `stage_order` | The epoch's pipeline: the stage count, and the order the heights walk the stages in. A permutation of the stage indices; one stage is the whole model. |
 
 The spec's canonical encoding is fixed width throughout - the three 32-byte
-roots, then the corpus's length (u64), the batch's size (u32) and the four
-optimizer's constants (u64 each) - so the encoding has exactly one reading,
+roots, then the corpus's length (u64), the batch's size (u32), the four
+optimizer's constants (u64 each), and the stage walk (u32 count, then one u32
+per stage) - so the encoding has exactly one reading,
 and the node and the SDK agree on it byte for byte
 (`src/model/powv3.*`, `contrib/aperture-sdk/aperture_sdk/powv3.py`).
 
@@ -409,14 +412,18 @@ Mining
 
 The proof of work is the **forward matmuls of the training step**.
 
-1. The miner reads the spec: corpus, weights, knobs, seed.
-2. The miner runs the round's forward pass over the spec's batch.
+1. The miner reads the spec: corpus, weights, knobs, seed, stage walk.
+2. The miner runs the round's forward pass over the spec's batch, keeping the
+   boundary commitments of the stage the height demands.
 3. Every weight matmul in that pass emits proof-of-work tickets, by the
    Komargodski-Weinstein low-rank-noise construction
    ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)), which is described
-   in `doc/tickets.md`.
+   in `doc/tickets.md`. The miner's ticket has to be over one of its own
+   stage's matmuls: a stage-holder holds its stage's weights, so another
+   stage's panel is work it did not do.
 4. When a ticket meets the target, the miner finishes the pass and publishes
-   the block, carrying the ticket fields and the activation panel.
+   the block, carrying the ticket fields, the activation panel, and the
+   stage record (the stage's index and its two boundary commitments).
 5. A ticket that meets a *share* target, which is easier than the block
    target, is also recorded as a **share**, bound to the *parent* of the round
    rather than to the winning header, so that every pool's attempts reach the
@@ -617,7 +624,7 @@ Three tiers, at deliberately different costs.
 
 | Tier | Who | Cost | Checks |
 |---|---|---|---|
-| Per block | every node | one training forward pass over the batch, plus about 83 microseconds per ticket | ticket validity against the local weights, `spec_root` matches the active spec, the batch is in the pinned corpus and in the height's window, and the panel is the model's activation panel for that batch |
+| Per block | every node | one training forward pass over the batch, plus about 83 microseconds per ticket | ticket validity against the local weights, `spec_root` matches the active spec, the batch is in the pinned corpus and in the height's window, the stage is the height's, the ticket's op is one of that stage's layers, and the panel and the stage's boundary roots are the model's for that batch |
 | Per round | committee | GPU-hours | re-execution of the round's steps, and reproduction of the candidate's weights |
 | Value | committee plus the pinned held-out eval | GPU-hours | the measured improvement and the compliance gate |
 
@@ -763,12 +770,15 @@ Implemented:
   forward pass. The node and the SDK agree on them byte for byte
   (`contrib/aperture-sdk/aperture_sdk/powv3.py`).
 - `src/model/powv3block.*`: the block's body - the batch in one coinbase
-  output - and the validator's checks: the batch is in the pinned corpus, in
-  the window the height gives, and the panel is the model's activation panel
-  for that batch.
+  output and the stage record in another - and the validator's checks: the
+  batch is in the pinned corpus, in the window the height gives, the stage is
+  the height's, the ticket's op is one of that stage's layers, and the panel
+  and the stage's boundary roots are the model's for that batch.
+- `src/model/stage.*`: the stage plan and the boundary commitment, shared by
+  the node and the Python twin (`contrib/aperture-model/aperture_model/stage.py`).
 - `src/model/powv3mine.*`: the miner's flow. The batch comes from the epoch's
   corpus, the training's forward pass runs over it, and the ticket is one of
-  the weight matmuls in that pass.
+  the weight matmuls in that pass - restricted to the block's own stage.
 - `src/model/roundmodel.*` and `src/model/corpusstore.*`: the round's model
   and the epoch's corpus, loaded at startup and checked against the chain's
   commitments.
@@ -780,11 +790,14 @@ Implemented:
   is the pass the panel comes from, with Python parity in
   `contrib/aperture-model/`.
 - Tests: the spec, the batch and the panel have golden values in
-  `protocolmodel_tests`; the kernel's `exact_rows` flag is tested; and
-  `test/functional/feature_pouw_v3.py` mines v3 blocks on regtest, checks
-  that the Python and the C++ compute the same ticket hash over the real
-  panel, and checks that a block with a **fabricated** panel is refused -
-  which is the anti-Pearl check.
+  `protocolmodel_tests`; the kernel's `exact_rows` flag is tested; the stage
+  split, its boundary commitment and its schedule are pinned in both
+  implementations; and `test/functional/feature_pouw_v3.py` mines v3 blocks on
+  regtest as a two-stage model, checks that the Python and the C++ compute the
+  same ticket hash over the real panel, and checks that a block with a
+  **fabricated** panel, a wrong stage, a missing stage, a fabricated output
+  root or a ticket over another stage's op is refused - the panel check is
+  the anti-Pearl one.
 
 Not implemented:
 
@@ -864,11 +877,22 @@ What it does not buy, stated plainly:
   is the forward hand-off. The update is the fixed-order sum over the stages,
   and its aggregate is the proof-of-work's job.
 
-Status: **the stage split and its boundary commitment are implemented and
-tested in both implementations**; nothing in consensus uses them yet. The
-block does not yet carry a stage's contribution, the epoch does not yet
-schedule stages, and the sampled re-execution and re-pointed fraud proof that
-make the statistical claim enforceable are not built.
+Status: **the stage split, its boundary commitment and its schedule are in
+the tree and in consensus.** The epoch's spec carries the stage count and the
+walk (`PoWSpec::stage_order`, a permutation of the indices), the height
+demands the stage (`StageIndexForHeight`), and the block carries the stage
+record: its index and the commitments at its two boundaries
+(`PoWStage`, `AperturePoWStage/v1`). The node checks that the index is the
+height's, that the ticket's op is one of that stage's layers
+(`StageContainsOp`), and that both roots are the boundary commitments of the
+same forward pass the panel is cut from (`PoWBatchForward`) - one pass, not
+two. Regtest covers it: the tiny decoder runs as two stages, and a wrong
+stage, a missing stage, a fabricated output root and a ticket over another
+stage's op are all refused (`feature_pouw_v3.py`).
+
+What is still not built is the part that makes the claim enforceable against
+a lying stage-holder: the sampled re-execution and the re-pointed fraud
+proof, and the per-stage weight-gradient claim.
 
 Implementation plan
 -------------------
@@ -887,9 +911,10 @@ Implementation plan
 4. **The spec type and the knob schema**, as consensus parameters, with the
    content-addressed corpus and eval roots. **The spec and the corpus are
    done**; the knob schema and the eval root are not.
-5. **Consensus wiring**: `spec_root`, the header extension, the round's
-   receipt in the coinbase, the activation schedule. **The header and the
-   batch are done**; the receipt and the schedule are not.
+5. **Consensus wiring**: `spec_root`, the header extension, the stage record
+   in the coinbase, the round's receipt, the activation schedule. **The
+   header, the batch and the stage record are done**; the receipt and the
+   schedule are not.
 6. **The committee path**: sampling, re-execution, and the activation
    decision, reusing the research market's committee, registry and dispute
    machinery.

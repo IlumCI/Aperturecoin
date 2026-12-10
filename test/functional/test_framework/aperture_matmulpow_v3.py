@@ -27,6 +27,7 @@ SEED_TAG = b"ApertureMatMul/v3/seed"
 NOISE_TAG = b"ApertureMatMul/v3/noise"
 SPEC_TAG = b"AperturePoWSpec/v1"
 BATCH_TAG = b"AperturePoWBatch/v1"
+STAGE_RECORD_TAG = b"AperturePoWStage/v1"
 EL, ER, FL, FR = 0, 1, 2, 3
 
 # tiny_decoder_model(seed=1): H, L, NH, KV, D, FF, V = 256, 2, 2, 1, 128, 768, 257
@@ -108,7 +109,7 @@ def target_from_bits(bits):
 
 
 def spec_encode(corpus_root, weights_root, seed_bytes, corpus_len, batch_size,
-                lr_q16, beta1_q16, beta2_q16, eps_q16):
+                lr_q16, beta1_q16, beta2_q16, eps_q16, stage_order=(0,)):
     """The spec's canonical encoding: the bytes the commitment is a hash of."""
     out = bytearray(SPEC_TAG)
     out += corpus_root
@@ -120,13 +121,39 @@ def spec_encode(corpus_root, weights_root, seed_bytes, corpus_len, batch_size,
     out += struct.pack("<Q", beta1_q16 & 0xFFFFFFFFFFFFFFFF)
     out += struct.pack("<Q", beta2_q16 & 0xFFFFFFFFFFFFFFFF)
     out += struct.pack("<Q", eps_q16 & 0xFFFFFFFFFFFFFFFF)
+    # The epoch's pipeline: the stage count and the walk.
+    out += struct.pack("<I", len(stage_order))
+    for s in stage_order:
+        out += struct.pack("<I", s)
     return bytes(out)
 
 
 def spec_commitment(corpus_root, weights_root, seed_bytes, corpus_len, batch_size,
-                    lr_q16, beta1_q16, beta2_q16, eps_q16):
+                    lr_q16, beta1_q16, beta2_q16, eps_q16, stage_order=(0,)):
     return blake3(spec_encode(corpus_root, weights_root, seed_bytes, corpus_len, batch_size,
-                              lr_q16, beta1_q16, beta2_q16, eps_q16))
+                              lr_q16, beta1_q16, beta2_q16, eps_q16, stage_order))
+
+
+def stage_record_encode(index, input_root, output_root):
+    """The stage record's canonical encoding: the index and the two roots."""
+    return STAGE_RECORD_TAG + struct.pack("<I", index) + input_root + output_root
+
+
+def stage_index_for_height(height, stage_order):
+    """The stage a height's block publishes: the order walked cyclically."""
+    return stage_order[height % len(stage_order)]
+
+
+def plan_stages(layers, stages):
+    """The epoch's plan: the balanced split of the model's layers.
+
+    Every stage is non-empty, so a stage count above the layer count is not a
+    plan (the node's PlanStages refuses it too).
+    """
+    plan = [(i * layers // stages, (i + 1) * layers // stages) for i in range(stages)]
+    if any(first == last for first, last in plan):
+        return []
+    return plan
 
 
 def batch_encode(entries):

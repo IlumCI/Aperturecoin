@@ -28,6 +28,9 @@ SPEC_TAG = b"AperturePoWSpec/v1"
 #: The tag the batch's canonical encoding starts with.
 BATCH_TAG = b"AperturePoWBatch/v1"
 
+#: The tag the stage record's canonical encoding starts with.
+STAGE_RECORD_TAG = b"AperturePoWStage/v1"
+
 #: The length of a hash in the encoding.
 HASH_LEN = 32
 
@@ -48,10 +51,15 @@ class PoWSpec:
     lr_q16, beta1_q16, beta2_q16, eps_q16: the optimizer's constants, fixed
         point. They do not affect the forward pass, but they are part of what
         the round is.
+    stage_order: the epoch's pipeline, as a permutation of the stage indices.
+        The model is split into contiguous layer ranges, and a height's block
+        publishes the stage at that offset in the order. The spec fixes the
+        split and the walk, so a miner does not choose the work. The default
+        is one stage, the whole model.
     """
 
     def __init__(self, corpus_root, weights_root, seed, corpus_len, batch_size,
-                 lr_q16, beta1_q16, beta2_q16, eps_q16):
+                 lr_q16, beta1_q16, beta2_q16, eps_q16, stage_order=(0,)):
         self.corpus_root = bytes(corpus_root)
         self.weights_root = bytes(weights_root)
         self.seed = bytes(seed)
@@ -61,6 +69,7 @@ class PoWSpec:
         self.beta1_q16 = int(beta1_q16)
         self.beta2_q16 = int(beta2_q16)
         self.eps_q16 = int(eps_q16)
+        self.stage_order = tuple(int(s) for s in stage_order)
 
     def encode(self):
         """The canonical encoding: the bytes the commitment is a hash of."""
@@ -74,6 +83,12 @@ class PoWSpec:
         out += struct.pack("<Q", self.beta1_q16 & 0xFFFFFFFFFFFFFFFF)
         out += struct.pack("<Q", self.beta2_q16 & 0xFFFFFFFFFFFFFFFF)
         out += struct.pack("<Q", self.eps_q16 & 0xFFFFFFFFFFFFFFFF)
+        # The epoch's pipeline, at the end: how many stages and the order the
+        # heights walk them in. Fixed width per element, like every other
+        # field, so the encoding has one reading.
+        out += struct.pack("<I", len(self.stage_order))
+        for s in self.stage_order:
+            out += struct.pack("<I", s)
         return bytes(out)
 
     def commitment(self):
@@ -82,11 +97,19 @@ class PoWSpec:
         return blake3(self.encode()).digest()
 
     def valid(self):
-        """Whether the spec is well formed."""
-        return (len(self.corpus_root) == HASH_LEN and len(self.weights_root) == HASH_LEN
+        """Whether the spec is well formed.
+
+        The stage order has to be a permutation of its own indices: every
+        stage is published once per walk, no stage is skipped and none is
+        published twice at another's expense. An empty order is not a spec.
+        """
+        if not (len(self.corpus_root) == HASH_LEN and len(self.weights_root) == HASH_LEN
                 and len(self.seed) == HASH_LEN and self.corpus_len > 0 and self.batch_size > 0
                 and self.lr_q16 > 0 and self.beta1_q16 > 0 and self.beta2_q16 > 0
-                and self.eps_q16 >= 0)
+                and self.eps_q16 >= 0):
+            return False
+        n = len(self.stage_order)
+        return n > 0 and sorted(self.stage_order) == list(range(n))
 
     def __eq__(self, other):
         return isinstance(other, PoWSpec) and self.encode() == other.encode()
@@ -95,6 +118,78 @@ class PoWSpec:
         return ("PoWSpec(corpus_root=%s, weights_root=%s, seed=%s, corpus_len=%d, "
                 "batch_size=%d)" % (self.corpus_root.hex(), self.weights_root.hex(),
                                     self.seed.hex(), self.corpus_len, self.batch_size))
+
+
+class PoWStage:
+    """One block's stage contribution (doc/pouw-v3.md, "Stages").
+
+    index: which stage of the epoch's plan the block publishes.
+    input_root, output_root: the commitments at the stage's two boundaries,
+        32 bytes each. `input_root` is the activation block entering the
+        stage's first layer and `output_root` the block leaving its last one.
+    """
+
+    def __init__(self, index, input_root, output_root):
+        self.index = int(index)
+        self.input_root = bytes(input_root)
+        self.output_root = bytes(output_root)
+
+    def encode(self):
+        """The canonical encoding: one reading, fixed width."""
+        return (STAGE_RECORD_TAG + struct.pack("<I", self.index) + self.input_root
+                + self.output_root)
+
+    @classmethod
+    def decode(cls, encoding):
+        """Read the record, or None if the bytes are not exactly one."""
+        tag = len(STAGE_RECORD_TAG)
+        if len(encoding) != tag + 4 + 2 * HASH_LEN or bytes(encoding[:tag]) != STAGE_RECORD_TAG:
+            return None
+        index = struct.unpack("<I", bytes(encoding[tag:tag + 4]))[0]
+        return cls(index, encoding[tag + 4:tag + 4 + HASH_LEN],
+                   encoding[tag + 4 + HASH_LEN:])
+
+    def valid(self):
+        return len(self.input_root) == HASH_LEN and len(self.output_root) == HASH_LEN
+
+    def __eq__(self, other):
+        return isinstance(other, PoWStage) and self.encode() == other.encode()
+
+    def __repr__(self):
+        return ("PoWStage(index=%d, input_root=%s, output_root=%s)"
+                % (self.index, self.input_root.hex(), self.output_root.hex()))
+
+
+def plan_stages(layers, stage_order):
+    """The epoch's plan: `layers` layers in contiguous, balanced, non-empty ranges.
+
+    The plan has no gap and no overlap, starts at layer 0 and ends at
+    `layers`. Every stage is non-empty: a stage with no layers has no weight
+    matmul, so no ticket could be searched for it and a height that demanded
+    it would stall the chain. A plan with an empty stage is therefore not a
+    plan, and an empty result means the stage count exceeds the model's
+    layers. This is the node's `PlanStages`.
+    """
+    order = list(stage_order)
+    if not order or layers == 0:
+        return []
+    plan = [(i * layers // len(order), (i + 1) * layers // len(order)) for i in range(len(order))]
+    if any(first == last for first, last in plan):
+        return []
+    return plan
+
+
+def stage_index_for_height(height, stage_order):
+    """The stage a height's block publishes.
+
+    The walk is cyclic and the height is the only input, so two nodes agree
+    without agreeing on an epoch base. The height is taken modulo the order's
+    length, which is a true modulo for negative heights too.
+    """
+    order = list(stage_order)
+    if not order:
+        return 0
+    return order[height % len(order)]
 
 
 class PoWBatchEntry:

@@ -12,6 +12,7 @@
 
 #include <model/intmodel.h>
 #include <model/round.h>
+#include <model/stage.h>
 
 /**
  * ApertureMatMul v3: the proof of work's spec, batch and panel
@@ -76,6 +77,22 @@ struct PoWSpec {
     std::vector<unsigned char> seed;         //!< 32 bytes
     uint64_t corpus_len{0};                   //!< the corpus's sequence count
     uint32_t batch_size{0};                   //!< sequences per block
+    /**
+     * The epoch's pipeline: how many stages the model is split into, and the
+     * order the heights walk them in.
+     *
+     * The spec is a consensus parameter, so the split is fixed before any
+     * computation happens: the count says how many contiguous layer ranges
+     * the model has (the stage plan is the balanced split of the model's
+     * layers, `SplitStages`), and the order says which stage each block
+     * demands. A block cannot choose the stage it publishes, exactly as it
+     * cannot choose its batch.
+     *
+     * `stage_order` is a permutation of [0, stage_order.size()): every stage
+     * is published once per round of the walk, and no stage is skipped or
+     * repeated at another's expense. An empty order is not a spec.
+     */
+    std::vector<uint32_t> stage_order;
     RoundKnobs knobs;
 
     /** The canonical encoding: the bytes the commitment is a hash of. */
@@ -86,6 +103,50 @@ struct PoWSpec {
 
     /** Whether the spec is well formed. */
     bool Valid() const;
+};
+
+/** The stage plan the epoch's spec gives a model with `layers` layers.
+ *
+ * Every stage of the plan is non-empty: a stage with no layers has no weight
+ * matmul, so no ticket could ever be searched for it and a height that
+ * demanded it would stall the chain. A plan with an empty stage is therefore
+ * not a plan, and an empty result is the spec's stage count exceeding the
+ * model's layers. */
+std::vector<Stage> PlanStages(const PoWSpec& spec, uint32_t layers);
+
+/**
+ * The stage a height's block publishes.
+ *
+ * The walk is cyclic over the height itself, with no epoch base: a height
+ * whose offset is k publishes `stage_order[k % stage_order.size()]`. Deriving
+ * it from the height rather than letting the miner name it is the point: the
+ * miner does not choose the work, exactly as it does not choose the batch.
+ */
+uint32_t StageIndexForHeight(int height, const PoWSpec& spec);
+
+/**
+ * The stage a block publishes: which stage of the epoch's pipeline the height
+ * demands, and the commitment at its two boundaries.
+ *
+ * The stage index is checked against the height, not believed: the miner does
+ * not choose the work. The roots are the commitments the stage-holder's
+ * verification is about (src/model/stage.h): `input_root` is the activation
+ * block entering the stage's first layer and `output_root` the block leaving
+ * its last one, both over the batch's sequences concatenated in the batch's
+ * order.
+ */
+struct PoWStage {
+    uint32_t index{0};
+    std::vector<unsigned char> input_root;  //!< 32 bytes
+    std::vector<unsigned char> output_root; //!< 32 bytes
+
+    std::vector<unsigned char> Encode() const;
+    static bool Decode(const std::vector<unsigned char>& encoding, PoWStage& out);
+    bool Valid() const { return input_root.size() == 32 && output_root.size() == 32; }
+    bool operator==(const PoWStage& o) const
+    {
+        return index == o.index && input_root == o.input_root && output_root == o.output_root;
+    }
 };
 
 /**
@@ -176,6 +237,23 @@ using BatchTrace = std::vector<OpTrace>;
  * computes a different panel and rejects the block.
  */
 bool PoWBatchTrace(const IntModel& model, const PoWBatch& batch, BatchTrace& trace, std::string& error);
+
+/**
+ * The batch's forward pass, plus the commitment at every boundary of a stage
+ * plan.
+ *
+ * `roots` receives one root per boundary, so a plan of n stages gives n + 1:
+ * the batch's embedding, the hand-off after each stage, and the state the last
+ * stage produced. The roots are over the batch's sequences concatenated in the
+ * batch's order, the same concatenation the trace uses - so the boundary a
+ * block publishes is the boundary its trace was cut from.
+ *
+ * The trace and the roots come from one forward pass: a validator that checks
+ * both must not compute the model twice.
+ */
+bool PoWBatchForward(const IntModel& model, const PoWBatch& batch, BatchTrace& trace,
+                     const std::vector<Stage>& plan, std::vector<IntModel::StateHash>& roots,
+                     std::string& error);
 
 /**
  * The panel the batch's forward pass gives the ticket's op.

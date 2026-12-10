@@ -15,7 +15,7 @@ The modules
 | `aperture_sdk.evaluator` | The bond's script (P2WSH over `OP_TRUE`) and the payout commitments. |
 | `aperture_sdk.htlc` | The hash time-locked contract a GLaDOS <-> SCIENCE swap settles with: the tapscript, its parser, and both witnesses. |
 | `aperture_sdk.tx` | A minimal transaction codec, so a tool can patch a marker into a wallet-funded transaction. |
-| `aperture_sdk.powv3` | The epoch's spec, the batch and the panel - the proof of work's data. |
+| `aperture_sdk.powv3` | The epoch's spec, the batch, the stage record and the panel - the proof of work's data, and the stage schedule the height walks. |
 | `aperture_sdk.market` | The compute market: jobs, credits, orders and settlement (doc/compute-market.md). |
 | `aperture_sdk.auction` | The sealed-order batch auction (doc/batch-auctions.md). |
 | `aperture_sdk.payments` | Refundable escrow and atomic pay-for-result (doc/agent-payments.md). |

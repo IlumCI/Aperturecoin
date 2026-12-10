@@ -1174,6 +1174,7 @@ static RPCHelpMan getblocktemplate()
         // rank and the batch the miner trains over. The batch is the height's
         // window, so the miner does not choose the data.
         const std::vector<intmodel::PoWBatch> batches = powv3block::CollectBatches(*pblock);
+        const std::vector<intmodel::PoWStage> stages = powv3block::CollectStages(*pblock);
         UniValue v3(UniValue::VOBJ);
         v3.pushKV("spec_root", HexStr(pblock->powv3.spec_root));
         v3.pushKV("rank", (int)consensusParams.nPowV3Rank);
@@ -1187,6 +1188,16 @@ static RPCHelpMan getblocktemplate()
             }
         }
         v3.pushKV("batch", batch);
+        // The stage the height demands, with its boundary commitments: an
+        // external miner has to carry this record in the coinbase, and the
+        // node checks it against the same forward pass as the panel.
+        UniValue stage(UniValue::VOBJ);
+        if (stages.size() == 1) {
+            stage.pushKV("index", (int64_t)stages[0].index);
+            stage.pushKV("input_root", HexStr(stages[0].input_root));
+            stage.pushKV("output_root", HexStr(stages[0].output_root));
+        }
+        v3.pushKV("stage", stage);
         result.pushKV("powv3", v3);
     }
     result.pushKV("longpollid", ::ChainActive().Tip()->GetBlockHash().GetHex() + ToString(nTransactionsUpdatedLast));
