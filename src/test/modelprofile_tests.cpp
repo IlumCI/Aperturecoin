@@ -12,6 +12,7 @@
 #include <consensus/params.h>
 #include <model/powv3block.h>
 #include <model/stage.h>
+#include <model/deltanet.h>
 #include <model/roundmodel.h>
 #include <model/round.h>
 #include <test/util/setup_common.h>
@@ -1223,6 +1224,58 @@ BOOST_AUTO_TEST_CASE(powv3_the_batch_boundaries)
         std::string error;
         BOOST_CHECK(!intmodel::PoWBatchForward(*model, batch, trace, {intmodel::Stage{0, 1}}, roots, error));
         BOOST_CHECK(!error.empty());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(deltanet_golden)
+{
+    // The exact values both implementations must reproduce. They are the same
+    // literals as the Python twin's (contrib/aperture-model/test/test_deltanet.py),
+    // so a change in either implementation is a failure rather than a silent
+    // new baseline.
+    using namespace deltanet;
+    {
+        const std::vector<int64_t> ys{65536, 77881, 87381, 98304, 131072};
+        const std::vector<int64_t> want{0, 11310, 18854, 26572, 45424};
+        for (size_t i = 0; i < ys.size(); ++i) BOOST_CHECK_EQUAL(ILog(ys[i]), want[i]);
+    }
+    {
+        const std::vector<int64_t> xs{-196608, -65536, 0, 65536, 196608};
+        const std::vector<int64_t> want{3190, 20542, 45424, 86078, 199798};
+        for (size_t i = 0; i < xs.size(); ++i) BOOST_CHECK_EQUAL(Softplus(xs[i]), want[i]);
+    }
+    {
+        std::vector<int64_t> x{196608, -327680, 458752, 720896};
+        L2Norm(x);
+        BOOST_CHECK(x == std::vector<int64_t>({13765, -22942, 32119, 50473}));
+        // A zero row is zero, not a division by zero.
+        std::vector<int64_t> zero(4, 0);
+        L2Norm(zero);
+        BOOST_CHECK(zero == std::vector<int64_t>(4, 0));
+    }
+    {
+        const std::vector<int64_t> x{65536, -131072, 196608, 262144, -327680, 393216, 458752, -524288};
+        const std::vector<int64_t> w{65536, 32768, -32768, 131072, 16384, -16384};
+        const std::vector<int64_t> want{65536, -65536, 163840, -131072, -409600, 753664, 671744, 458752};
+        BOOST_CHECK(Conv1dCausal(x, 4, 2, w, 3) == want);
+    }
+    {
+        const std::vector<int64_t> q{65536, 0, 32768, -32768, 32768, 16384, 0, 65536};
+        const std::vector<int64_t> k{58618, 29309, 0, 0, 0, 53511, 26755, -26755};
+        const std::vector<int64_t> v{131072, -65536, 0, 32768, 65536, 65536, -131072, 0,
+                                    0, 196608, 65536, -65536, -32768, 0, 131072, 65536};
+        const std::vector<int64_t> alpha{65536, 57344, 32768, 49152};
+        const std::vector<int64_t> beta{65536, 32768, 21845, 65536};
+        std::vector<int64_t> state(2 * 4 * 4, 0), o;
+        DeltaRule(q, k, v, alpha, beta, 2, 1, 2, 4, 4, state, o);
+        const std::vector<int64_t> want_o{58618, -29309, 0, 14655, 14655, 14655, -29309, 0,
+                                         19133, -16254, -2229, 7013, 11130, 7786, -28947, -6688};
+        const std::vector<int64_t> want_s{58618, 22796, -3257, 3257, -29309, 42112, 28383, -28383,
+                                         0, 17837, 8918, -8918, 14655, -12137, -9732, 9732,
+                                         21982, -23092, -17041, 17041, 21982, 3664, -3664, 3664,
+                                         -43963, 99696, 60838, -60838, 0, 53511, 26755, -26755};
+        BOOST_CHECK(o == want_o);
+        BOOST_CHECK(state == want_s);
     }
 }
 

@@ -1,0 +1,64 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_MODEL_DELTANET_H
+#define BITCOIN_MODEL_DELTANET_H
+
+#include <stdint.h>
+
+#include <vector>
+
+/**
+ * Gated DeltaNet: the integer primitives of a hybrid decoder's linear
+ * attention layer (doc/protocol-model-v3.md, "The Gated DeltaNet layer").
+ *
+ * The recurrence is (Yang, Kautz and Hatamizadeh, arXiv:2412.06464)
+ *
+ *     S_t = alpha_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T
+ *     o_t = scale * S_t^T q_t
+ *
+ * with every value Q16 int64, every scale change `RDiv`, and every sum exact
+ * in increasing index order. The Python twin is
+ * contrib/aperture-model/aperture_model/deltanet.py; the golden vectors are
+ * pinned in both tests and the two implementations must agree bit for bit.
+ */
+namespace deltanet {
+
+/** Natural log in Q16, for y in [ONE, 2 * ONE], where ONE is 1 << 16. */
+int64_t ILog(int64_t y);
+
+/** ln(1 + exp(x)) in Q16. */
+int64_t Softplus(int64_t x);
+
+/** L2-normalize one Q16 row in place. */
+void L2Norm(std::vector<int64_t>& x);
+
+/**
+ * Causal depthwise conv.
+ *
+ * x is rows x channels and w is taps x channels, both Q16, tap 0 being the
+ * current row. Row t is sum_j w[j] * x[t - j], and a row before the first is
+ * zero: the start of a sequence has no history. The result is Q16.
+ */
+std::vector<int64_t> Conv1dCausal(const std::vector<int64_t>& x, size_t rows, size_t channels,
+                                 const std::vector<int64_t>& w, size_t taps);
+
+/**
+ * The gated delta rule over a sequence.
+ *
+ * q, k: tokens x k_heads x dk. v: tokens x v_heads x dv. alpha, beta:
+ * tokens x v_heads. state: v_heads x dv x dk, carried in and updated in
+ * place. o: tokens x v_heads x dv.
+ *
+ * v head h reads k head h / (v_heads / k_heads), and every sequence of a
+ * training batch starts from a zero state.
+ */
+void DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k, const std::vector<int64_t>& v,
+               const std::vector<int64_t>& alpha, const std::vector<int64_t>& beta,
+               size_t tokens, size_t k_heads, size_t v_heads, size_t dk, size_t dv,
+               std::vector<int64_t>& state, std::vector<int64_t>& o);
+
+} // namespace deltanet
+
+#endif // BITCOIN_MODEL_DELTANET_H

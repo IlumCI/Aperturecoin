@@ -62,6 +62,8 @@ static constexpr int64_t EXP_MAX = 9;
 int64_t FloorDiv(int64_t a, int64_t b);
 int64_t RDiv(int64_t a, int64_t b);        //!< round half up, b > 0
 int64_t ISqrt(int64_t n);                  //!< floor sqrt, 0 <= n < 2^62
+int BitLen(uint64_t x);                   //!< the number of significant bits, 0 for 0
+int64_t AttentionScale(uint32_t head_dim); //!< the integer 1/sqrt(d) in Q16
 int64_t IExpNeg(int64_t z);                //!< exp(z) Q16 for z <= 0 Q16
 int64_t Sigmoid(int64_t x);
 int64_t Silu(int64_t x);

@@ -17,14 +17,6 @@
 #include <thread>
 
 namespace intmodel {
-namespace {
-
-constexpr int64_t LN2_Q16 = 45426;
-constexpr int64_t EPS_Q32 = 4295;
-constexpr int64_t EXP_A_Q16 = 23495;
-constexpr int64_t EXP_B_Q16 = 88670;
-constexpr int64_t EXP_C_Q16 = 22544;
-const char* const PROJ[7] = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"};
 
 int BitLen(uint64_t x)
 {
@@ -35,6 +27,15 @@ int BitLen(uint64_t x)
     }
     return n;
 }
+
+namespace {
+
+constexpr int64_t LN2_Q16 = 45426;
+constexpr int64_t EPS_Q32 = 4295;
+constexpr int64_t EXP_A_Q16 = 23495;
+constexpr int64_t EXP_B_Q16 = 88670;
+constexpr int64_t EXP_C_Q16 = 22544;
+const char* const PROJ[7] = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"};
 
 using Mat = std::vector<int64_t>; // row-major
 
