@@ -4,6 +4,8 @@
 
 #include <model/intmodel.h>
 
+#include <model/deltanet.h>
+
 #include <crypto/blake3/blake3.h>
 #include <crypto/common.h>
 #include <crypto/matmulpow_ticket_kernel.h>
@@ -150,6 +152,29 @@ int64_t Sigmoid(int64_t x)
 
 int64_t Silu(int64_t x) { return RDiv(x * Sigmoid(x), ONE); }
 
+uint32_t IntModel::OpsInLayer(const apm::Config& c, uint32_t l)
+{
+    // The attention half: four matmuls for a softmax layer, seven for the
+    // linear-attention one (q, k, v, z, b, a and the output).
+    const uint32_t attn = c.IsLinearLayer(l) ? 7 : 4;
+    if (c.num_experts <= 1) return attn + 3;
+    uint32_t n = attn + 1 + 3 * c.num_experts;
+    if (c.shared_expert_intermediate_size > 0) n += c.shared_expert_gate ? 4 : 3;
+    return n;
+}
+
+uint16_t IntModel::LayerOpBase(const apm::Config& c, uint32_t l)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < l; ++i) n += OpsInLayer(c, i);
+    return static_cast<uint16_t>(n);
+}
+
+uint32_t IntModel::OpsPerLayer(const apm::Config& c)
+{
+    return OpsInLayer(c, 0);
+}
+
 bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
 {
     m_model = std::move(model);
@@ -164,6 +189,14 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
     if (c.num_attention_heads == 0 || c.num_key_value_heads == 0 || c.num_attention_heads % c.num_key_value_heads != 0 ||
         c.head_dim % 2 != 0 || c.max_positions == 0) {
         error = "bad model config";
+        return false;
+    }
+    if (c.linear_attention_period > 1 &&
+        (c.linear_attention_k_heads == 0 || c.linear_attention_v_heads == 0 ||
+         c.linear_attention_v_heads % c.linear_attention_k_heads != 0 ||
+         c.linear_attention_key_dim == 0 || c.linear_attention_value_dim == 0 ||
+         c.linear_attention_conv_kernel == 0)) {
+        error = "bad linear-attention config";
         return false;
     }
     m_ops.clear();
@@ -217,8 +250,39 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
     };
     for (uint32_t l = 0; l < c.num_hidden_layers; ++l) {
         const std::string p = strprintf("layers.%u.", l);
-        if (!add_matrix(p + "q_proj", H, QD) || !add_matrix(p + "k_proj", H, KD) ||
-            !add_matrix(p + "v_proj", H, KD) || !add_matrix(p + "o_proj", QD, H)) return false;
+        if (c.IsLinearLayer(l)) {
+            const uint32_t KD = c.linear_attention_k_heads * c.linear_attention_key_dim;
+            const uint32_t VD = c.linear_attention_v_heads * c.linear_attention_value_dim;
+            if (!add_matrix(p + "q_proj", H, KD) || !add_matrix(p + "k_proj", H, KD) ||
+                !add_matrix(p + "v_proj", H, VD) || !add_matrix(p + "z_proj", H, VD) ||
+                !add_matrix(p + "b_proj", H, c.linear_attention_v_heads) ||
+                !add_matrix(p + "a_proj", H, c.linear_attention_v_heads) ||
+                !add_matrix(p + "o_proj", VD, H)) return false;
+            // The linear layer's non-matmul tensors: the conv's weights and
+            // per-channel exponents, the gate's bias and scale, and the
+            // output norm's gain.
+            const size_t CH = 2 * KD + VD;
+            const apm::Tensor* cw = m_model->Get(p + "conv.q");
+            const apm::Tensor* cs = m_model->Get(p + "conv.s");
+            const apm::Tensor* dtb = m_model->Get(p + "dt_bias");
+            const apm::Tensor* asc = m_model->Get(p + "a_scale");
+            const apm::Tensor* ng = m_model->Get(p + "norm");
+            if (!cw || !cs || !dtb || !asc || !ng || cw->dtype != "int8" || cs->dtype != "int64" ||
+                cw->shape.size() != 2 || cw->shape[0] != c.linear_attention_conv_kernel ||
+                cw->shape[1] != CH || cs->shape[0] != CH || dtb->shape[0] != c.linear_attention_v_heads ||
+                asc->shape[0] != c.linear_attention_v_heads || ng->shape[0] != c.linear_attention_value_dim) {
+                error = "bad linear-attention tensors in " + p;
+                return false;
+            }
+            for (uint32_t ch = 0; ch < CH; ++ch) {
+                const int64_t e = cs->i64(ch);
+                if (e < EXP_MIN || e > EXP_MAX) {
+                    error = strprintf("conv scale exponent %d out of range in %s", e, p + "conv");
+                    return false;
+                }
+            }
+        } else if (!add_matrix(p + "q_proj", H, QD) || !add_matrix(p + "k_proj", H, KD) ||
+                   !add_matrix(p + "v_proj", H, KD) || !add_matrix(p + "o_proj", QD, H)) return false;
         if (!moe) {
             if (!add_matrix(p + "gate_proj", H, FF) || !add_matrix(p + "up_proj", H, FF) ||
                 !add_matrix(p + "down_proj", FF, H)) return false;
@@ -455,6 +519,9 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     const uint16_t op0 = IntModel::LayerOpBase(c, l);
     Mat h = x;
     for (size_t t = 0; t < T; ++t) RmsNormRow(&h[t * H], H, *m_model->Get(p + "input_norm"));
+    if (c.IsLinearLayer(l)) {
+        LinearAttention(l, h, T, op0, x, trace, op_inputs);
+    } else {
     Mat q = linear(h, H, op0 + 0), k = linear(h, H, op0 + 1), v = linear(h, H, op0 + 2);
     rope_norm(q, NH, *m_model->Get(p + "q_norm"));
     rope_norm(k, KV, *m_model->Get(p + "k_norm"));
@@ -487,14 +554,18 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     });
     const Mat o = linear(att, NH * D, op0 + 3);
     for (size_t z = 0; z < x.size(); ++z) x[z] += o[z];
+    }
     h = x;
     for (size_t t = 0; t < T; ++t) RmsNormRow(&h[t * H], H, *m_model->Get(p + "post_norm"));
+    // The feed-forward block's ops follow the attention half's, and the half
+    // has a different width per layer kind.
+    const uint16_t ffn0 = static_cast<uint16_t>(op0 + (c.IsLinearLayer(l) ? 7 : 4));
     if (!IsMoE()) {
         const size_t FF = c.intermediate_size;
-        Mat g = linear(h, H, op0 + 4);
-        const Mat u = linear(h, H, op0 + 5);
+        Mat g = linear(h, H, ffn0 + 0);
+        const Mat u = linear(h, H, ffn0 + 1);
         for (size_t z = 0; z < g.size(); ++z) g[z] = RDiv(Silu(g[z]) * u[z], ONE);
-        const Mat dn = linear(g, FF, op0 + 6);
+        const Mat dn = linear(g, FF, ffn0 + 2);
         for (size_t z = 0; z < x.size(); ++z) x[z] += dn[z];
         return;
     }
@@ -504,7 +575,7 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     // has the real rows, not a padded one-token-at-a-time pass.
     const uint32_t E = c.num_experts, K = c.num_experts_per_tok;
     const size_t EF = c.moe_intermediate_size;
-    const Mat router = linear(h, H, op0 + 4); // T x E
+    const Mat router = linear(h, H, ffn0); // T x E
     std::vector<std::vector<uint32_t>> chosen(T);
     std::vector<std::vector<int64_t>> weight(T);
     for (size_t t = 0; t < T; ++t) {
@@ -521,7 +592,7 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
         Mat gin(tokens.size() * H);
         for (size_t i = 0; i < tokens.size(); ++i)
             std::copy(&h[tokens[i] * H], &h[tokens[i] * H] + H, &gin[i * H]);
-        const uint16_t ebase = static_cast<uint16_t>(op0 + 5 + 3 * e);
+        const uint16_t ebase = static_cast<uint16_t>(ffn0 + 1 + 3 * e);
         Mat g = linear(gin, H, ebase + 0);
         const Mat u = linear(gin, H, ebase + 1);
         for (size_t z = 0; z < g.size(); ++z) g[z] = RDiv(Silu(g[z]) * u[z], ONE);
@@ -538,7 +609,7 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
         // The shared expert: a dense MLP on every token, weighted per token by
         // its gate when the checkpoint has one.
         const size_t SEF = c.shared_expert_intermediate_size;
-        uint16_t sbase = static_cast<uint16_t>(op0 + 5 + 3 * E);
+        uint16_t sbase = static_cast<uint16_t>(ffn0 + 1 + 3 * E);
         std::vector<int64_t> gate_weight(T, ONE);
         if (c.shared_expert_gate) {
             const Mat gs = linear(h, H, sbase++);
@@ -551,6 +622,109 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
         for (size_t t = 0; t < T; ++t)
             for (size_t z = 0; z < H; ++z) out[t * H + z] += RDiv(sd[t * H + z] * gate_weight[t], ONE);
     }
+    for (size_t z = 0; z < x.size(); ++z) x[z] += out[z];
+}
+
+void IntModel::LinearAttention(uint32_t l, const Mat& h, size_t T, uint16_t op0, Mat& x,
+                               std::vector<OpTrace>* trace,
+                               std::vector<std::vector<int64_t>>* op_inputs) const
+{
+    const apm::Config& c = Config();
+    const size_t H = c.hidden_size;
+    const size_t NK = c.linear_attention_k_heads, NV = c.linear_attention_v_heads;
+    const size_t DK = c.linear_attention_key_dim, DV = c.linear_attention_value_dim;
+    const size_t KW = c.linear_attention_conv_kernel;
+    const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+    const std::string p = strprintf("layers.%u.", l);
+    auto linear = [&](const Mat& in, size_t din, uint16_t op) {
+        std::vector<int8_t> q;
+        const size_t rows = in.size() / din;
+        Mat out = LinearOp(op, in, rows, &q);
+        if (trace) trace->push_back(OpTrace{op, static_cast<unsigned int>(rows), static_cast<unsigned int>(din), std::move(q)});
+        if (op_inputs) op_inputs->push_back(in);
+        return out;
+    };
+
+    // The projections. The seven are the layer's whole weight-matmul set, in
+    // the order the ops were registered, so a hybrid stack keeps one op
+    // layout (doc/protocol-model-v3.md).
+    const Mat qp = linear(h, H, op0 + 0);
+    const Mat kp = linear(h, H, op0 + 1);
+    const Mat vp = linear(h, H, op0 + 2);
+    const Mat zp = linear(h, H, op0 + 3);
+    const Mat bp = linear(h, H, op0 + 4);
+    const Mat ap = linear(h, H, op0 + 5);
+
+    // The causal conv over [q, k, v] and then the SiLU. The conv's weight is
+    // an int8 count with a per-channel power-of-two exponent, like every
+    // weight: the value is count * 2^exponent.
+    Mat mixed(T * CH);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t ch = 0; ch < CH; ++ch) {
+            mixed[t * CH + ch] = ch < KD ? qp[t * KD + ch]
+                                 : ch < 2 * KD ? kp[t * KD + ch - KD]
+                                               : vp[t * VD + ch - 2 * KD];
+        }
+    }
+    const apm::Tensor& cw = *m_model->Get(p + "conv.q");
+    const apm::Tensor& cs = *m_model->Get(p + "conv.s");
+    Mat conv(T * CH, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t j = 0; j < KW; ++j) {
+            if (t < j) continue;
+            for (size_t ch = 0; ch < CH; ++ch) {
+                conv[t * CH + ch] += static_cast<int64_t>(cw.i8()[j * CH + ch]) * mixed[(t - j) * CH + ch];
+            }
+        }
+    }
+    for (size_t i = 0; i < conv.size(); ++i) {
+        const int64_t e = cs.i64(i % CH);
+        conv[i] = e >= 0 ? (conv[i] << e) : RDiv(conv[i], int64_t{1} << -e);
+        conv[i] = Silu(conv[i]);
+    }
+
+    // q and k are L2-normalized per k head; v is taken as it is.
+    Mat q(T * KD), k(T * KD), v(T * VD);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t kh = 0; kh < NK; ++kh) {
+            std::vector<int64_t> qr(&conv[t * CH + kh * DK], &conv[t * CH + (kh + 1) * DK]);
+            deltanet::L2Norm(qr);
+            std::copy(qr.begin(), qr.end(), &q[t * KD + kh * DK]);
+            std::vector<int64_t> kr(&conv[t * CH + KD + kh * DK], &conv[t * CH + KD + (kh + 1) * DK]);
+            deltanet::L2Norm(kr);
+            std::copy(kr.begin(), kr.end(), &k[t * KD + kh * DK]);
+        }
+        for (size_t d = 0; d < VD; ++d) v[t * VD + d] = conv[t * CH + 2 * KD + d];
+    }
+
+    // The gates: beta is a sigmoid, and alpha is exp(-A softplus(a + dt))
+    // with A >= 0, so the exponent is non-positive and IExpNeg is exact.
+    const apm::Tensor& dt = *m_model->Get(p + "dt_bias");
+    const apm::Tensor& as = *m_model->Get(p + "a_scale");
+    std::vector<int64_t> alpha(T * NV), beta(T * NV);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NV; ++hh) {
+            beta[t * NV + hh] = Sigmoid(bp[t * NV + hh]);
+            const int64_t sp = deltanet::Softplus(ap[t * NV + hh] + dt.i64(hh));
+            alpha[t * NV + hh] = IExpNeg(RDiv(as.i64(hh) * sp, ONE));
+        }
+    }
+
+    // The delta rule, then the z-gated norm and the output projection.
+    std::vector<int64_t> state(NV * DV * DK, 0), o;
+    deltanet::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o);
+    const apm::Tensor& gain = *m_model->Get(p + "norm");
+    Mat on(T * VD);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NV; ++hh) {
+            std::vector<int64_t> orow(&o[(t * NV + hh) * DV], &o[(t * NV + hh + 1) * DV]);
+            RmsNormRow(orow.data(), DV, gain);
+            for (size_t d = 0; d < DV; ++d) {
+                on[t * VD + hh * DV + d] = RDiv(orow[d] * Silu(zp[t * VD + hh * DV + d]), ONE);
+            }
+        }
+    }
+    const Mat out = linear(on, VD, op0 + 6);
     for (size_t z = 0; z < x.size(); ++z) x[z] += out[z];
 }
 
@@ -1400,6 +1574,13 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
                               std::string& error) const
 {
     trace.clear();
+    if (Config().linear_attention_period > 1) {
+        // The inference forward of a linear-attention layer exists; its
+        // training forward and backward do not yet, and computing the
+        // attention one instead would be a wrong answer, not a missing one.
+        error = "the linear-attention training forward is not implemented";
+        return false;
+    }
     const size_t T = ids.size();
     if (T < 2) {
         error = "the training forward pass needs a sequence of at least two tokens";
@@ -1491,6 +1672,10 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
 bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
                         std::vector<Gradient>& grads, std::string& error) const
 {
+    if (Config().linear_attention_period > 1) {
+        error = "the linear-attention backward pass is not implemented";
+        return false;
+    }
     if (!m_head) {
         error = "the backward pass needs the v1 decoder profile";
         return false;
@@ -1673,10 +1858,15 @@ namespace {
 struct TinyTensors {
     std::vector<RawTensor> tensors;
     uint32_t H, L, NH, KV, D, FF, V, MAXPOS;
+    // The hybrid fixture's shape: the full-attention period and the linear
+    // attention's heads and dims. A period of 0 or 1 is the plain decoder.
+    uint32_t LP{0}, NK{0}, NV{0}, DK{0}, DV{0}, CK{0};
+
+    bool IsLinear(uint32_t l) const { return LP > 1 && (l + 1) % LP != 0; }
 };
 
 /** The tensors, in the order the .apm header lists them. */
-TinyTensors BuildTinyTensors(Xof& xof)
+TinyTensors BuildTinyTensors(Xof& xof, uint32_t linear_period)
 {
     TinyTensors t;
     t.H = 256;
@@ -1687,6 +1877,15 @@ TinyTensors BuildTinyTensors(Xof& xof)
     t.FF = 768;
     t.V = 257;
     t.MAXPOS = 64;
+    t.LP = linear_period;
+    // The linear attention's shape: a small Felixitas. d_v * v_heads has to
+    // be a multiple of the profile's group so the output projection is a
+    // matmul like the others.
+    t.NK = 2;
+    t.NV = 4;
+    t.DK = 32;
+    t.DV = 64;
+    t.CK = 4;
     auto& tensors = t.tensors;
 
     auto weight = [&](const std::string& name, uint32_t dout, uint32_t din, int qmax, bool exponent_scale) {
@@ -1723,13 +1922,51 @@ TinyTensors BuildTinyTensors(Xof& xof)
     weight("embed", t.V, t.H, 127, false);
     const uint32_t shapes[7][2] = {{t.NH * t.D, t.H}, {t.KV * t.D, t.H}, {t.KV * t.D, t.H},
                                    {t.H, t.NH * t.D}, {t.FF, t.H}, {t.FF, t.H}, {t.H, t.FF}};
+    const uint32_t KD = t.NK * t.DK, VD = t.NV * t.DV, CH = 2 * KD + VD;
     for (uint32_t i = 0; i < t.L; ++i) {
         const std::string p = strprintf("layers.%u.", i);
         norm(p + "input_norm", t.H);
         norm(p + "post_norm", t.H);
-        norm(p + "q_norm", t.D);
-        norm(p + "k_norm", t.D);
-        for (int pr = 0; pr < 7; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX, true);
+        if (t.IsLinear(i)) {
+            // The linear-attention layer's seven weight matmuls, in the op
+            // order, then its conv, its gates and its norm.
+            weight(p + "q_proj", KD, t.H, QMAX, true);
+            weight(p + "k_proj", KD, t.H, QMAX, true);
+            weight(p + "v_proj", VD, t.H, QMAX, true);
+            weight(p + "z_proj", VD, t.H, QMAX, true);
+            weight(p + "b_proj", t.NV, t.H, QMAX, true);
+            weight(p + "a_proj", t.NV, t.H, QMAX, true);
+            weight(p + "o_proj", t.H, VD, QMAX, true);
+            {
+                RawTensor cq{p + "conv.q", "int8", {t.CK, CH}, xof.Read(static_cast<size_t>(t.CK) * CH)};
+                for (auto& b : cq.bytes) b = static_cast<unsigned char>(static_cast<int8_t>(static_cast<int>(b % (2 * QMAX + 1)) - QMAX));
+                const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(CH));
+                RawTensor csk{p + "conv.s", "int64", {CH}, {}};
+                for (uint32_t ch = 0; ch < CH; ++ch) PushI64(csk, static_cast<int64_t>(ReadLE32(u.data() + 4 * ch) % 3) - 14);
+                tensors.push_back(std::move(cq));
+                tensors.push_back(std::move(csk));
+            }
+            {
+                const std::vector<unsigned char> u = xof.Read(4 * static_cast<size_t>(t.NV));
+                RawTensor d{p + "dt_bias", "int64", {t.NV}, {}};
+                RawTensor a{p + "a_scale", "int64", {t.NV}, {}};
+                for (uint32_t k = 0; k < t.NV; ++k) {
+                    const uint32_t r = ReadLE32(u.data() + 4 * k);
+                    PushI64(d, static_cast<int64_t>(r % (2 * ONE)) - ONE);
+                    PushI64(a, -static_cast<int64_t>(ONE / 4 + r % (ONE / 2)));
+                }
+                tensors.push_back(std::move(d));
+                tensors.push_back(std::move(a));
+            }
+            norm(p + "norm", t.DV);
+        } else {
+            norm(p + "q_norm", t.D);
+            norm(p + "k_norm", t.D);
+            for (int pr = 0; pr < 4; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX, true);
+        }
+        weight(p + "gate_proj", t.FF, t.H, QMAX, true);
+        weight(p + "up_proj", t.FF, t.H, QMAX, true);
+        weight(p + "down_proj", t.H, t.FF, QMAX, true);
     }
     norm("norm", t.H);
     {
@@ -1757,17 +1994,25 @@ TinyTensors BuildTinyTensors(Xof& xof)
 }
 
 /** The .apm image: the header and the tensors. */
-std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed)
+std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t linear_period)
 {
-    const TinyTensors t = BuildTinyTensors(xof);
+    const TinyTensors t = BuildTinyTensors(xof, linear_period);
     const unsigned char bytes_tok[] = {'b', 'y', 't', 'e', 's'};
     // Canonical JSON header, identical to json.dumps(sort_keys=True, separators=(",", ":")).
     std::string header = "{\"config\":{";
     header += "\"arch\":\"qwen3-decoder\",\"eos_token_id\":256,";
-    header += strprintf("\"head_dim\":%u,\"hidden_size\":%u,\"intermediate_size\":%u,\"max_positions\":%u,", t.D, t.H, t.FF, t.MAXPOS);
+    header += strprintf("\"head_dim\":%u,\"hidden_size\":%u,\"intermediate_size\":%u,", t.D, t.H, t.FF);
+    if (linear_period > 1) {
+        header += strprintf("\"linear_attention_conv_kernel\":%u,\"linear_attention_k_heads\":%u,"
+                            "\"linear_attention_key_dim\":%u,\"linear_attention_period\":%u,"
+                            "\"linear_attention_v_heads\":%u,\"linear_attention_value_dim\":%u,",
+                            t.CK, t.NK, t.DK, t.LP, t.NV, t.DV);
+    }
+    header += strprintf("\"max_positions\":%u,", t.MAXPOS);
     header += strprintf("\"num_attention_heads\":%u,\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", t.NH, t.L, t.KV);
     header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
-    header += strprintf("\"qmax\":%d,\"source\":\"tiny_decoder_model(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX, seed);
+    header += strprintf("\"qmax\":%d,\"source\":\"%s(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX,
+                        linear_period > 1 ? "tiny_hybrid_model" : "tiny_decoder_model", seed);
     header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), t.V);
     uint64_t off = 0;
     for (size_t k = 0; k < t.tensors.size(); ++k) {
@@ -1916,7 +2161,20 @@ std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed)
     WriteLE32(sb, seed);
     xs.insert(xs.end(), sb, sb + 4);
     Xof xof(xs);
-    return BuildTinyImage(xof, seed);
+    return BuildTinyImage(xof, seed, 0);
+}
+
+std::vector<unsigned char> BuildTinyHybridModel(uint32_t seed)
+{
+    // The hybrid fixture: two layers, the first linear attention and the
+    // second full attention (period 2), with the same tensor order in the
+    // Python reference.
+    std::vector<unsigned char> xs{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'T', 'i', 'n', 'y', 'H', 'y', 'b', 'r', 'i', 'd', '/', 'v', '1'};
+    unsigned char sb[4];
+    WriteLE32(sb, seed);
+    xs.insert(xs.end(), sb, sb + 4);
+    Xof xof(xs);
+    return BuildTinyImage(xof, seed, 2);
 }
 
 

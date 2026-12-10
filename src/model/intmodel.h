@@ -110,24 +110,21 @@ public:
     bool IsMoE() const { return Config().num_experts > 1; }
 
     /**
-     * The first op of a layer. A dense layer has seven weight matmuls; a
-     * mixture-of-experts layer has four attention ones, a router and three per
-     * expert - so the op index a ticket names depends on the layer's kind,
-     * and this is the one place that decides it.
+     * The weight matmuls of one layer, in the order Init registers them.
+     *
+     * A layer's op count depends on its kind: the attention half is four
+     * matmuls for a softmax layer and seven for a linear-attention one (the
+     * Gated DeltaNet projections), and the feed-forward block is three more,
+     * or the mixture of experts'. So the op index a ticket names is a
+     * prefix sum over the layers, and this is the one place that decides it.
      */
-    static uint16_t LayerOpBase(const apm::Config& c, uint32_t l)
-    {
-        return static_cast<uint16_t>(l * OpsPerLayer(c));
-    }
+    static uint32_t OpsInLayer(const apm::Config& c, uint32_t l);
 
-    /** The weight matmuls of one layer, in the order Init registers them. */
-    static uint32_t OpsPerLayer(const apm::Config& c)
-    {
-        if (c.num_experts <= 1) return 7;
-        uint32_t n = 5 + 3 * c.num_experts;
-        if (c.shared_expert_intermediate_size > 0) n += c.shared_expert_gate ? 4 : 3;
-        return n;
-    }
+    /** The first op of a layer. */
+    static uint16_t LayerOpBase(const apm::Config& c, uint32_t l);
+
+    /** The weight matmuls of a uniform attention layer (the plain decoder). */
+    static uint32_t OpsPerLayer(const apm::Config& c);
 
     /** The forward pass as single steps. x is T x hidden_size, Q16. */
     bool ValidInput(const std::vector<uint32_t>& ids) const;
@@ -282,6 +279,15 @@ public:
     const std::vector<Matrix>& Matrices() const { return m_trainable; }
 
 private:
+    /**
+     * The linear-attention half of a hybrid layer's block (Gated DeltaNet):
+     * the projections, the causal conv, the delta rule and the z-gated norm,
+     * added into `x` like the attention block is.
+     */
+    void LinearAttention(uint32_t l, const std::vector<int64_t>& h, size_t T, uint16_t op0,
+                         std::vector<int64_t>& x, std::vector<OpTrace>* trace,
+                         std::vector<std::vector<int64_t>>* op_inputs) const;
+
     std::unique_ptr<apm::Model> m_model;
     std::vector<matmulpow_ticket::Op> m_ops;
     std::vector<const apm::Tensor*> m_scales;
@@ -299,6 +305,16 @@ private:
  * plus the decoder head, and the weight scales are powers of two.
  */
 std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed);
+
+/**
+ * The tiny hybrid fixture: the same decoder, with the first layer linear
+ * attention (Gated DeltaNet) and the second full attention.
+ *
+ * The Python counterpart is `tiny_hybrid_model` in
+ * contrib/aperture-model/aperture_model/qwen3.py, and the two have to agree
+ * on every tensor, since the forward's golden vectors are shared.
+ */
+std::vector<unsigned char> BuildTinyHybridModel(uint32_t seed);
 
 /** The mixture-of-experts fixture: four experts, two per token (doc/protocol-model-v3.md). */
 std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed);

@@ -34,7 +34,25 @@ struct Config {
     uint32_t num_experts{0}, num_experts_per_tok{0}, moe_intermediate_size{0};
     /** The shared expert's width (0 for none), and whether it has a gate. */
     uint32_t shared_expert_intermediate_size{0}, shared_expert_gate{0};
+    /**
+     * The hybrid schedule: every `linear_attention_period`-th layer is full
+     * attention, the rest are linear attention (Gated DeltaNet). 0 or 1
+     * means no linear-attention layers, so a model without the field is the
+     * plain decoder.
+     */
+    uint32_t linear_attention_period{0};
+    /** The DeltaNet layer's shape: k heads, v heads, and the two head dims. */
+    uint32_t linear_attention_k_heads{0}, linear_attention_v_heads{0};
+    uint32_t linear_attention_key_dim{0}, linear_attention_value_dim{0};
+    /** The causal conv's kernel width over [q, k, v]. */
+    uint32_t linear_attention_conv_kernel{0};
     int qmax{0};
+
+    /** Whether layer `l` is linear attention (doc/protocol-model-v3.md). */
+    bool IsLinearLayer(uint32_t l) const
+    {
+        return linear_attention_period > 1 && (l + 1) % linear_attention_period != 0;
+    }
 };
 
 class Model {

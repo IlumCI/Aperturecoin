@@ -187,9 +187,10 @@ matmuls like every other, with the same int8 quantization:
 | `layers.N.z_proj` | `[v_heads * d_v, hidden]` | the output gate |
 | `layers.N.b_proj` | `[v_heads, hidden]` | the beta logits |
 | `layers.N.a_proj` | `[v_heads, hidden]` | the alpha logits |
-| `layers.N.conv` | `[conv_kernel, 2 * k_heads * d_k + v_heads * d_v]` | the causal depthwise conv over q, k, v |
+| `layers.N.conv.q` | `[conv_kernel, 2 * k_heads * d_k + v_heads * d_v]` | the causal depthwise conv over q, k, v (int8) |
+| `layers.N.conv.s` | `[2 * k_heads * d_k + v_heads * d_v]` | its per-channel exponents |
 | `layers.N.dt_bias` | `[v_heads]` | the alpha bias |
-| `layers.N.a_log` | `[v_heads]` | the alpha scale (negative after `-exp`) |
+| `layers.N.a_scale` | `[v_heads]` | `-A` in Q16 (non-positive), the alpha scale |
 | `layers.N.norm` | `[d_v]` | the z-gated norm's gain |
 | `layers.N.o_proj` | `[hidden, v_heads * d_v]` | the output |
 
@@ -200,10 +201,12 @@ scale change is `rdiv`, exactly as elsewhere in this profile.
    `b = b_proj(x)`, `a = a_proj(x)`.
 2. The causal depthwise conv runs over the concatenation `[q, k, v]`:
    `c_t = sum_{j=0}^{conv-1} w_j x_{t-j}` with `x_{<0} = 0` at the start of a
-   sequence, and then `q = silu(c_q)`, `k = silu(c_k)`, `v = silu(c_v)`.
+   sequence, the weight value being its int8 count times `2^exponent`, and
+   then `q = silu(c_q)`, `k = silu(c_k)`, `v = silu(c_v)`.
 3. `q` and `k` are L2-normalized per k head, in Q16 (below).
 4. `beta = sigmoid(b)`.
-5. `gate = -exp(a_log) * softplus(a + dt_bias)`, and `alpha = iexp_neg(gate)`
+5. `gate = a_scale * softplus(a + dt_bias)` (`a_scale <= 0`), and
+   `alpha = iexp_neg(gate)`
    (`gate <= 0`, so `alpha` is in `(0, 1]`).
 6. The recurrence, per v head and per sequence, with the state starting at
    zero for every sequence of a training batch.
@@ -286,9 +289,12 @@ the Python reference in `contrib/aperture-model/aperture_model/deltanet.py`
 and the C++ in `src/model/intmodel.cpp` have to agree bit for bit, and the
 golden vectors decide it.
 
-Status: **the equations are specified and the Python forward reference is
-implemented**; the C++ layer and the backward pass are not. The full-attention
-layers of the hybrid are the existing profile, unchanged.
+Status: **the equations are specified and the inference forward is
+implemented in both languages** (`IntModel::LinearAttention`,
+`IntModel.linear_attn`), with a hybrid fixture pinned by the image's weights
+root and the logits' hash in both tests. The training forward, the backward
+pass and the GPU kernel are not implemented. The full-attention layers of the
+hybrid are the existing profile, unchanged.
 
 Forward pass
 ------------

@@ -181,6 +181,12 @@ bool Model::Parse(std::string& error)
     m_config.moe_intermediate_size = num("moe_intermediate_size");
     m_config.shared_expert_intermediate_size = num("shared_expert_intermediate_size");
     m_config.shared_expert_gate = num("shared_expert_gate");
+    m_config.linear_attention_period = num("linear_attention_period");
+    m_config.linear_attention_k_heads = num("linear_attention_k_heads");
+    m_config.linear_attention_v_heads = num("linear_attention_v_heads");
+    m_config.linear_attention_key_dim = num("linear_attention_key_dim");
+    m_config.linear_attention_value_dim = num("linear_attention_value_dim");
+    m_config.linear_attention_conv_kernel = num("linear_attention_conv_kernel");
     m_config.num_hidden_layers = num("num_hidden_layers");
     m_config.num_attention_heads = num("num_attention_heads");
     m_config.num_key_value_heads = num("num_key_value_heads");

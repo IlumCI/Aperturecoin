@@ -12,6 +12,7 @@ import struct
 import numpy as np
 
 from . import apm
+from . import deltanet
 from . import intops as I
 
 PROJ = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
@@ -211,6 +212,84 @@ def tiny_decoder_model(out_path, seed=1):
     return apm.write(out_path, config, tensors)
 
 
+def tiny_hybrid_model(out_path, seed=1):
+    """The tiny hybrid fixture: layer 0 linear attention, layer 1 attention.
+
+    The C++ counterpart is BuildTinyHybridModel (src/model/intmodel.cpp), and
+    the two consume the same XOF stream in the same order, so the tensors are
+    identical - which the shared golden vectors require.
+    """
+    xof = _Xof(b"ApertureTinyHybrid/v1" + int(seed).to_bytes(4, "little"))
+    H, L, NH, KV, D, FF, V = 256, 2, 2, 1, 128, 768, 257
+    NK, NV, DK, DV, CK = 2, 4, 32, 64, 4
+    KD, VD = NK * DK, NV * DV
+    CH = 2 * KD + VD
+    config = {
+        "profile": "aperture-int-v1", "arch": "qwen3-decoder",
+        "hidden_size": H, "intermediate_size": FF, "num_hidden_layers": L,
+        "num_attention_heads": NH, "num_key_value_heads": KV, "head_dim": D,
+        "vocab_size": V, "max_positions": 64, "eos_token_id": 256,
+        "linear_attention_period": 2, "linear_attention_k_heads": NK,
+        "linear_attention_v_heads": NV, "linear_attention_key_dim": DK,
+        "linear_attention_value_dim": DV, "linear_attention_conv_kernel": CK,
+        "pooling": "decoder", "qmax": I.QMAX, "tokenizer": "bytes",
+        "tokenizer_blake3": apm.blake3_hex(b"bytes"), "source": f"tiny_hybrid_model(seed={seed})",
+    }
+    tensors = []
+
+    def weight(name, dout, din, qmax, exponent_scale=True):
+        b = np.frombuffer(xof.read(dout * din), dtype=np.uint8).astype(np.int64)
+        tensors.append((name + ".q", ((b % (2 * qmax + 1)) - qmax).astype(np.int8).reshape(dout, din)))
+        u = np.frombuffer(xof.read(4 * dout), dtype="<u4").astype(np.int64)
+        if exponent_scale:
+            tensors.append((name + ".s", u % 3 - 14))
+        else:
+            tensors.append((name + ".s", (1 << 20) + u % (3 << 20)))
+
+    def norm(name, d):
+        u = np.frombuffer(xof.read(4 * d), dtype="<u4").astype(np.int64)
+        tensors.append((name, I.ONE // 2 + u % (3 * I.ONE // 2)))
+
+    weight("embed", V, H, 127, exponent_scale=False)
+    for i in range(L):
+        p = f"layers.{i}."
+        norm(p + "input_norm", H)
+        norm(p + "post_norm", H)
+        if i == 0:
+            # The linear-attention layer: seven matmuls, the conv, the
+            # gates and the output norm, in the node's tensor order.
+            for name, dout in (("q_proj", KD), ("k_proj", KD), ("v_proj", VD), ("z_proj", VD),
+                               ("b_proj", NV), ("a_proj", NV)):
+                weight(p + name, dout, H, I.QMAX)
+            weight(p + "o_proj", H, VD, I.QMAX)
+            b = np.frombuffer(xof.read(CK * CH), dtype=np.uint8).astype(np.int64)
+            tensors.append((p + "conv.q", ((b % (2 * I.QMAX + 1)) - I.QMAX).astype(np.int8).reshape(CK, CH)))
+            u = np.frombuffer(xof.read(4 * CH), dtype="<u4").astype(np.int64)
+            tensors.append((p + "conv.s", u % 3 - 14))
+            u = np.frombuffer(xof.read(4 * NV), dtype="<u4").astype(np.int64)
+            tensors.append((p + "dt_bias", u % (2 * I.ONE) - I.ONE))
+            tensors.append((p + "a_scale", -(I.ONE // 4 + u % (I.ONE // 2))))
+            norm(p + "norm", DV)
+        else:
+            norm(p + "q_norm", D)
+            norm(p + "k_norm", D)
+            for name, dout in (("q_proj", NH * D), ("k_proj", KV * D), ("v_proj", KV * D)):
+                weight(p + name, dout, H, I.QMAX)
+            weight(p + "o_proj", H, NH * D, I.QMAX)
+        weight(p + "gate_proj", FF, H, I.QMAX)
+        weight(p + "up_proj", FF, H, I.QMAX)
+        weight(p + "down_proj", H, FF, I.QMAX)
+    norm("norm", H)
+    b = np.frombuffer(xof.read(V * H), dtype=np.uint8).astype(np.int64)
+    tensors.append(("lm_head.weight", ((b % (2 * I.QMAX + 1)) - I.QMAX).astype(np.int8).reshape(V, H)))
+    u = np.frombuffer(xof.read(4 * V), dtype="<u4").astype(np.int64)
+    tensors.append(("lm_head.scale", u % 3 - 14))
+    cos, sin = rope_tables(D, 1e6, 64)
+    tensors.append(("rope.cos", np.rint(cos * I.ONE).astype(np.int64)))
+    tensors.append(("rope.sin", np.rint(sin * I.ONE).astype(np.int64)))
+    return apm.write(out_path, config, tensors)
+
+
 # ---------------------------------------------------------------- integer --
 
 class IntModel:
@@ -317,6 +396,64 @@ class IntModel:
         es = np.asarray(self.t["embed.s"][ids], dtype=np.int64)
         return I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
 
+    def is_linear_layer(self, l):
+        """Whether layer l is linear attention (the hybrid schedule)."""
+        period = self.c.get("linear_attention_period", 0)
+        return period > 1 and (l + 1) % period != 0
+
+    def linear_attn(self, h, p, T):
+        """The linear-attention half of a hybrid layer's block (Gated DeltaNet).
+
+        The C++ twin is IntModel::LinearAttention (src/model/intmodel.cpp);
+        the two do the same arithmetic in the same order.
+        """
+        c = self.c
+        NK, NV = c["linear_attention_k_heads"], c["linear_attention_v_heads"]
+        DK, DV = c["linear_attention_key_dim"], c["linear_attention_value_dim"]
+        CK = c["linear_attention_conv_kernel"]
+        KD, VD = NK * DK, NV * DV
+        CH = 2 * KD + VD
+        qp = self.linear(h, p + "q_proj")
+        kp = self.linear(h, p + "k_proj")
+        vp = self.linear(h, p + "v_proj")
+        zp = self.linear(h, p + "z_proj")
+        bp = self.linear(h, p + "b_proj")
+        ap = self.linear(h, p + "a_proj")
+        mixed = np.concatenate([qp[:, :KD], kp, vp], axis=1)
+        cw = self.t[p + "conv.q"].astype(np.int64)
+        ce = np.asarray(self.t[p + "conv.s"], dtype=np.int64)
+        conv = np.zeros((T, CH), dtype=np.int64)
+        for j in range(CK):
+            conv[j:] += cw[j] * mixed[:T - j]
+        for ch in range(CH):
+            e = int(ce[ch])
+            conv[:, ch] = (conv[:, ch] << e) if e >= 0 else I.rdiv(conv[:, ch], np.int64(1) << -e)
+        conv = np.asarray(I.silu(conv), dtype=np.int64)
+        q = np.zeros((T, NK, DK), dtype=np.int64)
+        k = np.zeros((T, NK, DK), dtype=np.int64)
+        v = np.zeros((T, NV, DV), dtype=np.int64)
+        for t in range(T):
+            for kh in range(NK):
+                q[t, kh] = deltanet.l2norm(conv[t, kh * DK:(kh + 1) * DK])
+                k[t, kh] = deltanet.l2norm(conv[t, KD + kh * DK:KD + (kh + 1) * DK])
+            v[t] = conv[t, 2 * KD:].reshape(NV, DV)
+        dt = np.asarray(self.t[p + "dt_bias"], dtype=np.int64)
+        asc = np.asarray(self.t[p + "a_scale"], dtype=np.int64)
+        beta = I.sigmoid(bp)
+        alpha = np.zeros((T, NV), dtype=np.int64)
+        for t in range(T):
+            for hh in range(NV):
+                sp = deltanet.softplus(ap[t, hh] + dt[hh])
+                alpha[t, hh] = I.iexp_neg(I.rdiv(asc[hh] * sp, I.ONE))
+        o, _state = deltanet.delta_rule(q, k, v, alpha, beta)
+        gain = np.asarray(self.t[p + "norm"], dtype=np.int64)
+        y = np.zeros((T, VD), dtype=np.int64)
+        for t in range(T):
+            for hh in range(NV):
+                row = I.rmsnorm(o[t, hh], gain)
+                y[t, hh * DV:(hh + 1) * DV] = I.rdiv(row * I.silu(zp[t, hh * DV:(hh + 1) * DV]), I.ONE)
+        return self.linear(y, p + "o_proj")
+
     def logits(self, ids):
         """The decoder head's logits for the last token, one per vocabulary entry."""
         c = self.c
@@ -328,18 +465,21 @@ class IntModel:
         for i in range(c["num_hidden_layers"]):
             p = f"layers.{i}."
             h = I.rmsnorm(x, self.t[p + "input_norm"])
-            q = self.linear(h, p + "q_proj").reshape(T, H, D)
-            k = self.linear(h, p + "k_proj").reshape(T, KV, D)
-            v = self.linear(h, p + "v_proj").reshape(T, KV, D)
-            q = self.rope(I.rmsnorm(q, self.t[p + "q_norm"]), T)
-            k = self.rope(I.rmsnorm(k, self.t[p + "k_norm"]), T)
-            out = np.empty((T, H, D), dtype=np.int64)
-            for hh in range(H):
-                kv = hh // (H // KV)
-                sc = I.rdiv(I.rdiv(q[:, hh] @ k[:, kv].T, I.ONE) * self.isq, I.ONE)
-                pr = I.softmax_rows(sc, mask)
-                out[:, hh] = I.rdiv(pr @ v[:, kv], I.ONE)
-            x = x + self.linear(out.reshape(T, H * D), p + "o_proj")
+            if self.is_linear_layer(i):
+                x = x + self.linear_attn(h, p, T)
+            else:
+                q = self.linear(h, p + "q_proj").reshape(T, H, D)
+                k = self.linear(h, p + "k_proj").reshape(T, KV, D)
+                v = self.linear(h, p + "v_proj").reshape(T, KV, D)
+                q = self.rope(I.rmsnorm(q, self.t[p + "q_norm"]), T)
+                k = self.rope(I.rmsnorm(k, self.t[p + "k_norm"]), T)
+                out = np.empty((T, H, D), dtype=np.int64)
+                for hh in range(H):
+                    kv = hh // (H // KV)
+                    sc = I.rdiv(I.rdiv(q[:, hh] @ k[:, kv].T, I.ONE) * self.isq, I.ONE)
+                    pr = I.softmax_rows(sc, mask)
+                    out[:, hh] = I.rdiv(pr @ v[:, kv], I.ONE)
+                x = x + self.linear(out.reshape(T, H * D), p + "o_proj")
             h = I.rmsnorm(x, self.t[p + "post_norm"])
             x = x + self.mlp(h, p)
         # The last token's hidden state, normalized, then the decoder head. There
@@ -417,6 +557,7 @@ class IntModel:
             blocks[0] = np.array(x, copy=True)
         trace = []
         for i in range(c["num_hidden_layers"]):
+            assert not self.is_linear_layer(i), "the linear-attention training forward is not implemented"
             x, cache = self._layer_fwd(x, i)
             if boundaries is not None and (i + 1) in boundaries:
                 blocks[i + 1] = np.array(x, copy=True)
@@ -695,6 +836,7 @@ class IntModel:
         # --- the layers
         caches = []
         for i in range(c["num_hidden_layers"]):
+            assert not self.is_linear_layer(i), "the linear-attention training forward is not implemented"
             x, cache = self._layer_fwd(x, i)
             caches.append(cache)
 

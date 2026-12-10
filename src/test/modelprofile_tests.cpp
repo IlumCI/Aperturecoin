@@ -1279,6 +1279,40 @@ BOOST_AUTO_TEST_CASE(deltanet_golden)
     }
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_hybrid_layer_forward)
+{
+    // The hybrid fixture: layer 0 is linear attention (Gated DeltaNet) and
+    // layer 1 is full attention. The Python twin (tiny_hybrid_model,
+    // test/test_powv3.py) builds the same tensors, and both tests pin the
+    // image's weights root and the logits' hash, so the two forwards are
+    // compared byte for byte.
+    const std::vector<unsigned char> image = intmodel::BuildTinyHybridModel(1);
+    auto apm_model = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(apm_model->Load(image, error));
+    BOOST_CHECK_EQUAL(apm_model->WeightsRootHex(),
+                      "a21d0e3411ccac9784717eac4491ab878abc86dfcd65f8597527b4dad97fcadc");
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(apm_model), error));
+    const apm::Config& cfg = model.Config();
+    BOOST_CHECK_EQUAL(cfg.linear_attention_period, 2U);
+    BOOST_CHECK(cfg.IsLinearLayer(0));
+    BOOST_CHECK(!cfg.IsLinearLayer(1));
+
+    const std::vector<uint32_t> ids = model.TokenizeBytes("ApertureCoin");
+    std::vector<int64_t> x = model.Tokens(ids);
+    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) model.Layer(l, x, ids.size());
+    const std::vector<int64_t> logits = model.Logits(x, ids.size());
+    BOOST_REQUIRE_EQUAL(logits.size(), cfg.vocab_size);
+    BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(logits.data()),
+                                    logits.size() * sizeof(int64_t)),
+                      "a84e1a950a50e05d666219af79947ed41ad322ae66d83b12f46f3dd0a1f1dcb6");
+    // The training forward refuses a hybrid model rather than running the
+    // attention path on a linear-attention layer.
+    std::vector<intmodel::OpTrace> trace;
+    BOOST_CHECK(!model.TrainingTrace(ids, trace, error));
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed

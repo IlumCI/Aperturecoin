@@ -29,7 +29,7 @@ from aperture_sdk.round import Corpus  # noqa: E402
 from aperture_model import apm  # noqa: E402
 from aperture_model.powv3 import (batch_boundaries, batch_trace, panel,  # noqa: E402
                                   panel_matches)
-from aperture_model.qwen3 import IntModel, tiny_decoder_model  # noqa: E402
+from aperture_model.qwen3 import IntModel, tiny_decoder_model, tiny_hybrid_model  # noqa: E402
 from aperture_model.stage import split_stages  # noqa: E402
 
 # The golden values, from the node's implementation
@@ -326,6 +326,47 @@ class PoWBoundaryTest(unittest.TestCase):
             batch_boundaries(self.model, self.entries, [(0, 1)])
         with self.assertRaises(AssertionError):
             batch_boundaries(self.model, self.entries, [(0, 1), (1, 1)])
+
+
+class HybridLayerTest(unittest.TestCase):
+    """The hybrid fixture: layer 0 linear attention, layer 1 attention.
+
+    The C++ twin is BuildTinyHybridModel and the node's Layer forward
+    (src/model/intmodel.cpp); both tests pin the image's weights root and the
+    logits' hash, so the two forwards are compared byte for byte.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.dir.name, "tiny_hybrid.apm")
+        tiny_hybrid_model(cls.path)
+        cls.model = IntModel(cls.path)
+
+    def test_the_schedule(self):
+        self.assertEqual(self.model.c["linear_attention_period"], 2)
+        self.assertTrue(self.model.is_linear_layer(0))
+        self.assertFalse(self.model.is_linear_layer(1))
+
+    def test_the_image_is_the_nodes(self):
+        # The whole file, so a divergence anywhere in the fixture - tensor
+        # order, values, header - is a failure, not just a difference the
+        # forward happens not to read.
+        with open(self.path, "rb") as f:
+            self.assertEqual(apm.blake3_hex(f.read()),
+                             "a21d0e3411ccac9784717eac4491ab878abc86dfcd65f8597527b4dad97fcadc")
+
+    def test_logits_golden(self):
+        ids = [ord(ch) for ch in "ApertureCoin"] + [self.model.c["eos_token_id"]]
+        logits = self.model.logits(ids)
+        self.assertEqual(apm.blake3_hex(np.asarray(logits, dtype=np.int64).tobytes()),
+                         "a84e1a950a50e05d666219af79947ed41ad322ae66d83b12f46f3dd0a1f1dcb6")
+
+    def test_the_training_forward_refuses(self):
+        # The linear-attention training forward is not implemented, and the
+        # reference says so rather than running the attention path on it.
+        with self.assertRaises(AssertionError):
+            self.model.training_trace([1, 2, 3])
 
 
 if __name__ == "__main__":
