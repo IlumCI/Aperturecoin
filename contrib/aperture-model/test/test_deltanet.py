@@ -52,6 +52,83 @@ def float_delta_rule(q, k, v, alpha, beta, state=None):
     return o, S
 
 
+def float_forward(q, k, v, a, b, s0):
+    """The paper's recurrence in float64, in real units, for the gradient check."""
+    T, nk, dk = k.shape
+    nv, dv = v.shape[1], v.shape[2]
+    r = nv // nk
+    scale = 1.0 / math.sqrt(dk)
+    S = s0.copy()
+    out = np.zeros((T, nv, dv))
+    for t in range(T):
+        for h in range(nv):
+            kh = h // r
+            S[h] = a[t, h] * S[h]
+            kv = S[h] @ k[t, kh]
+            delta = (v[t, h] - kv) * b[t, h]
+            S[h] = S[h] + np.outer(delta, k[t, kh])
+            out[t, h] = scale * (S[h] @ q[t, kh])
+    return out, S
+
+
+class DeltaRuleBackwardTest(unittest.TestCase):
+    """The recurrence's backward against finite differences of the float form.
+
+    The integer backward is an approximation of this derivative (the rounding
+    is not differentiated), so the check is a tolerance, not an equality; the
+    exact values are pinned by the goldens the C++ twin shares.
+    """
+
+    def setUp(self):
+        rng = np.random.default_rng(5)
+        self.T, self.nk, self.nv, self.dk, self.dv = 3, 1, 2, 4, 4
+        self.q = rng.integers(-ONE, ONE, size=(self.T, self.nk, self.dk)).astype(np.int64)
+        self.k = D.l2norm(rng.integers(-ONE, ONE, size=(self.T, self.nk, self.dk)).astype(np.int64))
+        self.v = rng.integers(-ONE, ONE, size=(self.T, self.nv, self.dv)).astype(np.int64)
+        self.alpha = (ONE - rng.integers(0, ONE // 4, size=(self.T, self.nv))).astype(np.int64)
+        self.beta = rng.integers(ONE // 4, ONE, size=(self.T, self.nv)).astype(np.int64)
+        self.do = rng.integers(-ONE, ONE, size=(self.T, self.nv, self.dv)).astype(np.int64)
+        self.dstate = rng.integers(-ONE, ONE, size=(self.nv, self.dv, self.dk)).astype(np.int64)
+        self.state = rng.integers(-ONE, ONE, size=(self.nv, self.dv, self.dk)).astype(np.int64)
+
+    def float_loss(self, q=None, k=None, v=None, a=None, b=None, s0=None):
+        q = self.q if q is None else q
+        k = self.k if k is None else k
+        v = self.v if v is None else v
+        a = self.alpha if a is None else a
+        b = self.beta if b is None else b
+        s0 = self.state if s0 is None else s0
+        o, S = float_forward(q / ONE, k / ONE, v / ONE, a / ONE, b / ONE, s0 / ONE)
+        return np.sum(o * (self.do / ONE)) + np.sum(S * (self.dstate / ONE))
+
+    def check(self, got, name, base, eps=1e-4):
+        # The profile's gradient tensors hold dL/dx of the real-valued
+        # function in Q16, so the finite difference of the real loss has to be
+        # scaled by ONE to be in the same units.
+        flat = base.reshape(-1)
+        worst = 0.0
+        for i in range(flat.size):
+            plus = flat.copy()
+            plus[i] += eps * ONE
+            minus = flat.copy()
+            minus[i] -= eps * ONE
+            shape = base.shape
+            fd = (self.float_loss(**{name: plus.reshape(shape)}) -
+                  self.float_loss(**{name: minus.reshape(shape)})) / (2 * eps)
+            worst = max(worst, abs(fd * ONE - got.reshape(-1)[i]))
+        self.assertLess(worst / ONE, 0.03, name)
+
+    def test_against_finite_differences(self):
+        dq, dk, dv, da, db, ds = D.delta_rule_bwd(self.q, self.k, self.v, self.alpha, self.beta,
+                                                 self.do, self.dstate, self.state)
+        self.check(da, "a", self.alpha)
+        self.check(db, "b", self.beta)
+        self.check(dv, "v", self.v)
+        self.check(dq, "q", self.q)
+        self.check(dk, "k", self.k)
+        self.check(ds, "s0", self.state)
+
+
 class LogTest(unittest.TestCase):
     def test_ilog_matches_float(self):
         ys = np.arange(ONE, 2 * ONE + 1, 37, dtype=np.int64)
@@ -227,6 +304,31 @@ class GoldenTest(unittest.TestCase):
                           0, 17837, 8918, -8918, 14655, -12137, -9732, 9732,
                           21982, -23092, -17041, 17041, 21982, 3664, -3664, 3664,
                           -43963, 99696, 60838, -60838, 0, 53511, 26755, -26755])
+
+    def test_delta_rule_backward(self):
+        # The same inputs as the forward golden, with a fixed output gradient
+        # and a fixed final state gradient. The C++ twin's test carries these
+        # literals too.
+        q = np.array([[[65536, 0, 32768, -32768]], [[32768, 16384, 0, 65536]]], dtype=np.int64)
+        k = np.array([[[58618, 29309, 0, 0]], [[0, 53511, 26755, -26755]]], dtype=np.int64)
+        v = np.array([[[131072, -65536, 0, 32768], [65536, 65536, -131072, 0]],
+                      [[0, 196608, 65536, -65536], [-32768, 0, 131072, 65536]]], dtype=np.int64)
+        alpha = np.array([[65536, 57344], [32768, 49152]], dtype=np.int64)
+        beta = np.array([[65536, 32768], [21845, 65536]], dtype=np.int64)
+        do = np.array([[[1000, -2000, 3000, -4000], [500, 600, -700, 800]],
+                       [[-100, -200, 300, 400], [50, -60, 70, -80]]], dtype=np.int64)
+        dstate = (np.arange(1, 33, dtype=np.int64) * 100).reshape(2, 4, 4)
+        state0 = np.zeros((2, 4, 4), dtype=np.int64)
+        dq, dk, dv, da, db, ds = D.delta_rule_bwd(q, k, v, alpha, beta, do, dstate, state0)
+        self.assertEqual(dq.reshape(-1).tolist(), [1453, 727, 0, 0, 20, -68, -39, 39])
+        self.assertEqual(dk.reshape(-1).tolist(), [1362, 57, 813, -965, 7787, 8016, 8241, 8487])
+        self.assertEqual(dv.reshape(-1).tolist(), [515, -593, 1965, -903, 795, 960, 842, 1316,
+                                                  44, 156, 248, 354, 1424, 1762, 2075, 2417])
+        self.assertEqual(da.reshape(-1).tolist(), [0, 0, 554, -650])
+        self.assertEqual(db.reshape(-1).tolist(), [1172, 143, 1031, 5987])
+        self.assertEqual(ds.reshape(-1).tolist(),
+                         [77, -154, 391, -66, -245, 489, -182, 882, 230, -461, 1250, -24, -492, 985, -322, 1973,
+                          721, 110, 975, 1601, 879, 120, 1169, 1896, 688, 270, 1063, 2570, 1210, 151, 1562, 2546])
 
     def test_gated_norm(self):
         o = np.array([[[58618, -29309, 0, 14655], [14655, 14655, -29309, 0]],

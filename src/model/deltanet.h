@@ -62,6 +62,28 @@ void DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k, con
                size_t tokens, size_t k_heads, size_t v_heads, size_t dk, size_t dv,
                std::vector<int64_t>& state, std::vector<int64_t>& o);
 
+/**
+ * The backward of DeltaRule, in the profile's integer arithmetic.
+ *
+ * d_o: the gradient of the output (tokens x v_heads x dv), d_state: the
+ * gradient of the final state (v_heads x dv x dk), state0: the state the
+ * sequence started from. The outputs are the gradients of q, k, v, alpha,
+ * beta and the initial state, in the profile's Q16 gradient convention.
+ *
+ * The forward is replayed to keep every token's incoming state: the
+ * recurrence's backward needs S_{t-1}. The rounding of every RDiv is not
+ * differentiated (the same convention as the profile's other backward
+ * passes), and each RDiv(a, b) with constant b contributes RDiv(da, b).
+ */
+void DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k, const std::vector<int64_t>& v,
+                  const std::vector<int64_t>& alpha, const std::vector<int64_t>& beta,
+                  const std::vector<int64_t>& d_o, const std::vector<int64_t>& d_state,
+                  size_t tokens, size_t k_heads, size_t v_heads, size_t dk, size_t dv,
+                  const std::vector<int64_t>& state0,
+                  std::vector<int64_t>& d_q, std::vector<int64_t>& d_k, std::vector<int64_t>& d_v,
+                  std::vector<int64_t>& d_alpha, std::vector<int64_t>& d_beta,
+                  std::vector<int64_t>& d_state0);
+
 } // namespace deltanet
 
 #endif // BITCOIN_MODEL_DELTANET_H

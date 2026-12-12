@@ -1287,6 +1287,32 @@ BOOST_AUTO_TEST_CASE(deltanet_golden)
         BOOST_CHECK(o == want_o);
         BOOST_CHECK(state == want_s);
     }
+    {
+        // The backward: the same inputs, a fixed output gradient and a fixed
+        // final state gradient, and the gradients the Python twin pins.
+        const std::vector<int64_t> q{65536, 0, 32768, -32768, 32768, 16384, 0, 65536};
+        const std::vector<int64_t> k{58618, 29309, 0, 0, 0, 53511, 26755, -26755};
+        const std::vector<int64_t> v{131072, -65536, 0, 32768, 65536, 65536, -131072, 0,
+                                    0, 196608, 65536, -65536, -32768, 0, 131072, 65536};
+        const std::vector<int64_t> alpha{65536, 57344, 32768, 49152};
+        const std::vector<int64_t> beta{65536, 32768, 21845, 65536};
+        const std::vector<int64_t> d_o{1000, -2000, 3000, -4000, 500, 600, -700, 800,
+                                      -100, -200, 300, 400, 50, -60, 70, -80};
+        std::vector<int64_t> d_state(32), state0(32, 0);
+        for (size_t i = 0; i < d_state.size(); ++i) d_state[i] = static_cast<int64_t>(i + 1) * 100;
+        std::vector<int64_t> d_q, d_k, d_v, d_alpha, d_beta, d_state0;
+        DeltaRuleBwd(q, k, v, alpha, beta, d_o, d_state, 2, 1, 2, 4, 4, state0,
+                     d_q, d_k, d_v, d_alpha, d_beta, d_state0);
+        BOOST_CHECK(d_q == std::vector<int64_t>({1453, 727, 0, 0, 20, -68, -39, 39}));
+        BOOST_CHECK(d_k == std::vector<int64_t>({1362, 57, 813, -965, 7787, 8016, 8241, 8487}));
+        BOOST_CHECK(d_v == std::vector<int64_t>({515, -593, 1965, -903, 795, 960, 842, 1316,
+                                                44, 156, 248, 354, 1424, 1762, 2075, 2417}));
+        BOOST_CHECK(d_alpha == std::vector<int64_t>({0, 0, 554, -650}));
+        BOOST_CHECK(d_beta == std::vector<int64_t>({1172, 143, 1031, 5987}));
+        BOOST_CHECK(d_state0 == std::vector<int64_t>(
+                                    {77, -154, 391, -66, -245, 489, -182, 882, 230, -461, 1250, -24, -492, 985, -322, 1973,
+                                     721, 110, 975, 1601, 879, 120, 1169, 1896, 688, 270, 1063, 2570, 1210, 151, 1562, 2546}));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(powv3_the_hybrid_layer_forward)

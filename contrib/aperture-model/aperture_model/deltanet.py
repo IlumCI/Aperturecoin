@@ -159,3 +159,75 @@ def gated_norm(o, z, gain):
             row, _rms = I.rmsnorm_fwd(o[t, h], gain)
             y[t, h] = I.rdiv(row * I.silu(z[t, h]), I.ONE)
     return y
+
+
+def delta_rule_bwd(q, k, v, alpha, beta, do, dstate, state=None):
+    """The backward of delta_rule, in the profile's integer arithmetic.
+
+    do: the gradient of the output, (T, v_heads, d_v). dstate: the gradient of
+    the final state, (v_heads, d_v, d_k). Returns (dq, dk, dv, dalpha, dbeta,
+    dstate0).
+
+    The forward is replayed to keep every token's incoming state: the
+    recurrence's backward needs S_{t-1}. The rounding of every `rdiv` is not
+    differentiated (the same convention as the RMSNorm's shift), and each
+    `rdiv(a, b)` with constant b contributes `rdiv(da, b)`.
+    """
+    q = np.asarray(q, dtype=I64)
+    k = np.asarray(k, dtype=I64)
+    v = np.asarray(v, dtype=I64)
+    alpha = np.asarray(alpha, dtype=I64)
+    beta = np.asarray(beta, dtype=I64)
+    do = np.asarray(do, dtype=I64)
+    T, nk, dk = k.shape
+    nv, dv = v.shape[1], v.shape[2]
+    assert q.shape == (T, nk, dk) and v.shape == (T, nv, dv) and do.shape == (T, nv, dv)
+    assert alpha.shape == (T, nv) and beta.shape == (T, nv)
+    assert dstate.shape == (nv, dv, dk) and nv % nk == 0
+    r = nv // nk
+    scale = I.attention_scale(dk)
+    A = np.zeros((nv, dv, dk), dtype=I64) if state is None else np.array(state, dtype=I64, copy=True)
+    starts = []
+    for t in range(T):
+        starts.append(A.copy())
+        for h in range(nv):
+            kh = h // r
+            A[h] = I.rdiv(A[h] * alpha[t, h], I.ONE)
+            kv = I.rdiv(A[h] @ k[t, kh], I.ONE)
+            delta = I.rdiv((v[t, h] - kv) * beta[t, h], I.ONE)
+            A[h] = A[h] + I.rdiv(np.outer(delta, k[t, kh]), I.ONE)
+    dq = np.zeros_like(q)
+    dk = np.zeros_like(k)
+    dv = np.zeros_like(v)
+    dalpha = np.zeros_like(alpha)
+    dbeta = np.zeros_like(beta)
+    dS = np.array(dstate, dtype=I64, copy=True)
+    for t in reversed(range(T)):
+        for h in range(nv):
+            kh = h // r
+            Aprev = starts[t][h]
+            B = I.rdiv(Aprev * alpha[t, h], I.ONE)
+            kv = I.rdiv(B @ k[t, kh], I.ONE)
+            vm = v[t, h] - kv
+            delta = I.rdiv(vm * beta[t, h], I.ONE)
+            St = B + I.rdiv(np.outer(delta, k[t, kh]), I.ONE)
+            # o = rdiv(rdiv(S q, ONE) * scale, ONE)
+            dsq = I.rdiv(do[t, h] * scale, I.ONE)
+            G = dS[h] + I.rdiv(np.outer(dsq, q[t, kh]), I.ONE)
+            dq[t, kh] += I.rdiv(St.T @ dsq, I.ONE)
+            # S = B + rdiv(delta k^T, ONE)
+            dB = G.copy()
+            ddelta = I.rdiv(G @ k[t, kh], I.ONE)
+            dk[t, kh] += I.rdiv(G.T @ delta, I.ONE)
+            # delta = rdiv(vm * beta, ONE)
+            dvm = I.rdiv(ddelta * beta[t, h], I.ONE)
+            dbeta[t, h] += np.sum(I.rdiv(ddelta * vm, I.ONE))
+            dv[t, h] += dvm
+            dkv = -dvm
+            # kv = rdiv(B k, ONE)
+            dB += I.rdiv(np.outer(dkv, k[t, kh]), I.ONE)
+            dk[t, kh] += I.rdiv(B.T @ dkv, I.ONE)
+            # B = rdiv(A * alpha, ONE)
+            dS[h] = I.rdiv(dB * alpha[t, h], I.ONE)
+            dalpha[t, h] += np.sum(I.rdiv(dB * Aprev, I.ONE))
+    return dq, dk, dv, dalpha, dbeta, dS
