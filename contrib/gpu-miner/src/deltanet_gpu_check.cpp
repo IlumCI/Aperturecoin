@@ -162,6 +162,64 @@ bool RunGatesCase(size_t tokens, size_t v_heads)
     return Check("beta", dev_beta, host_beta) && Check("alpha", dev_alpha, host_alpha);
 }
 
+apm::Tensor GainTensor(const std::vector<int64_t>& gain)
+{
+    apm::Tensor t;
+    t.dtype = "int64";
+    t.shape = {gain.size()};
+    t.data = reinterpret_cast<const unsigned char*>(gain.data());
+    t.nbytes = gain.size() * sizeof(int64_t);
+    return t;
+}
+
+bool RunConvCase(size_t tokens, size_t channels, size_t taps)
+{
+    Xorshift rng;
+    rng.s = 0x94d049bb133111ebULL;
+    std::vector<int64_t> x(tokens * channels), w(taps * channels), exps(channels);
+    for (auto& e : x) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : w) e = rng.Next(2 * 95 + 1) - 95;
+    for (auto& e : exps) e = rng.Next(3) - 1;
+    std::vector<int64_t> dev;
+    std::string error;
+    if (!deltanet_gpu::ConvSilu(x, tokens, channels, w, taps, exps, dev, error)) {
+        std::fprintf(stderr, "device conv failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> host = deltanet::Conv1dCausalWeighted(x, tokens, channels, w, taps, exps);
+    for (auto& e : host) e = intmodel::Silu(e);
+    return Check("conv", dev, host);
+}
+
+bool RunGatedNormCase(size_t tokens, size_t heads, size_t d)
+{
+    Xorshift rng;
+    rng.s = 0xd1b54a32d192ed03ULL;
+    const size_t n = tokens * heads * d;
+    std::vector<int64_t> o(n), z(n), gain(d);
+    for (auto& e : o) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : z) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : gain) e = rng.Next(2 * ONE);
+    std::vector<int64_t> dev;
+    std::string error;
+    if (!deltanet_gpu::GatedNorm(o, z, gain, tokens, heads, d, dev, error)) {
+        std::fprintf(stderr, "device gated norm failed: %s\n", error.c_str());
+        return false;
+    }
+    // The node's row norm, over a tensor view of the gain, then silu(z).
+    const apm::Tensor gain_t = GainTensor(gain);
+    std::vector<int64_t> host(n);
+    for (size_t i = 0; i < tokens * heads; ++i) {
+        std::vector<int64_t> row(o.begin() + i * d, o.begin() + (i + 1) * d);
+        int64_t rms = 0;
+        intmodel::RmsNormRowFwd(row.data(), d, gain_t, rms);
+        for (size_t c = 0; c < d; ++c) {
+            host[i * d + c] = intmodel::RDiv(row[c] * intmodel::Silu(z[i * d + c]), ONE);
+        }
+    }
+    return Check("gated norm", dev, host);
+}
+
 } // namespace
 
 int main()
@@ -206,6 +264,10 @@ int main()
     if (!RunNormCase(3, 32)) return 1;
     if (!RunGatesCase(4, 2)) return 1;
     if (!RunGatesCase(3, 8)) return 1;
+    if (!RunConvCase(6, 12, 4)) return 1;
+    if (!RunConvCase(4, 8, 2)) return 1;
+    if (!RunGatedNormCase(3, 2, 8)) return 1;
+    if (!RunGatedNormCase(2, 3, 16)) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;

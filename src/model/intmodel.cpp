@@ -79,22 +79,6 @@ void RmsNormRow(int64_t* x, size_t d, const apm::Tensor& g)
     for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
 }
 
-void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
-{
-    int64_t mx = 0;
-    for (size_t c = 0; c < d; ++c) mx = std::max(mx, x[c] < 0 ? -x[c] : x[c]);
-    const int shift = std::max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
-    int64_t ss = 0;
-    for (size_t c = 0; c < d; ++c) {
-        const int64_t xs = x[c] >> shift;
-        ss += xs * xs;
-    }
-    const int64_t mean = ss / static_cast<int64_t>(d);
-    int64_t rms = ISqrt(mean + (EPS_Q32 >> std::min(2 * shift, 62)));
-    rms = std::max<int64_t>(rms, 1) << shift;
-    for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
-    rms_out = rms;
-}
 
 /** The linear-attention layer's forward cache (Gated DeltaNet). */
 struct LinearCache {
@@ -219,6 +203,23 @@ void DeltaNetCore(const apm::Model& model, const std::string& p, size_t T,
 }
 
 } // namespace
+
+void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
+{
+    int64_t mx = 0;
+    for (size_t c = 0; c < d; ++c) mx = std::max(mx, x[c] < 0 ? -x[c] : x[c]);
+    const int shift = std::max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (size_t c = 0; c < d; ++c) {
+        const int64_t xs = x[c] >> shift;
+        ss += xs * xs;
+    }
+    const int64_t mean = ss / static_cast<int64_t>(d);
+    int64_t rms = ISqrt(mean + (EPS_Q32 >> std::min(2 * shift, 62)));
+    rms = std::max<int64_t>(rms, 1) << shift;
+    for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
+    rms_out = rms;
+}
 
 int64_t FloorDiv(int64_t a, int64_t b)
 {

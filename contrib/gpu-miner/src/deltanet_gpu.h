@@ -39,6 +39,22 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
                size_t dk, size_t dv, std::vector<int64_t>& state, std::vector<int64_t>& o,
                std::string& error);
 
+/**
+ * The layer's conv on the device: int8 weight counts with per-channel
+ * exponents, then the SiLU. One thread per channel.
+ */
+bool ConvSilu(const std::vector<int64_t>& x, size_t rows, size_t channels,
+              const std::vector<int64_t>& w, size_t taps, const std::vector<int64_t>& exponents,
+              std::vector<int64_t>& y, std::string& error);
+
+/**
+ * The z-gated output norm on the device: per (token, v head), the row's RMS
+ * norm times silu(z). One thread per row.
+ */
+bool GatedNorm(const std::vector<int64_t>& o, const std::vector<int64_t>& z,
+               const std::vector<int64_t>& gain, size_t tokens, size_t heads, size_t d,
+               std::vector<int64_t>& y, std::string& error);
+
 /** L2-normalize every row of x (rows x d) on the device, in place. */
 bool L2NormRows(std::vector<int64_t>& x, size_t rows, size_t d, std::string& error);
 

@@ -210,6 +210,65 @@ __global__ void delta_rule_bwd_kernel(
     }
 }
 
+__device__ int64_t Sigmoid(int64_t x)
+{
+    const int64_t e = IExpNeg(x < 0 ? x : -x);
+    const int64_t s = RDiv(ONE * ONE, ONE + e);
+    return x >= 0 ? s : ONE - s;
+}
+
+__device__ int64_t Silu(int64_t x) { return RDiv(x * Sigmoid(x), ONE); }
+
+/**
+ * The layer's conv, the weight's exponent, and the SiLU: one thread per
+ * channel, sequential over the tokens, so the accumulation order is the
+ * node's.
+ */
+__global__ void conv_silu_kernel(const int64_t* x, const int64_t* w, const int64_t* exps,
+                                int64_t* y, int tokens, int channels, int taps)
+{
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    for (int t = 0; t < tokens; ++t) {
+        int64_t acc = 0;
+        for (int j = 0; j < taps; ++j) {
+            if (t < j) continue;
+            acc += w[j * channels + ch] * x[(t - j) * channels + ch];
+        }
+        const int64_t e = exps[ch];
+        acc = e >= 0 ? (acc << e) : RDiv(acc, int64_t{1} << -e);
+        y[t * channels + ch] = Silu(acc);
+    }
+}
+
+/**
+ * The z-gated output norm: one thread per (token, v head) row, the row
+ * processed sequentially, exactly the node's RmsNormRowFwd times silu(z).
+ */
+__global__ void gated_norm_kernel(const int64_t* o, const int64_t* z, const int64_t* gain,
+                                 int64_t* y, int tokens, int heads, int d)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * heads) return;
+    const int64_t* const orow = o + static_cast<size_t>(i) * d;
+    const int64_t* const zrow = z + static_cast<size_t>(i) * d;
+    int64_t mx = 0;
+    for (int c = 0; c < d; ++c) mx = max(mx, orow[c] < 0 ? -orow[c] : orow[c]);
+    const int shift = max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (int c = 0; c < d; ++c) {
+        const int64_t xs = orow[c] >> shift;
+        ss += xs * xs;
+    }
+    const int64_t mean = ss / d;
+    int64_t rms = ISqrt(mean + (EPS_Q32 >> min(2 * shift, 62)));
+    rms = max(rms, int64_t{1}) << shift;
+    for (int c = 0; c < d; ++c) {
+        const int64_t n = RDiv(orow[c] * gain[c], rms);
+        y[static_cast<size_t>(i) * d + c] = RDiv(n * Silu(zrow[c]), ONE);
+    }
+}
+
 /**
  * L2-normalize every row of x, one thread per row.
  *
@@ -353,6 +412,64 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
     gpuFree(d_beta);
     gpuFree(d_state);
     gpuFree(d_o);
+    return ok;
+}
+
+bool ConvSilu(const std::vector<int64_t>& x, size_t rows, size_t channels,
+              const std::vector<int64_t>& w, size_t taps, const std::vector<int64_t>& exponents,
+              std::vector<int64_t>& y, std::string& error)
+{
+    if (x.size() != rows * channels || w.size() != taps * channels || exponents.size() != channels) {
+        error = "the conv's inputs have the wrong shape";
+        return false;
+    }
+    y.assign(rows * channels, 0);
+    int64_t *d_x = nullptr, *d_w = nullptr, *d_e = nullptr, *d_y = nullptr;
+    bool ok = Upload(d_x, x, error) && Upload(d_w, w, error) && Upload(d_e, exponents, error) &&
+              Upload(d_y, y, error);
+    if (ok) {
+        const int threads = 128;
+        const int blocks = (static_cast<int>(channels) + threads - 1) / threads;
+        conv_silu_kernel<<<blocks, threads>>>(d_x, d_w, d_e, d_y, static_cast<int>(rows),
+                                             static_cast<int>(channels), static_cast<int>(taps));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(y.data(), d_y, y.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the conv kernel failed";
+    }
+    gpuFree(d_x);
+    gpuFree(d_w);
+    gpuFree(d_e);
+    gpuFree(d_y);
+    return ok;
+}
+
+bool GatedNorm(const std::vector<int64_t>& o, const std::vector<int64_t>& z,
+               const std::vector<int64_t>& gain, size_t tokens, size_t heads, size_t d,
+               std::vector<int64_t>& y, std::string& error)
+{
+    if (z.size() != o.size() || o.size() != tokens * heads * d || gain.size() != d) {
+        error = "the gated norm's inputs have the wrong shape";
+        return false;
+    }
+    y.assign(o.size(), 0);
+    int64_t *d_o = nullptr, *d_z = nullptr, *d_g = nullptr, *d_y = nullptr;
+    std::vector<int64_t> zeros(o.size(), 0);
+    bool ok = Upload(d_o, o, error) && Upload(d_z, z, error) && Upload(d_g, gain, error) &&
+              Upload(d_y, zeros, error);
+    if (ok) {
+        const int threads = 64;
+        const int n = static_cast<int>(tokens * heads);
+        const int blocks = (n + threads - 1) / threads;
+        gated_norm_kernel<<<blocks, threads>>>(d_o, d_z, d_g, d_y, static_cast<int>(tokens),
+                                              static_cast<int>(heads), static_cast<int>(d));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(y.data(), d_y, y.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the gated norm kernel failed";
+    }
+    gpuFree(d_o);
+    gpuFree(d_z);
+    gpuFree(d_g);
+    gpuFree(d_y);
     return ok;
 }
 

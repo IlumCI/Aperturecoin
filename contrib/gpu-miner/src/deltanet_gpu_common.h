@@ -24,6 +24,7 @@
 namespace deltanet_gpu {
 
 constexpr int64_t ONE = int64_t{1} << 16;
+constexpr int64_t EPS_Q32 = 4295;
 
 DELTANET_HD inline int64_t FloorDiv(int64_t a, int64_t b)
 {
