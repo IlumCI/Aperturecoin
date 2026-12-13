@@ -106,6 +106,40 @@ BOOST_AUTO_TEST_CASE(the_marker_round_trips)
     BOOST_CHECK(parsed.att.heldout_hash == settlement.att.heldout_hash);
 }
 
+BOOST_AUTO_TEST_CASE(mutations_have_one_reading_or_none)
+{
+    // A deterministic mutation sweep of the marker: no mutation may crash the
+    // parser, and one that parses must re-encode to the same bytes. The
+    // encoding has one reading, and a byte string with two would be a
+    // forgery surface - the chain records one reading and a signer may have
+    // seen another.
+    research::Settlement settlement;
+    settlement.family = 3;
+    settlement.att = Example();
+    const CScript script = research::MakeSettlementScript(settlement);
+    const std::vector<unsigned char> bytes(script.begin(), script.end());
+    uint64_t rng = 88172645463325252ULL;
+    size_t parsed = 0;
+    for (int it = 0; it < 5000; ++it) {
+        std::vector<unsigned char> m = bytes;
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        if (rng % 3 == 0) {
+            m.resize(static_cast<size_t>(rng % m.size()));
+        } else {
+            m[static_cast<size_t>(rng % m.size())] ^= static_cast<unsigned char>(1 + (rng >> 8) % 255);
+        }
+        research::Settlement out;
+        if (!research::ParseSettlementScript(CScript(m.begin(), m.end()), out)) continue;
+        ++parsed;
+        BOOST_CHECK(HexStr(research::MakeSettlementScript(out)) == HexStr(m));
+    }
+    // The sweep is not vacuous: the mutations that touch only carried bytes
+    // (a signature, a script) still parse.
+    BOOST_CHECK_GT(parsed, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(a_second_reading_is_refused)
 {
     research::Settlement settlement;
