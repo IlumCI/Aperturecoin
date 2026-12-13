@@ -78,6 +78,17 @@ DELTANET_HD inline int64_t IExpNeg(int64_t z)
     return poly >> k;
 }
 
+/** The gradient of the SiLU, given its input and dL/d(output). */
+DELTANET_HD inline int64_t SiluBwd(int64_t dy, int64_t x)
+{
+    const int64_t e = IExpNeg(x < 0 ? x : -x);
+    const int64_t sig = RDiv(ONE * ONE, ONE + e);
+    const int64_t s = x >= 0 ? sig : ONE - sig;
+    const int64_t xs = RDiv(x * s, ONE);
+    const int64_t term = s + RDiv(xs * (ONE - s), ONE);
+    return RDiv(dy * term, ONE);
+}
+
 /** The integer 1/sqrt(d) in Q16, as the profile computes it. */
 DELTANET_HD inline int64_t AttentionScale(int64_t d)
 {

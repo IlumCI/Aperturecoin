@@ -335,6 +335,104 @@ __global__ void gates_kernel(const int64_t* b, const int64_t* a, const int64_t* 
     alpha[i] = IExpNeg(RDiv(a_scale[h] * sp, ONE));
 }
 
+__global__ void l2norm_bwd_rows_kernel(const int64_t* x, const int64_t* den, const int64_t* dy,
+                                      int64_t* dx, int rows, int d)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int64_t* const xr = x + static_cast<size_t>(r) * d;
+    const int64_t* const yr = dy + static_cast<size_t>(r) * d;
+    int64_t* const dr = dx + static_cast<size_t>(r) * d;
+    const int64_t dn = den[r];
+    if (dn == 0) {
+        for (int i = 0; i < d; ++i) dr[i] = 0;
+        return;
+    }
+    int64_t mx = 0;
+    for (int i = 0; i < d; ++i) mx = max(mx, xr[i] < 0 ? -xr[i] : xr[i]);
+    const int shift = max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (int i = 0; i < d; ++i) {
+        const int64_t v = xr[i] >> shift;
+        ss += v * v;
+    }
+    const int64_t den2 = ISqrt(ss) << shift;
+    int64_t dot = 0;
+    for (int i = 0; i < d; ++i) dot += RDiv(xr[i] * ONE, den2) * yr[i];
+    const int64_t rdot = RDiv(dot, ONE);
+    for (int i = 0; i < d; ++i) {
+        const int64_t y = RDiv(xr[i] * ONE, den2);
+        dr[i] = RDiv((yr[i] - RDiv(y * rdot, ONE)) * ONE, dn);
+    }
+}
+
+/**
+ * The conv's input gradient: the SiLU's, then the conv's adjoint with the
+ * weight's exponent applied the way Conv1dCausalBwd applies it.
+ */
+__global__ void conv_silu_bwd_kernel(const int64_t* w, const int64_t* exps, const int64_t* conv_pre,
+                                    const int64_t* dy, int64_t* dx, int tokens, int channels, int taps)
+{
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    const int64_t e = exps[ch];
+    for (int t = 0; t < tokens; ++t) {
+        int64_t acc = 0;
+        for (int j = 0; j < taps && t + j < tokens; ++j) {
+            acc += w[j * channels + ch] * SiluBwd(dy[(t + j) * channels + ch], conv_pre[(t + j) * channels + ch]);
+        }
+        dx[t * channels + ch] = e >= 0 ? (acc << e) : (acc >> -e);
+    }
+}
+
+/** The gates' gradients, one thread per (token, v head). */
+__global__ void gates_bwd_kernel(const int64_t* dalpha, const int64_t* dbeta, const int64_t* alpha,
+                                const int64_t* beta, const int64_t* a_arg, const int64_t* a_scale,
+                                int64_t* da, int64_t* db, int tokens, int v_heads)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * v_heads) return;
+    const int h = i % v_heads;
+    const int64_t sg = beta[i];
+    db[i] = RDiv(dbeta[i] * RDiv(sg * (ONE - sg), ONE), ONE);
+    const int64_t dgate = RDiv(dalpha[i] * alpha[i], ONE);
+    const int64_t dsp = RDiv(dgate * a_scale[h], ONE);
+    const int64_t e = IExpNeg(a_arg[i] < 0 ? a_arg[i] : -a_arg[i]);
+    const int64_t sig = RDiv(ONE * ONE, ONE + e);
+    const int64_t s = a_arg[i] >= 0 ? sig : ONE - sig;
+    da[i] = RDiv(dsp * s, ONE);
+}
+
+/**
+ * The z-gated norm's gradient: one thread per row, the row sequential. The
+ * rms is the forward's, as the node's cache keeps it.
+ */
+__global__ void gated_norm_bwd_kernel(const int64_t* dy, const int64_t* o, const int64_t* z,
+                                     const int64_t* gain, const int64_t* rms_in,
+                                     int64_t* d_o, int64_t* dz, int tokens, int heads, int d)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * heads) return;
+    const size_t base = static_cast<size_t>(i) * d;
+    const int64_t rms = rms_in[i];
+    // The row norm's S, exactly the node's: each product is rounded to Q16
+    // before the gain and the sum.
+    int64_t S = 0;
+    for (int c = 0; c < d; ++c) {
+        const int64_t dn = RDiv(dy[base + c] * Silu(z[base + c]), ONE);
+        S += RDiv(dn * o[base + c], ONE) * gain[c];
+    }
+    const int64_t bcoef = RDiv(S, rms * d);
+    for (int c = 0; c < d; ++c) {
+        const int64_t n = RDiv(o[base + c] * gain[c], rms);
+        const int64_t dn = RDiv(dy[base + c] * Silu(z[base + c]), ONE);
+        dz[base + c] = SiluBwd(RDiv(dy[base + c] * n, ONE), z[base + c]);
+        const int64_t term1 = RDiv(dn * gain[c], rms);
+        const int64_t a = RDiv(RDiv(o[base + c] * gain[c], rms) * ONE, rms);
+        d_o[base + c] = term1 - RDiv(a * bcoef, ONE);
+    }
+}
+
 bool Upload(int64_t*& dst, const std::vector<int64_t>& src, std::string& error)
 {
     if (gpuMalloc(reinterpret_cast<void**>(&dst), src.size() * sizeof(int64_t)) != gpuSuccess) {
@@ -522,6 +620,144 @@ bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const s
     gpuFree(d_as);
     gpuFree(d_beta);
     gpuFree(d_alpha);
+    return ok;
+}
+
+bool L2NormBwdRows(const std::vector<int64_t>& x, const std::vector<int64_t>& den,
+                   const std::vector<int64_t>& dy, size_t rows, size_t d,
+                   std::vector<int64_t>& dx, std::string& error)
+{
+    if (x.size() != rows * d || dy.size() != rows * d || den.size() != rows) {
+        error = "the l2norm's inputs have the wrong shape";
+        return false;
+    }
+    dx.assign(rows * d, 0);
+    int64_t *d_x = nullptr, *d_den = nullptr, *d_dy = nullptr, *d_dx = nullptr;
+    bool ok = Upload(d_x, x, error) && Upload(d_den, den, error) && Upload(d_dy, dy, error) &&
+              Upload(d_dx, dx, error);
+    if (ok) {
+        const int threads = 64;
+        const int blocks = (static_cast<int>(rows) + threads - 1) / threads;
+        l2norm_bwd_rows_kernel<<<blocks, threads>>>(d_x, d_den, d_dy, d_dx,
+                                                   static_cast<int>(rows), static_cast<int>(d));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(dx.data(), d_dx, dx.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the l2norm backward kernel failed";
+    }
+    gpuFree(d_x);
+    gpuFree(d_den);
+    gpuFree(d_dy);
+    gpuFree(d_dx);
+    return ok;
+}
+
+bool ConvSiluBwd(const std::vector<int64_t>& w, const std::vector<int64_t>& exponents,
+                 const std::vector<int64_t>& conv_pre, const std::vector<int64_t>& dy,
+                 size_t tokens, size_t channels, size_t taps, std::vector<int64_t>& dx,
+                 std::string& error)
+{
+    if (w.size() != taps * channels || exponents.size() != channels ||
+        conv_pre.size() != tokens * channels || dy.size() != tokens * channels) {
+        error = "the conv backward's inputs have the wrong shape";
+        return false;
+    }
+    dx.assign(tokens * channels, 0);
+    int64_t *d_w = nullptr, *d_e = nullptr, *d_cp = nullptr, *d_dy = nullptr, *d_dx = nullptr;
+    bool ok = Upload(d_w, w, error) && Upload(d_e, exponents, error) && Upload(d_cp, conv_pre, error) &&
+              Upload(d_dy, dy, error) && Upload(d_dx, dx, error);
+    if (ok) {
+        const int threads = 128;
+        const int blocks = (static_cast<int>(channels) + threads - 1) / threads;
+        conv_silu_bwd_kernel<<<blocks, threads>>>(d_w, d_e, d_cp, d_dy, d_dx, static_cast<int>(tokens),
+                                                 static_cast<int>(channels), static_cast<int>(taps));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(dx.data(), d_dx, dx.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the conv backward kernel failed";
+    }
+    gpuFree(d_w);
+    gpuFree(d_e);
+    gpuFree(d_cp);
+    gpuFree(d_dy);
+    gpuFree(d_dx);
+    return ok;
+}
+
+bool GatesBwd(const std::vector<int64_t>& dalpha, const std::vector<int64_t>& dbeta,
+              const std::vector<int64_t>& alpha, const std::vector<int64_t>& beta,
+              const std::vector<int64_t>& a_arg, const std::vector<int64_t>& a_scale,
+              size_t tokens, size_t v_heads, std::vector<int64_t>& da, std::vector<int64_t>& db,
+              std::string& error)
+{
+    const size_t n = tokens * v_heads;
+    if (dalpha.size() != n || dbeta.size() != n || alpha.size() != n || beta.size() != n ||
+        a_arg.size() != n || a_scale.size() != v_heads) {
+        error = "the gates backward's inputs have the wrong shape";
+        return false;
+    }
+    da.assign(n, 0);
+    db.assign(n, 0);
+    int64_t *d_da_in = nullptr, *d_db_in = nullptr, *d_al = nullptr, *d_be = nullptr, *d_arg = nullptr,
+            *d_as = nullptr, *d_da = nullptr, *d_db = nullptr;
+    bool ok = Upload(d_da_in, dalpha, error) && Upload(d_db_in, dbeta, error) && Upload(d_al, alpha, error) &&
+              Upload(d_be, beta, error) && Upload(d_arg, a_arg, error) && Upload(d_as, a_scale, error) &&
+              Upload(d_da, da, error) && Upload(d_db, db, error);
+    if (ok) {
+        const int threads = 64;
+        const int blocks = (static_cast<int>(n) + threads - 1) / threads;
+        gates_bwd_kernel<<<blocks, threads>>>(d_da_in, d_db_in, d_al, d_be, d_arg, d_as, d_da, d_db,
+                                             static_cast<int>(tokens), static_cast<int>(v_heads));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(da.data(), d_da, n * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+             gpuMemcpy(db.data(), d_db, n * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the gates backward kernel failed";
+    }
+    gpuFree(d_da_in);
+    gpuFree(d_db_in);
+    gpuFree(d_al);
+    gpuFree(d_be);
+    gpuFree(d_arg);
+    gpuFree(d_as);
+    gpuFree(d_da);
+    gpuFree(d_db);
+    return ok;
+}
+
+bool GatedNormBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& o,
+                  const std::vector<int64_t>& z, const std::vector<int64_t>& gain,
+                  const std::vector<int64_t>& rms, size_t tokens, size_t heads, size_t d,
+                  std::vector<int64_t>& d_o, std::vector<int64_t>& dz, std::string& error)
+{
+    if (dy.size() != tokens * heads * d || o.size() != dy.size() || z.size() != dy.size() ||
+        gain.size() != d || rms.size() != tokens * heads) {
+        error = "the gated norm backward's inputs have the wrong shape";
+        return false;
+    }
+    d_o.assign(dy.size(), 0);
+    dz.assign(dy.size(), 0);
+    int64_t *d_dy = nullptr, *d_o_in = nullptr, *d_z_in = nullptr, *d_g = nullptr, *d_r = nullptr,
+            *d_do = nullptr, *d_dz = nullptr;
+    bool ok = Upload(d_dy, dy, error) && Upload(d_o_in, o, error) && Upload(d_z_in, z, error) &&
+              Upload(d_g, gain, error) && Upload(d_r, rms, error) && Upload(d_do, d_o, error) &&
+              Upload(d_dz, dz, error);
+    if (ok) {
+        const int threads = 64;
+        const int n = static_cast<int>(tokens * heads);
+        const int blocks = (n + threads - 1) / threads;
+        gated_norm_bwd_kernel<<<blocks, threads>>>(d_dy, d_o_in, d_z_in, d_g, d_r, d_do, d_dz,
+                                                  static_cast<int>(tokens), static_cast<int>(heads),
+                                                  static_cast<int>(d));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(d_o.data(), d_do, d_o.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+             gpuMemcpy(dz.data(), d_dz, dz.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the gated norm backward kernel failed";
+    }
+    gpuFree(d_dy);
+    gpuFree(d_o_in);
+    gpuFree(d_z_in);
+    gpuFree(d_g);
+    gpuFree(d_r);
+    gpuFree(d_do);
+    gpuFree(d_dz);
     return ok;
 }
 

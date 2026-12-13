@@ -291,6 +291,129 @@ apm::Tensor GainTensor(const std::vector<int64_t>& gain)
     return t;
 }
 
+bool RunNormBwdCase(size_t rows, size_t d)
+{
+    Xorshift rng;
+    rng.s = 0x6a09e667f3bcc909ULL;
+    std::vector<int64_t> x(rows * d), dy(rows * d), den(rows);
+    for (auto& e : x) e = rng.Next(8 * ONE) - 4 * ONE;
+    for (auto& e : dy) e = rng.Next(8 * ONE) - 4 * ONE;
+    for (size_t r = 0; r < rows; ++r) den[r] = r == 0 ? 0 : 4 * ONE;
+    std::vector<int64_t> dev;
+    std::string error;
+    if (!deltanet_gpu::L2NormBwdRows(x, den, dy, rows, d, dev, error)) {
+        std::fprintf(stderr, "device l2norm backward failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> host(rows * d);
+    for (size_t r = 0; r < rows; ++r) {
+        std::vector<int64_t> xr(x.begin() + r * d, x.begin() + (r + 1) * d);
+        std::vector<int64_t> dy_r(dy.begin() + r * d, dy.begin() + (r + 1) * d);
+        std::vector<int64_t> dxr;
+        deltanet::L2NormBwd(xr, den[r], dy_r, dxr);
+        std::copy(dxr.begin(), dxr.end(), host.begin() + r * d);
+    }
+    return Check("l2norm bwd", dev, host);
+}
+
+bool RunConvBwdCase(size_t tokens, size_t channels, size_t taps)
+{
+    Xorshift rng;
+    rng.s = 0xbb67ae8584caa73bULL;
+    std::vector<int64_t> x(tokens * channels), w(taps * channels), exps(channels),
+        conv_pre(tokens * channels), dy(tokens * channels);
+    for (auto& e : x) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : w) e = rng.Next(2 * 95 + 1) - 95;
+    for (auto& e : exps) e = rng.Next(3) - 1;
+    for (auto& e : conv_pre) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : dy) e = rng.Next(2 * ONE) - ONE;
+    std::vector<int64_t> dev;
+    std::string error;
+    if (!deltanet_gpu::ConvSiluBwd(w, exps, conv_pre, dy, tokens, channels, taps, dev, error)) {
+        std::fprintf(stderr, "device conv backward failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> dpre(tokens * channels);
+    for (size_t i = 0; i < dpre.size(); ++i) dpre[i] = intmodel::SiluBwd(dy[i], conv_pre[i]);
+    const std::vector<int64_t> host = deltanet::Conv1dCausalBwd(x, tokens, channels, w, taps, dpre, exps);
+    return Check("conv bwd", dev, host);
+}
+
+bool RunGatesBwdCase(size_t tokens, size_t v_heads)
+{
+    Xorshift rng;
+    rng.s = 0x3c6ef372fe94f82bULL;
+    const size_t n = tokens * v_heads;
+    std::vector<int64_t> dalpha(n), dbeta(n), alpha(n), beta(n), a_arg(n), a_scale(v_heads);
+    for (auto& e : dalpha) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : dbeta) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : alpha) e = rng.Next(ONE) + 1;
+    for (auto& e : beta) e = rng.Next(ONE) + 1;
+    for (auto& e : a_arg) e = rng.Next(4 * ONE) - 2 * ONE;
+    for (auto& e : a_scale) e = -(ONE / 4 + rng.Next(ONE));
+    std::vector<int64_t> dev_da, dev_db;
+    std::string error;
+    if (!deltanet_gpu::GatesBwd(dalpha, dbeta, alpha, beta, a_arg, a_scale, tokens, v_heads,
+                               dev_da, dev_db, error)) {
+        std::fprintf(stderr, "device gates backward failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> host_da(n), host_db(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t h = i % v_heads;
+        const int64_t sg = beta[i];
+        host_db[i] = intmodel::RDiv(dbeta[i] * intmodel::RDiv(sg * (ONE - sg), ONE), ONE);
+        const int64_t dgate = intmodel::RDiv(dalpha[i] * alpha[i], ONE);
+        const int64_t dsp = intmodel::RDiv(dgate * a_scale[h], ONE);
+        host_da[i] = intmodel::RDiv(dsp * intmodel::Sigmoid(a_arg[i]), ONE);
+    }
+    return Check("gates bwd da", dev_da, host_da) && Check("gates bwd db", dev_db, host_db);
+}
+
+bool RunGatedNormBwdCase(size_t tokens, size_t heads, size_t d)
+{
+    Xorshift rng;
+    rng.s = 0xa54ff53a5f1d36f1ULL;
+    const size_t n = tokens * heads * d;
+    std::vector<int64_t> dy(n), o(n), z(n), gain(d), rms(tokens * heads);
+    for (auto& e : dy) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : o) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : z) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : gain) e = rng.Next(2 * ONE);
+    const apm::Tensor gain_t = GainTensor(gain);
+    // The forward's rms, from the node's own row norm.
+    for (size_t i = 0; i < tokens * heads; ++i) {
+        std::vector<int64_t> row(o.begin() + i * d, o.begin() + (i + 1) * d);
+        int64_t r = 0;
+        intmodel::RmsNormRowFwd(row.data(), d, gain_t, r);
+        rms[i] = r;
+    }
+    std::vector<int64_t> dev_do, dev_dz;
+    std::string error;
+    if (!deltanet_gpu::GatedNormBwd(dy, o, z, gain, rms, tokens, heads, d, dev_do, dev_dz, error)) {
+        std::fprintf(stderr, "device gated norm backward failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> host_do(n), host_dz(n);
+    for (size_t i = 0; i < tokens * heads; ++i) {
+        std::vector<int64_t> orow(o.begin() + i * d, o.begin() + (i + 1) * d);
+        std::vector<int64_t> nrow(orow);
+        int64_t r = 0;
+        intmodel::RmsNormRowFwd(nrow.data(), d, gain_t, r);
+        std::vector<int64_t> dn(d);
+        for (size_t c = 0; c < d; ++c) {
+            const int64_t zc = z[i * d + c];
+            dn[c] = intmodel::RDiv(dy[i * d + c] * intmodel::Silu(zc), ONE);
+            host_dz[i * d + c] = intmodel::SiluBwd(intmodel::RDiv(dy[i * d + c] * nrow[c], ONE), zc);
+        }
+        std::vector<int64_t> dout(d);
+        intmodel::RmsNormRowBwd(dn.data(), orow.data(), gain_t, d, r, dout.data());
+        std::copy(dout.begin(), dout.end(), host_do.begin() + i * d);
+    }
+    return Check("gated norm bwd do", dev_do, host_do) && Check("gated norm bwd dz", dev_dz, host_dz);
+}
+
+
 bool RunConvCase(size_t tokens, size_t channels, size_t taps)
 {
     Xorshift rng;
@@ -388,6 +511,14 @@ int main()
     if (!RunGatedNormCase(3, 2, 8)) return 1;
     if (!RunGatedNormCase(2, 3, 16)) return 1;
     if (!RunHalfCase()) return 1;
+    if (!RunNormBwdCase(5, 8)) return 1;
+    if (!RunNormBwdCase(3, 32)) return 1;
+    if (!RunConvBwdCase(6, 12, 4)) return 1;
+    if (!RunConvBwdCase(4, 8, 2)) return 1;
+    if (!RunGatesBwdCase(4, 2)) return 1;
+    if (!RunGatesBwdCase(3, 8)) return 1;
+    if (!RunGatedNormBwdCase(3, 2, 8)) return 1;
+    if (!RunGatedNormBwdCase(2, 3, 16)) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;

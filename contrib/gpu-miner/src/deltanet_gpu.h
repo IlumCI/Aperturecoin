@@ -66,6 +66,30 @@ bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const s
            const std::vector<int64_t>& a_scale, size_t tokens, size_t v_heads,
            std::vector<int64_t>& beta, std::vector<int64_t>& alpha, std::string& error);
 
+/** The L2 norm's input gradient on the device, per row. */
+bool L2NormBwdRows(const std::vector<int64_t>& x, const std::vector<int64_t>& den,
+                   const std::vector<int64_t>& dy, size_t rows, size_t d,
+                   std::vector<int64_t>& dx, std::string& error);
+
+/** The conv's input gradient on the device: the SiLU's, then the conv's adjoint. */
+bool ConvSiluBwd(const std::vector<int64_t>& w, const std::vector<int64_t>& exponents,
+                 const std::vector<int64_t>& conv_pre, const std::vector<int64_t>& dy,
+                 size_t tokens, size_t channels, size_t taps, std::vector<int64_t>& dx,
+                 std::string& error);
+
+/** The gates' gradients on the device, one thread per (token, v head). */
+bool GatesBwd(const std::vector<int64_t>& dalpha, const std::vector<int64_t>& dbeta,
+              const std::vector<int64_t>& alpha, const std::vector<int64_t>& beta,
+              const std::vector<int64_t>& a_arg, const std::vector<int64_t>& a_scale,
+              size_t tokens, size_t v_heads, std::vector<int64_t>& da, std::vector<int64_t>& db,
+              std::string& error);
+
+/** The z-gated norm's gradients on the device: d(delta rule output) and d(z). */
+bool GatedNormBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& o,
+                  const std::vector<int64_t>& z, const std::vector<int64_t>& gain,
+                  const std::vector<int64_t>& rms, size_t tokens, size_t heads, size_t d,
+                  std::vector<int64_t>& d_o, std::vector<int64_t>& dz, std::string& error);
+
 /**
  * Run the recurrence's backward on the device.
  *

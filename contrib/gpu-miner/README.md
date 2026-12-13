@@ -57,11 +57,13 @@ replays the forward into a scratch buffer, and its cross-column sums go
 through shared-memory atomics - integer addition is exact, and the one `rdiv`
 the node applies to each sum is applied once, after a barrier, in the same
 place the node applies it. The conv (with the SiLU), the L2 norm, the alpha/beta gates and the
-z-gated output norm are checked the same way, against the node's own
-functions and primitives, and the whole linear-attention half is assembled
-from them (with the device weight-matmul path for the projections) and
-compared with the node's `IntModel::LinearAttentionForward`. Exit codes:
-0 passed, 1 mismatch, 77 no GPU.
+z-gated output norm - each in both directions - are checked the same way,
+against the node's own functions and primitives; the recurrence's backward
+is checked against `DeltaRuleBwd`; and the whole linear-attention half is
+assembled from them (with the device weight-matmul path for the
+projections) and compared with the node's
+`IntModel::LinearAttentionForward`. Exit codes: 0 passed, 1 mismatch, 77
+no GPU.
 
 `gpu_selftest`
 --------------
@@ -146,11 +148,13 @@ build-gpu/aperture_gpu_v1_selftest    # needs a GPU
 node's CPU reference at n = 16, 32, 64, 128 and 512, checks that the target
 comparison finds and misses the same hashes the CPU does, and reports the
 throughput against the CPU. The conv (with the SiLU), the L2 norm, the alpha/beta gates and the
-z-gated output norm are checked the same way, against the node's own
-functions and primitives, and the whole linear-attention half is assembled
-from them (with the device weight-matmul path for the projections) and
-compared with the node's `IntModel::LinearAttentionForward`. Exit codes:
-0 passed, 1 mismatch, 77 no GPU.
+z-gated output norm - each in both directions - are checked the same way,
+against the node's own functions and primitives; the recurrence's backward
+is checked against `DeltaRuleBwd`; and the whole linear-attention half is
+assembled from them (with the device weight-matmul path for the
+projections) and compared with the node's
+`IntModel::LinearAttentionForward`. Exit codes: 0 passed, 1 mismatch, 77
+no GPU.
 
 Measured on an RTX 3050 Laptop (sm_86), CUDA 13.5, 2026-12-03: the device's
 hash is bit-identical to the node's reference at every dimension, and the

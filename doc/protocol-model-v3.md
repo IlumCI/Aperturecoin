@@ -302,6 +302,9 @@ norm; checked on an RTX 3050 against the pinned forward golden and random
 shapes for every piece). The whole linear-attention half is assembled from
 them - the device weight-matmul path for the projections included - and
 compared byte for byte with the node's `IntModel::LinearAttentionForward`.
+The backward's DeltaNet-specific kernels (the recurrence, the conv, the L2
+norm, the gates, the gated norm) are on the device too; assembling the whole
+backward on the device still needs the generic weight-matmul backward there.
 The full-attention layers of the hybrid are the existing profile, unchanged.
 
 Forward pass

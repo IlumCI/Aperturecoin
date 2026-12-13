@@ -204,6 +204,29 @@ void DeltaNetCore(const apm::Model& model, const std::string& p, size_t T,
 
 } // namespace
 
+void RmsNormRowBwd(const int64_t* dy, const int64_t* x, const apm::Tensor& g, size_t d, int64_t rms, int64_t* dx)
+{
+    // S = sum_i dy_i x_i g_i, in Q32. The product is rounded to Q16 first so
+    // that the sum cannot overflow.
+    int64_t s = 0;
+    for (size_t i = 0; i < d; ++i) s += RDiv(dy[i] * x[i], ONE) * g.i64(i);
+    const int64_t b = RDiv(s, rms * static_cast<int64_t>(d));
+    for (size_t i = 0; i < d; ++i) {
+        const int64_t gi = g.i64(i);
+        const int64_t term1 = RDiv(dy[i] * gi, rms);
+        const int64_t a = RDiv(RDiv(x[i] * gi, rms) * ONE, rms);
+        dx[i] = term1 - RDiv(a * b, ONE);
+    }
+}
+
+int64_t SiluBwd(int64_t dy, int64_t x)
+{
+    const int64_t s = Sigmoid(x);
+    const int64_t xs = RDiv(x * s, ONE);
+    const int64_t term = s + RDiv(xs * (ONE - s), ONE);
+    return RDiv(dy * term, ONE);
+}
+
 void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
 {
     int64_t mx = 0;
@@ -913,20 +936,6 @@ namespace {
  * the points where the shift changes. Everything else is the exact
  * derivative of the real-valued function the forward approximates.
  */
-void RmsNormRowBwd(const int64_t* dy, const int64_t* x, const apm::Tensor& g, size_t d, int64_t rms, int64_t* dx)
-{
-    // S = sum_i dy_i x_i g_i, in Q32. The product is rounded to Q16 first so
-    // that the sum cannot overflow.
-    int64_t s = 0;
-    for (size_t i = 0; i < d; ++i) s += RDiv(dy[i] * x[i], ONE) * g.i64(i);
-    const int64_t b = RDiv(s, rms * static_cast<int64_t>(d));
-    for (size_t i = 0; i < d; ++i) {
-        const int64_t gi = g.i64(i);
-        const int64_t term1 = RDiv(dy[i] * gi, rms);
-        const int64_t a = RDiv(RDiv(x[i] * gi, rms) * ONE, rms);
-        dx[i] = term1 - RDiv(a * b, ONE);
-    }
-}
 
 /**
  * The gradient of silu.
@@ -935,13 +944,6 @@ void RmsNormRowBwd(const int64_t* dy, const int64_t* x, const apm::Tensor& g, si
  * derivative of the sigmoid is taken from the same s the forward computed,
  * so the two agree on the value of the exponential by construction.
  */
-int64_t SiluBwd(int64_t dy, int64_t x)
-{
-    const int64_t s = Sigmoid(x);
-    const int64_t xs = RDiv(x * s, ONE);
-    const int64_t term = s + RDiv(xs * (ONE - s), ONE);
-    return RDiv(dy * term, ONE);
-}
 
 /**
  * The softmax's Jacobian applied to dpr: dsc_i = p_i (dp_i - sum_j p_j dp_j).
