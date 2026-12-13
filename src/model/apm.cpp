@@ -205,12 +205,22 @@ bool Model::Parse(std::string& error)
         t.dtype = e[1].get_str();
         uint64_t count = 1;
         for (size_t d = 0; d < e[2].size(); ++d) {
-            t.shape.push_back(static_cast<uint64_t>(e[2][d].get_int64()));
-            count *= t.shape.back();
+            const int64_t dim = e[2][d].get_int64();
+            // The product and the offsets below are checked against overflow:
+            // a wrapped count would pass the size comparison and leave a
+            // pointer outside the image.
+            if (dim < 0 || (dim != 0 && count > UINT64_MAX / static_cast<uint64_t>(dim))) {
+                error = "bad tensor " + e[0].get_str();
+                return false;
+            }
+            t.shape.push_back(static_cast<uint64_t>(dim));
+            count *= static_cast<uint64_t>(dim);
         }
         const uint64_t off = static_cast<uint64_t>(e[3].get_int64());
         t.nbytes = static_cast<uint64_t>(e[4].get_int64());
-        if (DtypeSize(t.dtype) == 0 || count * DtypeSize(t.dtype) != t.nbytes || base + off + t.nbytes > m_size) {
+        const uint64_t dsize = DtypeSize(t.dtype);
+        if (dsize == 0 || count > UINT64_MAX / dsize || count * dsize != t.nbytes || base > m_size ||
+            off > m_size - base || t.nbytes > m_size - base - off) {
             error = "bad tensor " + e[0].get_str();
             return false;
         }

@@ -63,6 +63,12 @@ struct Outcome {
     std::vector<COutPoint> slashed;
     std::vector<DisputeRecord> disputes;
     std::vector<ResolutionRecord> resolutions;
+    /**
+     * What the block's settlements paid out of the pool, in satoshis. It is
+     * the pool's spend record: without it the balance never falls and the
+     * epoch budget keeps paying from a pool that has already spent.
+     */
+    CAmount paid{0};
 };
 
 /** One block's contribution to the registry. */

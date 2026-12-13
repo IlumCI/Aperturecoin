@@ -15,6 +15,8 @@
 #include <model/deltanet.h>
 #include <model/roundmodel.h>
 #include <model/round.h>
+#include <primitives/block.h>
+#include <streams.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
@@ -1421,6 +1423,76 @@ BOOST_AUTO_TEST_CASE(powv3_the_hybrid_round_replays)
     BOOST_REQUIRE_MESSAGE(intmodel::RunRound(model, corpus, knobs, 1, after, error), error);
     BOOST_CHECK_EQUAL(HexStr(intmodel::HashRoundWeights(model.Config().profile, after)),
                       "6ddcb76f3460faedebd766e8be5c1f7d2021163614995bda9b2c266081dc174c");
+}
+
+BOOST_AUTO_TEST_CASE(powv3_the_header_bounds_its_panel)
+{
+    // A header is untrusted input, and its panel is a vector: without a bound
+    // before the allocation, a header could ask a node to allocate whatever it
+    // likes. The size is read and checked first.
+    CBlockHeader header;
+    header.nVersion = CBlockHeader::VERSION_POWV3;
+    header.powv3.panel = {1, -2, 3};
+    {
+        CDataStream out(SER_NETWORK, PROTOCOL_VERSION);
+        out << header;
+        CBlockHeader back;
+        const std::vector<unsigned char> bytes(out.begin(), out.end());
+        CDataStream in(bytes, SER_NETWORK, PROTOCOL_VERSION);
+        in >> back;
+        BOOST_CHECK(back.powv3.panel == header.powv3.panel);
+        BOOST_CHECK(back.nVersion == header.nVersion);
+    }
+    {
+        CDataStream out(SER_NETWORK, PROTOCOL_VERSION);
+        out << header.nVersion << header.hashPrevBlock << header.hashMerkleRoot << header.nTime
+            << header.nBits << header.nNonce;
+        out << uint256() << uint16_t{0} << uint16_t{0} << uint16_t{0} << uint16_t{0};
+        // A compact size of 0xffffffff, then nothing: the bound refuses it
+        // before it allocates.
+        const unsigned char huge[] = {0xfe, 0xff, 0xff, 0xff, 0xff};
+        out.write(reinterpret_cast<const char*>(huge), sizeof(huge));
+        const std::vector<unsigned char> bytes(out.begin(), out.end());
+        CDataStream in(bytes, SER_NETWORK, PROTOCOL_VERSION);
+        CBlockHeader parsed;
+        BOOST_CHECK_THROW(in >> parsed, std::ios_base::failure);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(powv3_a_zero_row_has_no_gradient)
+{
+    // An activation row of zeros has a zero scale. The backward has to give
+    // it no gradient rather than divide by the scale: the node refuses to
+    // divide by zero, and the Python reference guards it the same way.
+    const auto model = TinyDecoderModel();
+    const size_t H = model->Config().hidden_size;
+    const size_t dout = model->Ops()[0].d_out;
+    const size_t T = 2;
+    std::vector<int64_t> x(T * H, 0), m{0, intmodel::ONE}, dy(T * dout, 0);
+    for (size_t i = H; i < x.size(); ++i) x[i] = static_cast<int64_t>(i);
+    for (size_t i = 0; i < dy.size(); ++i) dy[i] = static_cast<int64_t>(i + 1);
+    std::vector<int64_t> dx, dw;
+    BOOST_REQUIRE_NO_THROW(model->WeightMatmulBackward(0, dy, m, x, T, dx, dw));
+    for (size_t k = 0; k < H; ++k) BOOST_CHECK_EQUAL(dx[k], 0);
+}
+
+BOOST_AUTO_TEST_CASE(powv3_the_model_image_refuses_wrapped_sizes)
+{
+    // A tensor whose shape's product wraps uint64 passes a naive size check
+    // (count * 1 == nbytes with count wrapped to 0) and leaves a pointer
+    // outside the image. The parser checks the product and the offsets
+    // against overflow.
+    const std::string header =
+        "{\"config\":{\"profile\":\"aperture-int-v1\"},\"tensors\":[[\"evil\",\"int8\",[4294967296,4294967296],0,0]]}";
+    std::vector<unsigned char> image{'A', 'P', 'M', 'O', 'D', 'E', 'L', '1'};
+    const uint32_t hlen = static_cast<uint32_t>(header.size());
+    for (int b = 0; b < 4; ++b) image.push_back(static_cast<unsigned char>((hlen >> (8 * b)) & 0xff));
+    image.insert(image.end(), header.begin(), header.end());
+    while (image.size() % 64 != 0) image.push_back(0);
+    apm::Model model;
+    std::string error;
+    BOOST_CHECK(!model.Load(image, error));
+    BOOST_CHECK(!error.empty());
 }
 
 BOOST_AUTO_TEST_CASE(powv3_block_body)

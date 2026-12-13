@@ -319,4 +319,18 @@ BOOST_AUTO_TEST_CASE(a_resolution_overturns_or_upholds)
     BOOST_CHECK(*second.RoundResult(7) == Hash(2));
 }
 
+BOOST_AUTO_TEST_CASE(the_pool_records_what_it_paid)
+{
+    // The registry's paid is the pool's spend record, and the epoch budget
+    // is a function of it: a block's delta that did not carry it would leave
+    // the balance untouched and the budget paying out of a spent pool.
+    research::Registry registry;
+    research::Delta delta;
+    delta.paid = 1234;
+    registry.Apply(delta);
+    BOOST_CHECK_EQUAL(registry.Paid(), 1234);
+    registry.Apply(delta);
+    BOOST_CHECK_EQUAL(registry.Paid(), 2468);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

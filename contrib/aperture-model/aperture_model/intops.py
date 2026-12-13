@@ -331,7 +331,11 @@ def weight_matmul_bwd(dy, q, m, x, wq_f64, ws):
         # dq for this group: [T, G]. dq_k = sum_o dacc_o w_ik, so the
         # weights are used as they are stored, [d_out, G].
         dq = (dacc.astype(np.float64) @ wq_f64[:, g * G:(g + 1) * G]).astype(I64)
-        dx[:, g * G:(g + 1) * G] = rdiv(dq * QMAX, m[:, g, :])
+        # A row whose scale is zero is a row of zeros: it has no gradient
+        # to give, and dividing by its scale would not be one (the node
+        # guards it the same way).
+        mg = m[:, g, :]
+        dx[:, g * G:(g + 1) * G] = np.where(mg == 0, 0, rdiv(dq * QMAX, np.where(mg == 0, 1, mg)))
     # dw_raw: [dout, d_in]
     dw_raw = (dy.astype(np.float64).T @ x.astype(np.float64)).astype(I64)
     return dx, dw_raw

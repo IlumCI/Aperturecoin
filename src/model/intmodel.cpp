@@ -468,6 +468,13 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
             }
         }
     }
+    // The op index is a u16 in the trace and in the header's ticket, so a
+    // model with more matmuls than it can name is refused rather than
+    // wrapped into another op's index.
+    if (m_ops.size() > std::numeric_limits<uint16_t>::max()) {
+        error = "the model has more weight matmuls than the op index can name";
+        return false;
+    }
     for (const char* name : {"embed.q", "embed.s", "norm", "rope.cos", "rope.sin"}) {
         if (!m_model->Get(name)) {
             error = std::string("missing tensor ") + name;
@@ -1078,10 +1085,13 @@ void LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
         // dq for this group: [T, GROUP]. The weights are used as they are
         // stored, [d_out, d_in].
         for (size_t t = 0; t < T; ++t) {
+            // A row whose scale is zero is a row of zeros: it has no
+            // gradient to give, and dividing by its scale would not be one.
+            const int64_t mg = m[t * ng + g];
             for (size_t k = 0; k < GROUP; ++k) {
                 int64_t acc = 0;
                 for (size_t o = 0; o < dout; ++o) acc += dacc[t * dout + o] * op.w[o * din + g * GROUP + k];
-                dx[t * din + g * GROUP + k] = RDiv(acc * QMAX, m[t * ng + g]);
+                dx[t * din + g * GROUP + k] = mg == 0 ? 0 : RDiv(acc * QMAX, mg);
             }
         }
     }

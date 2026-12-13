@@ -26,6 +26,7 @@
 #include <index/txindex.h>
 #include <logging.h>
 #include <logging/timer.h>
+#include <map>
 #include <node/ui_interface.h>
 #include <optional.h>
 #include <policy/fees.h>
@@ -38,6 +39,7 @@
 #include <reverse_iterator.h>
 #include <script/script.h>
 #include <script/sigcache.h>
+#include <set>
 #include <shutdown.h>
 #include <signet.h>
 #include <timedata.h>
@@ -2150,7 +2152,15 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         if (!found.empty()) {
             const research::Registry registry = GetResearchRegistry(pindex->pprev);
             std::string why;
+            std::set<uint64_t> rounds_in_block;
             for (const research::Settlement& settlement : found) {
+                // One round, one settlement. The registry is the pre-block
+                // one, so without this a block could carry the same
+                // settlement twice and be paid for it twice.
+                if (!rounds_in_block.insert(settlement.att.round_id).second) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
+                                         "the round settles twice in one block");
+                }
                 // The family is the chain's rule, not the submitter's choice.
                 const auto family = chainparams.GetConsensus().researchFamilies.find(settlement.family);
                 if (family == chainparams.GetConsensus().researchFamilies.end()) {
@@ -2176,6 +2186,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         }
     }
 
+    std::map<std::vector<unsigned char>, CAmount> owed;
     if (!fJustCheck) {
         std::string why;
         const research::Registry registry = GetResearchRegistry(pindex->pprev);
@@ -2211,16 +2222,14 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                                            metric, family->second.margin_q16, why, &absent)) {
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement", why);
             }
+            // What the coinbase owes, summed per script over every
+            // settlement of the block: a payout counted once per settlement
+            // would let two settlements sharing a script be paid once.
             for (const auto& [script, amount] : payout.outputs) {
-                CAmount paid = 0;
-                for (const CTxOut& out : block.vtx[0]->vout) {
-                    if (out.scriptPubKey == CScript(script.begin(), script.end())) paid += out.nValue;
-                }
-                if (paid < amount) {
-                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-payout",
-                                         "the settlement is not paid by the coinbase");
-                }
+                owed[script] += amount;
             }
+            // The pool's spend record, for the next block's budget.
+            if (research_out) research_out->paid += payout.total;
             // The members that were drawn and stayed silent lose their
             // bonds (the diligence rule). The bond is matched by key in the
             // same snapshot the draw used.
@@ -2231,6 +2240,19 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                     }
                 }
             }
+        }
+    }
+
+    // Every script the block's settlements owe is paid by the coinbase, and
+    // each script's total is what has to be covered.
+    for (const auto& [script, amount] : owed) {
+        CAmount paid = 0;
+        for (const CTxOut& out : block.vtx[0]->vout) {
+            if (out.scriptPubKey == CScript(script.begin(), script.end())) paid += out.nValue;
+        }
+        if (paid < amount) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-payout",
+                                 "the settlement is not paid by the coinbase");
         }
     }
 
@@ -3039,6 +3061,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, const CChainParams& ch
         delta.slashed = std::move(outcome.slashed);
         delta.disputes = std::move(outcome.disputes);
         delta.resolutions = std::move(outcome.resolutions);
+        delta.paid = outcome.paid;
         if (!pblocktree->WriteResearchDelta(pindexNew->GetBlockHash(), delta)) {
             return AbortNode(state, "Failed to write the research registry's delta");
         }

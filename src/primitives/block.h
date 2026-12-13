@@ -35,7 +35,35 @@ struct PowV3Proof {
     uint16_t span_s{0};         //!< K-block of width r
     std::vector<int8_t> panel;  //!< r x r int8 activation panel of the ticket
 
-    SERIALIZE_METHODS(PowV3Proof, obj) { READWRITE(obj.spec_root, obj.op, obj.tile_i, obj.tile_j, obj.span_s, obj.panel); }
+    /** The panel is r x r with r at most 32. */
+    static constexpr uint64_t MAX_PANEL = 32 * 32;
+
+    SERIALIZE_METHODS(PowV3Proof, obj)
+    {
+        READWRITE(obj.spec_root, obj.op, obj.tile_i, obj.tile_j, obj.span_s);
+        // The panel's length is read and bounded before the allocation. A
+        // header is untrusted input, and a vector's own length is unbounded:
+        // a header claiming a gigabyte would be an allocation the sender
+        // chooses.
+        if constexpr (ser_action.ForRead()) {
+            uint64_t n = 0;
+            READWRITE(COMPACTSIZE(n));
+            if (n > MAX_PANEL) throw std::ios_base::failure("powv3 panel is too large");
+            obj.panel.assign(static_cast<size_t>(n), 0);
+            for (size_t i = 0; i < obj.panel.size(); ++i) {
+                uint8_t b = 0;
+                READWRITE(b);
+                obj.panel[i] = static_cast<int8_t>(b);
+            }
+        } else {
+            uint64_t n = obj.panel.size();
+            READWRITE(COMPACTSIZE(n));
+            for (const int8_t b : obj.panel) {
+                uint8_t u = static_cast<uint8_t>(b);
+                READWRITE(u);
+            }
+        }
+    }
 
     void SetNull()
     {
