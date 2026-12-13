@@ -45,7 +45,8 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
  */
 bool ConvSilu(const std::vector<int64_t>& x, size_t rows, size_t channels,
               const std::vector<int64_t>& w, size_t taps, const std::vector<int64_t>& exponents,
-              std::vector<int64_t>& y, std::string& error);
+              std::vector<int64_t>& y, std::string& error,
+              std::vector<int64_t>* pre_silu_out = nullptr);
 
 /**
  * The z-gated output norm on the device: per (token, v head), the row's RMS
@@ -53,10 +54,16 @@ bool ConvSilu(const std::vector<int64_t>& x, size_t rows, size_t channels,
  */
 bool GatedNorm(const std::vector<int64_t>& o, const std::vector<int64_t>& z,
                const std::vector<int64_t>& gain, size_t tokens, size_t heads, size_t d,
-               std::vector<int64_t>& y, std::string& error);
+               std::vector<int64_t>& y, std::string& error,
+               std::vector<int64_t>* rms_out = nullptr);
 
-/** L2-normalize every row of x (rows x d) on the device, in place. */
-bool L2NormRows(std::vector<int64_t>& x, size_t rows, size_t d, std::string& error);
+/**
+ * L2-normalize every row of x (rows x d) on the device, in place, filling
+ * `den_out` (when given) with the denominator of each row - the backward
+ * needs it.
+ */
+bool L2NormRows(std::vector<int64_t>& x, size_t rows, size_t d, std::string& error,
+                std::vector<int64_t>* den_out = nullptr);
 
 /**
  * The gates on the device: beta = sigmoid(b), and
@@ -77,6 +84,11 @@ bool LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
                const std::vector<int64_t>& ws_exponents, size_t T, size_t din, size_t dout,
                unsigned group, int64_t qmax, int64_t ws_shift, std::vector<int64_t>& dx,
                std::vector<int64_t>& dw, std::string& error);
+
+/** The row norm's gradient on the device, given the forward's rms. */
+bool NormRowsBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& x,
+                 const std::vector<int64_t>& gain, const std::vector<int64_t>& rms, size_t rows,
+                 size_t d, std::vector<int64_t>& dx, std::string& error);
 
 /** The L2 norm's input gradient on the device, per row. */
 bool L2NormBwdRows(const std::vector<int64_t>& x, const std::vector<int64_t>& den,

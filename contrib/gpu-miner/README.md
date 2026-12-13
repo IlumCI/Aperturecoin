@@ -64,7 +64,10 @@ assembled from them (with the device weight-matmul path for the
 projections) and compared with the node's
 `IntModel::LinearAttentionForward`. The generic weight-matmul backward is
 checked against the node's `LinearBwd` as well (the input's gradient and the
-weights'). Exit codes: 0 passed, 1 mismatch, 77 no GPU.
+weights'), and the whole layer's backward is assembled from all of them and
+compared raw, by name, with the node's `IntModel::LayerBackward` - the FFN
+included, so the input's gradient is compared too. Exit codes: 0 passed,
+1 mismatch, 77 no GPU.
 
 `gpu_selftest`
 --------------
@@ -156,7 +159,10 @@ assembled from them (with the device weight-matmul path for the
 projections) and compared with the node's
 `IntModel::LinearAttentionForward`. The generic weight-matmul backward is
 checked against the node's `LinearBwd` as well (the input's gradient and the
-weights'). Exit codes: 0 passed, 1 mismatch, 77 no GPU.
+weights'), and the whole layer's backward is assembled from all of them and
+compared raw, by name, with the node's `IntModel::LayerBackward` - the FFN
+included, so the input's gradient is compared too. Exit codes: 0 passed,
+1 mismatch, 77 no GPU.
 
 Measured on an RTX 3050 Laptop (sm_86), CUDA 13.5, 2026-12-03: the device's
 hash is bit-identical to the node's reference at every dimension, and the

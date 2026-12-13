@@ -189,6 +189,286 @@ bool Project(const apm::Model& model, const std::string& base, const std::vector
  * The linear-attention half of a hybrid layer assembled on the device, and
  * compared with the node's LinearAttentionForward.
  */
+/** One weight matmul's backward on the device, with the model's weights. */
+bool ProjectBwd(const apm::Model& model, const std::string& base, const std::vector<int64_t>& dy,
+                const std::vector<int64_t>& m, const std::vector<int64_t>& x, size_t T, size_t din,
+                size_t dout, std::vector<int64_t>& dx, std::vector<int64_t>& dw)
+{
+    const apm::Tensor* w = model.Get(base + ".q");
+    const apm::Tensor* sc = model.Get(base + ".s");
+    if (!w || !sc || sc->shape[0] != dout) return false;
+    std::vector<int8_t> wq(dout * din);
+    std::vector<int64_t> exps(dout);
+    for (size_t i = 0; i < wq.size(); ++i) wq[i] = w->i8()[i];
+    for (size_t i = 0; i < dout; ++i) exps[i] = sc->i64(i);
+    std::string error;
+    if (!deltanet_gpu::LinearBwd(dy, m, x, wq, exps, T, din, dout, 256, 95, 30, dx, dw, error)) {
+        std::fprintf(stderr, "device matmul backward failed: %s\n", error.c_str());
+        return false;
+    }
+    return true;
+}
+
+/** The activation scales of a row-major block: the row's max, per group. */
+std::vector<int64_t> RowScales(const std::vector<int64_t>& x, size_t rows, size_t cols)
+{
+    const size_t ng = cols / 256;
+    std::vector<int64_t> m(rows * ng, 0);
+    for (size_t t = 0; t < rows; ++t) {
+        int64_t mx = 0;
+        for (size_t i = 0; i < cols; ++i) {
+            const int64_t v = x[t * cols + i];
+            mx = std::max(mx, v < 0 ? -v : v);
+        }
+        for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
+    }
+    return m;
+}
+
+/** The quantized gradient, exactly the node's rule. */
+void Quantize(const std::vector<int64_t>& raw, size_t rows, size_t cols,
+              std::vector<int8_t>& q, std::vector<int64_t>& exps)
+{
+    exps.assign(rows, 0);
+    q.assign(rows * cols, 0);
+    for (size_t r = 0; r < rows; ++r) {
+        int64_t mx = 0;
+        for (size_t c = 0; c < cols; ++c) mx = std::max(mx, std::abs(raw[r * cols + c]));
+        int64_t e = 0;
+        if (mx > 0) {
+            e = 0;
+            while ((int64_t{1} << e) < mx) ++e;
+        }
+        exps[r] = e;
+        for (size_t c = 0; c < cols; ++c) {
+            q[r * cols + c] = static_cast<int8_t>(intmodel::RDiv(raw[r * cols + c] * 95, int64_t{1} << e));
+        }
+    }
+}
+
+/**
+ * The backward of the linear-attention half, assembled from the device
+ * kernels, against the node's own LayerBackward - raw values, by name.
+ */
+bool RunHalfBwdCase()
+{
+    std::string error;
+    auto tensors = std::make_unique<apm::Model>();
+    if (!tensors->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    auto owned = std::make_unique<apm::Model>();
+    if (!owned->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    intmodel::IntModel node;
+    if (!node.Init(std::move(owned), error)) return false;
+    const apm::Config& c = node.Config();
+    const size_t H = c.hidden_size, NK = c.linear_attention_k_heads, NV = c.linear_attention_v_heads;
+    const size_t DK = c.linear_attention_key_dim, DV = c.linear_attention_value_dim;
+    const size_t KW = c.linear_attention_conv_kernel;
+    const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+    const size_t FF = c.intermediate_size;
+    const uint32_t layer = 0;
+    const std::string p = "layers.0.";
+    const std::vector<uint32_t> ids = node.TokenizeBytes("ApertureCoin");
+    const size_t T = ids.size();
+
+    // The forward, keeping every intermediate the backward reads.
+    const std::vector<int64_t> x0 = node.Tokens(ids);
+    std::vector<int64_t> h(T * H), h_rms(T);
+    {
+        const apm::Tensor& g = *tensors->Get(p + "input_norm");
+        for (size_t t = 0; t < T; ++t) {
+            std::copy(&x0[t * H], &x0[t * H] + H, &h[t * H]);
+            intmodel::RmsNormRowFwd(&h[t * H], H, g, h_rms[t]);
+        }
+    }
+    std::vector<int64_t> qp, kp, vp, zp, bp, ap;
+    if (!Project(*tensors, p + "q_proj", h, T, H, KD, qp) ||
+        !Project(*tensors, p + "k_proj", h, T, H, KD, kp) ||
+        !Project(*tensors, p + "v_proj", h, T, H, VD, vp) ||
+        !Project(*tensors, p + "z_proj", h, T, H, VD, zp) ||
+        !Project(*tensors, p + "b_proj", h, T, H, NV, bp) ||
+        !Project(*tensors, p + "a_proj", h, T, H, NV, ap)) {
+        return false;
+    }
+    std::vector<int64_t> mixed(T * CH);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t i = 0; i < KD; ++i) {
+            mixed[t * CH + i] = qp[t * KD + i];
+            mixed[t * CH + KD + i] = kp[t * KD + i];
+        }
+        for (size_t i = 0; i < VD; ++i) mixed[t * CH + 2 * KD + i] = vp[t * VD + i];
+    }
+    std::vector<int64_t> conv_w(CH * KW), conv_e(CH);
+    for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = tensors->Get(p + "conv.q")->i8()[i];
+    for (size_t i = 0; i < CH; ++i) conv_e[i] = tensors->Get(p + "conv.s")->i64(i);
+    std::vector<int64_t> conv, conv_pre;
+    if (!deltanet_gpu::ConvSilu(mixed, T, CH, conv_w, KW, conv_e, conv, error, &conv_pre)) return false;
+    std::vector<int64_t> q(T * KD), k(T * KD), v(T * VD);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t i = 0; i < KD; ++i) {
+            q[t * KD + i] = conv[t * CH + i];
+            k[t * KD + i] = conv[t * CH + KD + i];
+        }
+        for (size_t i = 0; i < VD; ++i) v[t * VD + i] = conv[t * CH + 2 * KD + i];
+    }
+    std::vector<int64_t> q_den, k_den;
+    if (!deltanet_gpu::L2NormRows(q, T * NK, DK, error, &q_den)) return false;
+    if (!deltanet_gpu::L2NormRows(k, T * NK, DK, error, &k_den)) return false;
+    std::vector<int64_t> dt(NV), a_scale(NV), norm_gain(DV);
+    for (size_t i = 0; i < NV; ++i) {
+        dt[i] = tensors->Get(p + "dt_bias")->i64(i);
+        a_scale[i] = tensors->Get(p + "a_scale")->i64(i);
+    }
+    for (size_t i = 0; i < DV; ++i) norm_gain[i] = tensors->Get(p + "norm")->i64(i);
+    std::vector<int64_t> beta, alpha;
+    if (!deltanet_gpu::Gates(bp, ap, dt, a_scale, T, NV, beta, alpha, error)) return false;
+    std::vector<int64_t> a_arg(T * NV);
+    for (size_t i = 0; i < T * NV; ++i) a_arg[i] = ap[i] + dt[i % NV];
+    std::vector<int64_t> state(NV * DV * DK, 0), o;
+    if (!deltanet_gpu::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o, error)) return false;
+    std::vector<int64_t> on, on_rms;
+    if (!deltanet_gpu::GatedNorm(o, zp, norm_gain, T, NV, DV, on, error, &on_rms)) return false;
+    std::vector<int64_t> out;
+    if (!Project(*tensors, p + "o_proj", on, T, VD, H, out)) return false;
+
+    // The upstream gradient: fixed, so both sides see the same numbers.
+    std::vector<int64_t> dx1(T * H);
+    for (size_t i = 0; i < dx1.size(); ++i) dx1[i] = static_cast<int64_t>((i * 7919) % (2 * ONE)) - ONE;
+    std::vector<int64_t> node_dx;
+    const auto node_g = node.LayerBackward(layer, x0, dx1, T, node_dx);
+
+    // The device chain, in the layer's order.
+    // The feed-forward block's backward, so the dx1 the linear half sees is
+    // the node's: the layer's output gradient flows through the residual and
+    // through the post-norm the FFN reads.
+    std::vector<int64_t> x1(T * H), dx1_total = dx1;
+    {
+        for (size_t i = 0; i < x0.size(); ++i) x1[i] = x0[i] + out[i];
+        const apm::Tensor& post = *tensors->Get(p + "post_norm");
+        std::vector<int64_t> h2(T * H), h2_rms(T);
+        for (size_t t = 0; t < T; ++t) {
+            std::copy(&x1[t * H], &x1[t * H] + H, &h2[t * H]);
+            intmodel::RmsNormRowFwd(&h2[t * H], H, post, h2_rms[t]);
+        }
+        std::vector<int64_t> g, u;
+        if (!Project(*tensors, p + "gate_proj", h2, T, H, FF, g) ||
+            !Project(*tensors, p + "up_proj", h2, T, H, FF, u)) return false;
+        std::vector<int64_t> gu(T * FF);
+        for (size_t i = 0; i < gu.size(); ++i) gu[i] = intmodel::RDiv(intmodel::Silu(g[i]) * u[i], ONE);
+        std::vector<int64_t> dn_ffn;
+        if (!Project(*tensors, p + "down_proj", gu, T, FF, H, dn_ffn)) return false;
+        const std::vector<int64_t> m_h2 = RowScales(h2, T, H), m_gu = RowScales(gu, T, FF);
+        std::vector<int64_t> dgu, dw_down;
+        if (!ProjectBwd(*tensors, p + "down_proj", dx1, m_gu, gu, T, FF, H, dgu, dw_down)) return false;
+        std::vector<int64_t> dg(T * FF), du(T * FF);
+        for (size_t i = 0; i < dg.size(); ++i) {
+            dg[i] = intmodel::SiluBwd(intmodel::RDiv(dgu[i] * u[i], ONE), g[i]);
+            du[i] = intmodel::RDiv(dgu[i] * intmodel::Silu(g[i]), ONE);
+        }
+        std::vector<int64_t> dh2a, dw_gate, dh2b, dw_up;
+        if (!ProjectBwd(*tensors, p + "gate_proj", dg, m_h2, h2, T, H, FF, dh2a, dw_gate)) return false;
+        if (!ProjectBwd(*tensors, p + "up_proj", du, m_h2, h2, T, H, FF, dh2b, dw_up)) return false;
+        std::vector<int64_t> dh2(T * H), d_x1;
+        for (size_t i = 0; i < dh2.size(); ++i) dh2[i] = dh2a[i] + dh2b[i];
+        std::vector<int64_t> post_gain(H);
+        for (size_t i = 0; i < H; ++i) post_gain[i] = post.i64(i);
+        if (!deltanet_gpu::NormRowsBwd(dh2, x1, post_gain, h2_rms, T, H, d_x1, error)) return false;
+        for (size_t i = 0; i < dx1_total.size(); ++i) dx1_total[i] += d_x1[i];
+        for (const auto& [name, dw] : {std::pair<const char*, const std::vector<int64_t>*>{"gate_proj", &dw_gate},
+                                       {"up_proj", &dw_up}, {"down_proj", &dw_down}}) {
+            const auto it = node_g.find(p + name);
+            if (it == node_g.end()) return false;
+            if (!Check((p + name).c_str(), *dw, it->second)) return false;
+        }
+    }
+
+    std::vector<int64_t> d_on, dw_o;
+    {
+        const std::vector<int64_t> m_on = RowScales(on, T, VD);
+        if (!ProjectBwd(*tensors, p + "o_proj", dx1_total, m_on, on, T, VD, H, d_on, dw_o)) return false;
+    }
+    std::vector<int64_t> d_rule, dz;
+    if (!deltanet_gpu::GatedNormBwd(d_on, o, zp, norm_gain, on_rms, T, NV, DV, d_rule, dz, error)) return false;
+    std::vector<int64_t> dq, dk, dv, dalpha, dbeta, d_state0;
+    {
+        const std::vector<int64_t> dstate(NV * DV * DK, 0);
+        // The sequence starts from the zero state, not from the state the
+        // forward ended with.
+        const std::vector<int64_t> state0(NV * DV * DK, 0);
+        if (!deltanet_gpu::DeltaRuleBwd(q, k, v, alpha, beta, d_rule, dstate, T, NK, NV, DK, DV,
+                                       state0, dq, dk, dv, dalpha, dbeta, d_state0, error)) return false;
+    }
+    std::vector<int64_t> da, db;
+    if (!deltanet_gpu::GatesBwd(dalpha, dbeta, alpha, beta, a_arg, a_scale, T, NV, da, db, error)) return false;
+    std::vector<int64_t> dconv_q, dconv_k;
+    // The norm's inputs are the conv's blocks, not the whole conv row.
+    std::vector<int64_t> conv_q(T * NK * DK), conv_k(T * NK * DK);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t kh = 0; kh < NK; ++kh) {
+            for (size_t d = 0; d < DK; ++d) {
+                conv_q[(t * NK + kh) * DK + d] = conv[t * CH + kh * DK + d];
+                conv_k[(t * NK + kh) * DK + d] = conv[t * CH + KD + kh * DK + d];
+            }
+        }
+    }
+    if (!deltanet_gpu::L2NormBwdRows(conv_q, q_den, dq, T * NK, DK, dconv_q, error)) return false;
+    if (!deltanet_gpu::L2NormBwdRows(conv_k, k_den, dk, T * NK, DK, dconv_k, error)) return false;
+    std::vector<int64_t> dconv(T * CH, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t kh = 0; kh < NK; ++kh) {
+            for (size_t d = 0; d < DK; ++d) {
+                dconv[t * CH + kh * DK + d] = dconv_q[(t * NK + kh) * DK + d];
+                dconv[t * CH + KD + kh * DK + d] = dconv_k[(t * NK + kh) * DK + d];
+            }
+        }
+        for (size_t d = 0; d < VD; ++d) dconv[t * CH + 2 * KD + d] = dv[t * VD + d];
+    }
+    std::vector<int64_t> dmixed;
+    if (!deltanet_gpu::ConvSiluBwd(conv_w, conv_e, conv_pre, dconv, T, CH, KW, dmixed, error)) return false;
+
+    const std::vector<int64_t> mh = RowScales(h, T, H);
+    struct Piece { const char* name; size_t dout; std::vector<int64_t> dy; };
+    std::vector<int64_t> dqp(T * KD), dkp(T * KD), dvp(T * VD);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t i = 0; i < KD; ++i) {
+            dqp[t * KD + i] = dmixed[t * CH + i];
+            dkp[t * KD + i] = dmixed[t * CH + KD + i];
+        }
+        for (size_t i = 0; i < VD; ++i) dvp[t * VD + i] = dmixed[t * CH + 2 * KD + i];
+    }
+    const Piece pieces[6] = {{"q_proj", KD, dqp}, {"k_proj", KD, dkp}, {"v_proj", VD, dvp},
+                             {"z_proj", VD, dz}, {"b_proj", NV, db}, {"a_proj", NV, da}};
+    for (const Piece& pc : pieces) {
+        std::vector<int64_t> dhin, dw;
+        if (!ProjectBwd(*tensors, p + pc.name, pc.dy, mh, h, T, H, pc.dout, dhin, dw)) return false;
+        const auto it = node_g.find(std::string(p) + pc.name);
+        if (it == node_g.end()) return false;
+        if (!Check((std::string(p) + pc.name).c_str(), dw, it->second)) return false;
+    }
+    {
+        const auto it = node_g.find(p + "o_proj");
+        if (it == node_g.end()) return false;
+        if (!Check((p + "o_proj").c_str(), dw_o, it->second)) return false;
+    }
+    // The input norm, and the whole layer's input gradient against the node's.
+    {
+        std::vector<int64_t> dh(T * H, 0);
+        for (const Piece& pc : pieces) {
+            std::vector<int64_t> dhin, dw;
+            if (!ProjectBwd(*tensors, p + pc.name, pc.dy, mh, h, T, H, pc.dout, dhin, dw)) return false;
+            for (size_t i = 0; i < dh.size(); ++i) dh[i] += dhin[i];
+        }
+        const apm::Tensor& in_gain_t = *tensors->Get(p + "input_norm");
+        std::vector<int64_t> in_gain(H);
+        for (size_t i = 0; i < H; ++i) in_gain[i] = in_gain_t.i64(i);
+        std::vector<int64_t> d_in;
+        if (!deltanet_gpu::NormRowsBwd(dh, x0, in_gain, h_rms, T, H, d_in, error)) return false;
+        std::vector<int64_t> dx(T * H);
+        for (size_t i = 0; i < dx.size(); ++i) dx[i] = dx1_total[i] + d_in[i];
+        if (!Check("layer dx", dx, node_dx)) return false;
+    }
+    return true;
+}
+
 bool RunLinearBwdCase()
 {
     // The hybrid fixture's first op: the weights and their exponents come
@@ -247,6 +527,7 @@ bool RunHalfCase()
     const size_t DK = c.linear_attention_key_dim, DV = c.linear_attention_value_dim;
     const size_t KW = c.linear_attention_conv_kernel;
     const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+    const size_t FF = c.intermediate_size;
     const uint32_t layer = 0;
     const std::string p = "layers.0.";
     const std::vector<uint32_t> ids = node.TokenizeBytes("ApertureCoin");
@@ -558,6 +839,7 @@ int main()
     if (!RunGatedNormBwdCase(3, 2, 8)) return 1;
     if (!RunGatedNormBwdCase(2, 3, 16)) return 1;
     if (!RunLinearBwdCase()) return 1;
+    if (!RunHalfBwdCase()) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;

@@ -160,6 +160,19 @@ public:
                               std::vector<int64_t>& dw) const;
 
     /**
+     * One layer's backward for the cross-hardware check: from the layer's
+     * input and the gradient of its output, the raw gradients of its matrices
+     * by name (the same values Backprop quantizes), and the gradient of the
+     * input in `dx`.
+     *
+     * The layer's forward cache is rebuilt from `x`, so the check compares the
+     * device against exactly the code the round runs.
+     */
+    std::map<std::string, std::vector<int64_t>> LayerBackward(uint32_t l, const std::vector<int64_t>& x,
+                                                             const std::vector<int64_t>& dx_in, size_t T,
+                                                             std::vector<int64_t>& dx) const;
+
+    /**
      * The decoder head's logits for the last token, one per vocabulary entry
      * (Q16). The v1 decoder profile only (doc/protocol-model-v3.md).
      */

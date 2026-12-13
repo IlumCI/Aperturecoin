@@ -1796,6 +1796,31 @@ void IntModel::WeightMatmulBackward(uint16_t op, const Mat& dy, const Mat& m, co
     LinearBwd(dy, m, x, m_ops[op], *m_scales[op], T, din, dout, dx, dw);
 }
 
+std::map<std::string, std::vector<int64_t>> IntModel::LayerBackward(uint32_t l, const Mat& x,
+                                                                   const Mat& dx_in, size_t T,
+                                                                   Mat& dx) const
+{
+    BackwardCtx ctx;
+    ctx.model = m_model.get();
+    ctx.ops = &m_ops;
+    ctx.scales = &m_scales;
+    ctx.isq = m_isq;
+    ctx.products = m_products;
+    if (m_head) {
+        ctx.head_op = &m_head->op;
+        ctx.head_scale = m_head->scale;
+    }
+    LayerCache cache;
+    Mat xf = x;
+    LayerFwd(ctx, l, xf, T, cache);
+    std::vector<RawGrad> raw;
+    dx = dx_in;
+    LayerBwd(ctx, l, dx, T, cache, raw);
+    std::map<std::string, std::vector<int64_t>> out;
+    for (const RawGrad& r : raw) out[r.name] = r.v;
+    return out;
+}
+
 bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
                               std::string& error) const
 {
