@@ -1,0 +1,69 @@
+// Copyright (c) 2026 The ApertureCoin developers
+// Distributed under the MIT software License, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef APERTURE_DELTANET_GPU_COMMON_H
+#define APERTURE_DELTANET_GPU_COMMON_H
+
+// The integer primitives the Gated DeltaNet kernel and its host check share.
+//
+// They are the node's, copied exactly (src/model/intmodel.cpp: FloorDiv, RDiv,
+// ISqrt, AttentionScale): the profile requires the device and the node to
+// agree bit for bit, so the device runs the same arithmetic, not an
+// approximation of it. The check also compares against the node's pinned
+// golden values, which is what ties this copy to consensus.
+
+#include <cstdint>
+
+#ifdef __CUDACC__
+#define DELTANET_HD __host__ __device__
+#else
+#define DELTANET_HD
+#endif
+
+namespace deltanet_gpu {
+
+constexpr int64_t ONE = int64_t{1} << 16;
+
+DELTANET_HD inline int64_t FloorDiv(int64_t a, int64_t b)
+{
+    int64_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) --q;
+    return q;
+}
+
+DELTANET_HD inline int64_t RDiv(int64_t a, int64_t b) { return FloorDiv(2 * a + b, 2 * b); }
+
+/** The floor square root, by the digit-by-digit method (no floating point). */
+DELTANET_HD inline int64_t ISqrt(int64_t n)
+{
+    if (n <= 0) return 0;
+    uint64_t x = static_cast<uint64_t>(n);
+    uint64_t r = 0;
+    uint64_t bit = uint64_t{1} << 62;
+    while (bit > x) bit >>= 2;
+    while (bit != 0) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return static_cast<int64_t>(r);
+}
+
+/** The integer 1/sqrt(d) in Q16, as the profile computes it. */
+DELTANET_HD inline int64_t AttentionScale(int64_t d)
+{
+    if (d <= 0) return 0;
+    const int64_t r = ISqrt((ONE * ONE) / d);
+    const int64_t twice = 2 * r + 1;
+    if (d * twice * twice <= 4 * ONE * ONE) return r + 1;
+    return r;
+}
+
+} // namespace deltanet_gpu
+
+#endif // APERTURE_DELTANET_GPU_COMMON_H

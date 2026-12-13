@@ -44,6 +44,16 @@ compat macros (`__builtin_amdgcn_sdot4`, 32-wide shuffles).
 Then run `aperture-sv2-miner -kernel=cuda ...`. With r = 32 it uses the
 tensor-core path, otherwise the portable path.
 
+`deltanet_gpu_check`
+--------------------
+
+The Gated DeltaNet recurrence (`src/deltanet_gpu.cu`) against the node's
+reference `deltanet::DeltaRule` (`src/model/deltanet.cpp`), byte for byte, on
+the node's pinned golden values and on three random shapes with the state
+carried in. One thread owns one v column of the state and runs the token loop
+for it, so there is no cross-thread reduction and the result is exact by
+construction. Exit codes: 0 passed, 1 mismatch, 77 no GPU.
+
 `gpu_selftest`
 --------------
 

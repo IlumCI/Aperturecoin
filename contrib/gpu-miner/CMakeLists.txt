@@ -122,3 +122,25 @@ target_link_libraries(aperture_gpu_forward_check aperture_gpu_forward)
 if(NOT APERTURE_GPU_HIP)
   target_link_libraries(aperture_gpu_forward_check CUDA::cudart)
 endif()
+
+# The Gated DeltaNet recurrence on the device, checked against the node's
+# reference (src/model/deltanet.cpp) - the function consensus runs.
+add_library(aperture_gpu_deltanet STATIC
+  src/deltanet_gpu.cu
+  ${APERTURE_SRC}/src/model/deltanet.cpp
+  ${APERTURE_SRC}/src/model/intmodel.cpp
+  ${APERTURE_SRC}/src/model/apm.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_ticket.cpp
+  ${APERTURE_SRC}/src/crypto/matmulpow_ticket_kernel.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_get.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_read.cpp
+  ${APERTURE_SRC}/src/univalue/lib/univalue_write.cpp
+)
+target_include_directories(aperture_gpu_deltanet PUBLIC src ${APERTURE_SRC}/src ${APERTURE_SRC}/src/univalue/include)
+target_link_libraries(aperture_gpu_deltanet PUBLIC aperture_blake3)
+if(NOT APERTURE_GPU_HIP)
+  target_link_libraries(aperture_gpu_deltanet PUBLIC CUDA::cudart)
+endif()
+add_executable(deltanet_gpu_check src/deltanet_gpu_check.cpp)
+target_link_libraries(deltanet_gpu_check PRIVATE aperture_gpu_deltanet)
