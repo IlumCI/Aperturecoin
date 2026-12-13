@@ -21,6 +21,7 @@
 
 #include <memory>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -781,6 +782,32 @@ bool RunGatedNormCase(size_t tokens, size_t heads, size_t d)
     return Check("gated norm", dev, host);
 }
 
+/** A Felixitas-shaped recurrence, timed end to end (copies included). */
+void Benchmark()
+{
+    const size_t T = 128, NK = 8, NV = 32, DK = 128, DV = 128;
+    Xorshift rng;
+    std::vector<int64_t> q(T * NK * DK), k(T * NK * DK), v(T * NV * DV), alpha(T * NV), beta(T * NV),
+        state(NV * DV * DK, 0), o(T * NV * DV, 0);
+    for (auto& e : q) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : k) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : v) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : alpha) e = ONE - rng.Next(ONE / 4);
+    for (auto& e : beta) e = rng.Next(ONE);
+    std::string error;
+    // Warm-up, then time.
+    deltanet_gpu::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o, error);
+    const int iters = 5;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) {
+        deltanet_gpu::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o, error);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    std::printf("delta rule: %zu tokens, %zu heads, %zu x %zu state: %.2f ms (%.0f tokens/s)\n",
+                T, NV, DV, DK, ms, T / (ms / 1000.0));
+}
+
 } // namespace
 
 int main()
@@ -816,6 +843,9 @@ int main()
     if (!RunCase(5, 2, 4, 8, 8, false)) return 1;
     if (!RunCase(3, 1, 3, 16, 16, true)) return 1;
     if (!RunCase(7, 4, 8, 4, 4, true)) return 1;
+    // The register-resident recurrence's template instantiations.
+    if (!RunCase(4, 2, 4, 64, 64, true)) return 1;
+    if (!RunCase(2, 1, 2, 128, 128, false)) return 1;
 
     if (!RunBwdCase(2, 1, 2, 4, 4, true)) return 1;
     if (!RunBwdCase(5, 2, 4, 8, 8, false)) return 1;
@@ -840,6 +870,8 @@ int main()
     if (!RunGatedNormBwdCase(2, 3, 16)) return 1;
     if (!RunLinearBwdCase()) return 1;
     if (!RunHalfBwdCase()) return 1;
+
+    Benchmark();
 
     std::printf("deltanet GPU: ok\n");
     return 0;

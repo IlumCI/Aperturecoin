@@ -272,6 +272,54 @@ __global__ void gated_norm_kernel(const int64_t* o, const int64_t* z, const int6
 }
 
 /**
+ * The recurrence with the state in registers: dk is a compile-time constant,
+ * so each thread's column is an array the compiler keeps in registers (or
+ * spills to local memory when dk is large), not a global buffer re-read every
+ * token. Same arithmetic, same order, so the result is identical by
+ * construction.
+ */
+template <int DK>
+__global__ void delta_rule_kernel_reg(const int64_t* q, const int64_t* k, const int64_t* v,
+                                     const int64_t* alpha, const int64_t* beta,
+                                     int64_t* state, int64_t* o,
+                                     int tokens, int k_heads, int v_heads, int dv)
+{
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    if (j >= dv) return;
+    const int repeat = v_heads / k_heads;
+    const int kh = h / repeat;
+    const int64_t scale = AttentionScale(DK);
+    int64_t* const Sg = state + (static_cast<size_t>(h) * dv + j) * DK;
+    int64_t S[DK];
+    for (int i = 0; i < DK; ++i) S[i] = Sg[i];
+    // The token's k and q rows are the same for every thread of the block, so
+    // they are staged once in shared memory instead of read from global three
+    // times each per thread.
+    __shared__ int64_t sh_k[DK], sh_q[DK];
+    for (int t = 0; t < tokens; ++t) {
+        if (j < DK) {
+            sh_k[j] = k[(t * k_heads + kh) * DK + j];
+            sh_q[j] = q[(t * k_heads + kh) * DK + j];
+        }
+        __syncthreads();
+        const int64_t a = alpha[t * v_heads + h];
+        for (int i = 0; i < DK; ++i) S[i] = RDiv(S[i] * a, ONE);
+        int64_t acc = 0;
+        for (int i = 0; i < DK; ++i) acc += S[i] * sh_k[i];
+        const int64_t kv = RDiv(acc, ONE);
+        const int64_t b = beta[t * v_heads + h];
+        const int64_t delta = RDiv((v[(t * v_heads + h) * dv + j] - kv) * b, ONE);
+        for (int i = 0; i < DK; ++i) S[i] += RDiv(delta * sh_k[i], ONE);
+        int64_t acc2 = 0;
+        for (int i = 0; i < DK; ++i) acc2 += S[i] * sh_q[i];
+        o[(t * v_heads + h) * dv + j] = RDiv(RDiv(acc2, ONE) * scale, ONE);
+        __syncthreads();
+    }
+    for (int i = 0; i < DK; ++i) Sg[i] = S[i];
+}
+
+/**
  * L2-normalize every row of x, one thread per row.
  *
  * The row is a sequential sum and a sequential division, exactly the
@@ -559,10 +607,28 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
         ok = false;
     }
     if (ok) {
-        delta_rule_kernel<<<static_cast<unsigned int>(v_heads), static_cast<unsigned int>(dv)>>>(
-            d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
-            static_cast<int>(tokens), static_cast<int>(k_heads), static_cast<int>(v_heads),
-            static_cast<int>(dk), static_cast<int>(dv));
+        const unsigned int blocks = static_cast<unsigned int>(v_heads);
+        const unsigned int threads = static_cast<unsigned int>(dv);
+        switch (dk) {
+        case 32:
+            delta_rule_kernel_reg<32><<<blocks, threads>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(tokens), static_cast<int>(k_heads), static_cast<int>(v_heads), static_cast<int>(dv));
+            break;
+        case 64:
+            delta_rule_kernel_reg<64><<<blocks, threads>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(tokens), static_cast<int>(k_heads), static_cast<int>(v_heads), static_cast<int>(dv));
+            break;
+        case 128:
+            delta_rule_kernel_reg<128><<<blocks, threads>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(tokens), static_cast<int>(k_heads), static_cast<int>(v_heads), static_cast<int>(dv));
+            break;
+        default:
+            delta_rule_kernel<<<blocks, threads>>>(
+                d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(tokens), static_cast<int>(k_heads), static_cast<int>(v_heads),
+                static_cast<int>(dk), static_cast<int>(dv));
+            break;
+        }
         const gpuError_t err = gpuDeviceSynchronize();
         if (err != gpuSuccess) {
             error = std::string("the kernel failed: ") + gpuGetErrorString(err);
