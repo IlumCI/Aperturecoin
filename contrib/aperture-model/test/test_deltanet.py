@@ -261,6 +261,57 @@ class DeltaRuleTest(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(got - want * ONE)) / ONE, 0.05)
 
 
+class ComponentBackwardTest(unittest.TestCase):
+    """The layer's new backward pieces against an integer finite difference.
+
+    The forward is integer-valued, so the difference is taken on it directly
+    with an integer step: that is the function the backward differentiates,
+    and it avoids the truncation bias a float perturbation would have. The
+    rounding of the forward is not differentiable, so the agreement is a
+    tolerance, not an equality.
+    """
+
+    def test_l2norm_bwd(self):
+        rng = np.random.default_rng(9)
+        x = rng.integers(-3 * ONE, 3 * ONE, size=(4,)).astype(np.int64)
+        dy = rng.integers(-ONE, ONE, size=(4,)).astype(np.int64)
+        den = int(np.sqrt(np.sum((x / ONE) ** 2)) * ONE)
+        got = D.l2norm_bwd(x, den, dy)
+        delta = 512
+        for i in range(4):
+            xp = x.copy(); xp[i] += delta
+            xm = x.copy(); xm[i] -= delta
+            fd = (np.sum(D.l2norm(xp) * dy) - np.sum(D.l2norm(xm) * dy)) // (2 * delta)
+            self.assertLessEqual(abs(int(got[i]) - int(fd)), 64)
+
+    def test_conv1d_causal_bwd(self):
+        rng = np.random.default_rng(13)
+        T, C, K = 6, 3, 4
+        x = rng.integers(-ONE, ONE, size=(T, C)).astype(np.int64)
+        w = rng.integers(-ONE, ONE, size=(K, C)).astype(np.int64)
+        exps = np.array([-1, 0, 1], dtype=np.int64)
+        dy = rng.integers(-ONE, ONE, size=(T, C)).astype(np.int64)
+
+        def fwd(xx):
+            acc = np.zeros((T, C), dtype=np.int64)
+            for j in range(K):
+                acc[j:] += w[j] * xx[:T - j]
+            out = np.zeros((T, C), dtype=np.int64)
+            for ch in range(C):
+                e = int(exps[ch])
+                out[:, ch] = (acc[:, ch] << e) if e >= 0 else I.rdiv(acc[:, ch], np.int64(1) << -e)
+            return out
+
+        got = D.conv1d_causal_bwd(x, w, dy, exps)
+        delta = 512
+        for t in range(T):
+            for ch in range(C):
+                xp = x.copy(); xp[t, ch] += delta
+                xm = x.copy(); xm[t, ch] -= delta
+                fd = (np.sum(fwd(xp) * dy) - np.sum(fwd(xm) * dy)) // (2 * delta)
+                self.assertLessEqual(abs(int(got[t, ch]) - int(fd)), 64)
+
+
 class GoldenTest(unittest.TestCase):
     """The exact values both implementations must reproduce.
 

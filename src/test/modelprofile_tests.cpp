@@ -1358,6 +1358,47 @@ BOOST_AUTO_TEST_CASE(powv3_the_hybrid_layer_forward)
     }
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_hybrid_backward)
+{
+    // The backward through a hybrid stack: the linear-attention layer's own
+    // reverse pass, then the attention layer's. The quantized gradients are
+    // pinned by the same hashes as the Python twin's
+    // (test_powv3.py, HybridBackwardTest), so the two backwards agree.
+    const std::vector<unsigned char> image = intmodel::BuildTinyHybridModel(1);
+    auto apm_model = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(apm_model->Load(image, error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(apm_model), error));
+    const std::vector<uint32_t> ids = model.TokenizeBytes("ApertureCoin");
+    std::vector<uint32_t> targets(ids.begin() + 1, ids.end());
+    targets.push_back(0);
+    std::vector<intmodel::IntModel::Gradient> grads;
+    BOOST_REQUIRE_MESSAGE(model.Backprop(ids, targets, grads, error), error);
+
+    const auto hash_grad = [&](const std::string& name) -> std::string {
+        for (const auto& g : grads) {
+            if (g.name != name) continue;
+            std::vector<unsigned char> buf(g.name.begin(), g.name.end());
+            const auto push64 = [&](int64_t v) {
+                for (int b = 0; b < 8; ++b) buf.push_back(static_cast<unsigned char>((static_cast<uint64_t>(v) >> (8 * b)) & 0xff));
+            };
+            push64(g.rows);
+            push64(g.cols);
+            for (const int64_t e : g.exps) push64(e);
+            for (const int8_t q : g.q) buf.push_back(static_cast<unsigned char>(q));
+            return apm::Blake3Hex(buf.data(), buf.size());
+        }
+        return std::string();
+    };
+    BOOST_CHECK_EQUAL(hash_grad("layers.0.q_proj"), "847af732162856f6ef20147ff1e3ffb40002821519f5a7d457a5d814901a5346");
+    BOOST_CHECK_EQUAL(hash_grad("layers.0.o_proj"), "2a16493be765ad4c0ef43b4738e800ec828b7f4e2295b9ebecab3c51dcb59190");
+    BOOST_CHECK_EQUAL(hash_grad("layers.0.b_proj"), "cae8aa43fb8962865806035fb10b509c070e3c9253f4c25897cf3ec4604486dc");
+    BOOST_CHECK_EQUAL(hash_grad("layers.0.down_proj"), "ea00a805ca9c5f6b266d67650802d59a9df378a646788e89836a34b7cd580c8a");
+    BOOST_CHECK_EQUAL(hash_grad("layers.1.q_proj"), "1641394915384e878dcf7398fc8760a1977c49c3068cb34d7fcf4f729b003cfd");
+    BOOST_CHECK_EQUAL(hash_grad("lm_head"), "f95a1f214c5b3b441955c3159e4cad3b8c12cbb91647acf7bde065d2d125a37b");
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed

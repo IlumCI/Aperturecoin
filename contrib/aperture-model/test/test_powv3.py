@@ -362,6 +362,34 @@ class HybridLayerTest(unittest.TestCase):
         self.assertEqual(apm.blake3_hex(np.asarray(logits, dtype=np.int64).tobytes()),
                          "a84e1a950a50e05d666219af79947ed41ad322ae66d83b12f46f3dd0a1f1dcb6")
 
+    def test_the_backward_is_pinned(self):
+        # The hybrid backward, quantized the way the node quantizes it, and
+        # hashed with the node's scheme (name, rows, cols, exponents, int8
+        # values). The C++ twin pins the same hashes.
+        ids = [ord(ch) for ch in "ApertureCoin"] + [self.model.c["eos_token_id"]]
+        grads = self.model.backward(ids, ids[1:] + [0])
+
+        def gh(name):
+            q, e = grads[name]
+            q = np.asarray(q, dtype=np.int8)
+            rows, cols = q.shape
+            buf = (name.encode() + np.array([rows, cols], dtype="<i8").tobytes()
+                   + np.asarray(e, dtype="<i8").tobytes() + q.tobytes())
+            return apm.blake3_hex(buf)
+
+        self.assertEqual(gh("layers.0.q_proj"),
+                         "847af732162856f6ef20147ff1e3ffb40002821519f5a7d457a5d814901a5346")
+        self.assertEqual(gh("layers.0.o_proj"),
+                         "2a16493be765ad4c0ef43b4738e800ec828b7f4e2295b9ebecab3c51dcb59190")
+        self.assertEqual(gh("layers.0.b_proj"),
+                         "cae8aa43fb8962865806035fb10b509c070e3c9253f4c25897cf3ec4604486dc")
+        self.assertEqual(gh("layers.0.down_proj"),
+                         "ea00a805ca9c5f6b266d67650802d59a9df378a646788e89836a34b7cd580c8a")
+        self.assertEqual(gh("layers.1.q_proj"),
+                         "1641394915384e878dcf7398fc8760a1977c49c3068cb34d7fcf4f729b003cfd")
+        self.assertEqual(gh("lm_head"),
+                         "f95a1f214c5b3b441955c3159e4cad3b8c12cbb91647acf7bde065d2d125a37b")
+
     def test_the_training_forward(self):
         # The training forward covers every op of the model, linear-attention
         # layers included: the layer's seven projections and the feed-forward

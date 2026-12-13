@@ -375,3 +375,10 @@ def softmax_rows(s, mask=None):
         e = np.where(mask, e, 0)
     tot = np.sum(e, axis=-1, keepdims=True)
     return rdiv(e * ONE, tot)
+
+
+def sigmoid_bwd(dy, s):
+    """The gradient through sigmoid, given its output s: dy * s * (1 - s)."""
+    dy = np.asarray(dy, dtype=I64)
+    s = np.asarray(s, dtype=I64)
+    return rdiv(dy * rdiv(s * (ONE - s), ONE), ONE)

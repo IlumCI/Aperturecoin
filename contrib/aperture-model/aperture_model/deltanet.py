@@ -231,3 +231,47 @@ def delta_rule_bwd(q, k, v, alpha, beta, do, dstate, state=None):
             dS[h] = I.rdiv(dB * alpha[t, h], I.ONE)
             dalpha[t, h] += np.sum(I.rdiv(dB * Aprev, I.ONE))
     return dq, dk, dv, dalpha, dbeta, dS
+
+
+def l2norm_bwd(x, den, dy):
+    """The gradient of l2norm's input, given the input, its denominator and dL/dy.
+
+    y = x / ||x||, so dy pulls back as (dy - y (y . dy)) / ||x||. A zero row has
+    no direction, and its gradient is zero.
+    """
+    x = np.asarray(x, dtype=I64)
+    dy = np.asarray(dy, dtype=I64)
+    y = l2norm(x)
+    rdot = I.rdiv(np.sum(y * dy, axis=-1, keepdims=True), I.ONE)
+    t = I.rdiv(y * rdot, I.ONE)
+    # The denominators are one per row; a single one covers the whole block.
+    den = np.asarray(den, dtype=I64).reshape(-1)
+    lead = np.shape(y)[:-1]
+    if den.size == 1:
+        den = np.full(lead, den[0])
+    den = den.reshape(lead + (1,))
+    safe = np.where(den == 0, 1, den)
+    return np.where(den == 0, 0, I.rdiv((dy - t) * I.ONE, safe))
+
+
+def conv1d_causal_bwd(x, w, dy, exponents):
+    """The gradient of conv1d_causal's input, with the weight's exponents.
+
+    The correlation with the int8 counts, then the forward's exponent applied
+    the same way it was: the exponent's adjoint and the weight's own scale
+    cancel in the Q16 gradient convention (the same cancellation as the
+    matmul backward's `ws` and `m`), and the integer finite difference in
+    test_deltanet.py is what pins it.
+    """
+    x = np.asarray(x, dtype=I64)
+    w = np.asarray(w, dtype=I64)
+    dy = np.asarray(dy, dtype=I64)
+    K, C = w.shape
+    T = x.shape[0]
+    dx = np.zeros((T, C), dtype=I64)
+    for j in range(K):
+        dx[:T - j] += w[j] * dy[j:]
+    for ch in range(C):
+        e = int(exponents[ch])
+        dx[:, ch] = (dx[:, ch] << e) if e >= 0 else (dx[:, ch] >> -e)
+    return dx

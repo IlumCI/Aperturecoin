@@ -38,11 +38,32 @@ PROJ = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_pr
 
 
 def _matrix_names(model):
-    """The names of the matrices a round trains, in the profile's order."""
+    """The names of the matrices a round trains, in the profile's order.
+
+    The node's order (IntModel::Init): each layer's attention half - four
+    matmuls for a softmax layer, seven for a linear-attention one - then the
+    feed-forward block, and the decoder head last.
+    """
     names = []
+    E = model.c.get("num_experts", 0)
     for l in range(model.c["num_hidden_layers"]):
-        for p in PROJ:
-            names.append("layers.%u.%s" % (l, p))
+        if model.is_linear_layer(l):
+            names.extend("layers.%u.%s" % (l, p) for p in
+                         ("q_proj", "k_proj", "v_proj", "z_proj", "b_proj", "a_proj", "o_proj"))
+        else:
+            names.extend("layers.%u.%s" % (l, p) for p in ("q_proj", "k_proj", "v_proj", "o_proj"))
+        if E > 1:
+            names.append("layers.%u.router" % l)
+            for e in range(E):
+                names.extend("layers.%u.experts.%u.%s" % (l, e, p) for p in
+                             ("gate_proj", "up_proj", "down_proj"))
+            if model.c.get("shared_expert_intermediate_size", 0) > 0:
+                if model.c.get("shared_expert_gate", 0):
+                    names.append("layers.%u.shared_gate" % l)
+                names.extend("layers.%u.shared_expert.%s" % (l, p) for p in
+                             ("gate_proj", "up_proj", "down_proj"))
+        else:
+            names.extend("layers.%u.%s" % (l, p) for p in ("gate_proj", "up_proj", "down_proj"))
     names.append("lm_head")
     return names
 

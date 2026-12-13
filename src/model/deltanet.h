@@ -38,6 +38,16 @@ int64_t Softplus(int64_t x);
 int64_t L2Norm(std::vector<int64_t>& x);
 
 /**
+ * The gradient of L2Norm's input, given the input, its denominator and
+ * dL/dy.
+ *
+ * y = x / ||x||, so dy pulls back as (dy - y (y . dy)) / ||x||. A zero row
+ * has no direction, and its gradient is zero.
+ */
+void L2NormBwd(const std::vector<int64_t>& x, int64_t den, const std::vector<int64_t>& dy,
+               std::vector<int64_t>& dx);
+
+/**
  * Causal depthwise conv.
  *
  * x is rows x channels and w is taps x channels, both Q16, tap 0 being the
@@ -83,6 +93,19 @@ void DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k, 
                   std::vector<int64_t>& d_q, std::vector<int64_t>& d_k, std::vector<int64_t>& d_v,
                   std::vector<int64_t>& d_alpha, std::vector<int64_t>& d_beta,
                   std::vector<int64_t>& d_state0);
+
+/**
+ * The gradient of Conv1dCausal's input, with the weight's exponents.
+ *
+ * The correlation with the int8 counts, then the forward's exponent applied
+ * the same way it was: the exponent's adjoint and the weight's own scale
+ * cancel in the Q16 gradient convention (the same cancellation as the matmul
+ * backward's `ws` and `m`).
+ */
+std::vector<int64_t> Conv1dCausalBwd(const std::vector<int64_t>& x, size_t rows, size_t channels,
+                                    const std::vector<int64_t>& w, size_t taps,
+                                    const std::vector<int64_t>& dy,
+                                    const std::vector<int64_t>& exponents);
 
 } // namespace deltanet
 

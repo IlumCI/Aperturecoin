@@ -105,6 +105,7 @@ struct LinearCache {
     std::vector<int64_t> o;             //!< the delta rule's output: T x NV*DV
     std::vector<int64_t> on_rms;        //!< the output norm's rms: T * NV
     std::vector<int64_t> q_den, k_den;  //!< the L2 denominators: T * NK
+    std::vector<int64_t> y;             //!< the gated norm's output: T x VD
     std::vector<int8_t> qp_q, kp_q, vp_q, zp_q, bp_q, ap_q, o_q;
     std::vector<int64_t> qp_m, kp_m, vp_m, zp_m, bp_m, ap_m, o_m;
 };
@@ -223,6 +224,7 @@ void DeltaNetCore(const apm::Model& model, const std::string& p, size_t T,
             }
         }
     }
+    if (cache) cache->y = out;
 }
 
 } // namespace
@@ -1510,13 +1512,13 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
             }
         }
         Mat dh_router, d_router_w;
-        LinearBwd(dlogits, c.router_m, c.h2, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], T, H, E,
+        LinearBwd(dlogits, c.router_m, c.h2, (*ctx.ops)[ffn0], *(*ctx.scales)[ffn0], T, H, E,
                   dh_router, d_router_w);
         raw.push_back(RawGrad{p + "router", E, static_cast<uint32_t>(H), d_router_w});
         for (size_t i = 0; i < T * H; ++i) dh2[i] = dshared[i] + dh_router[i];
     } else {
     Mat dgu, ddown;
-    LinearBwd(dx, c.dn_m, c.gu, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], T, FF, H, dgu, ddown);
+    LinearBwd(dx, c.dn_m, c.gu, (*ctx.ops)[ffn0 + 2], *(*ctx.scales)[ffn0 + 2], T, FF, H, dgu, ddown);
     raw.push_back(RawGrad{p + "down_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(FF), ddown});
     // gu = silu(g) * u
     Mat dg(T * FF), du(T * FF);
@@ -1525,8 +1527,8 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
         du[i] = RDiv(dgu[i] * Silu(c.g[i]), ONE);
     }
     Mat dh2a, dh2b, dgate, dup;
-    LinearBwd(dg, c.g_m, c.h2, (*ctx.ops)[op0 + 4], *(*ctx.scales)[op0 + 4], T, H, FF, dh2a, dgate);
-    LinearBwd(du, c.u_m, c.h2, (*ctx.ops)[op0 + 5], *(*ctx.scales)[op0 + 5], T, H, FF, dh2b, dup);
+    LinearBwd(dg, c.g_m, c.h2, (*ctx.ops)[ffn0 + 0], *(*ctx.scales)[ffn0 + 0], T, H, FF, dh2a, dgate);
+    LinearBwd(du, c.u_m, c.h2, (*ctx.ops)[ffn0 + 1], *(*ctx.scales)[ffn0 + 1], T, H, FF, dh2b, dup);
     raw.push_back(RawGrad{p + "gate_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dgate});
     raw.push_back(RawGrad{p + "up_proj", static_cast<uint32_t>(FF), static_cast<uint32_t>(H), dup});
     for (size_t i = 0; i < T * H; ++i) dh2[i] = dh2a[i] + dh2b[i];
@@ -1537,6 +1539,116 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
         std::vector<int64_t> d(H);
         RmsNormRowBwd(&dh2[t * H], &c.x1[t * H], *ctx.model->Get(p + "post_norm"), H, c.h2_rms[t], d.data());
         for (size_t k = 0; k < H; ++k) dx1[t * H + k] += d[k];
+    }
+
+    if (cfg.IsLinearLayer(l)) {
+        // --- the linear-attention part: the output projection, the z-gated
+        // norm, the recurrence, the gates, the L2 norms, the conv and the
+        // seven projections. Mirrors the Python _linear_attn_bwd.
+        const size_t NK = cfg.linear_attention_k_heads, NV = cfg.linear_attention_v_heads;
+        const size_t DK = cfg.linear_attention_key_dim, DV = cfg.linear_attention_value_dim;
+        const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+        const LinearCache& dn = c.dn;
+        Mat dy, dwo;
+        LinearBwd(dx1, dn.o_m, dn.y, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], T, VD, H, dy, dwo);
+        raw.push_back(RawGrad{p + "o_proj", static_cast<uint32_t>(H), static_cast<uint32_t>(VD), dwo});
+
+        // The z-gated norm: y = RDiv(rmsnorm(o) * silu(z), ONE).
+        const apm::Tensor& gain = *ctx.model->Get(p + "norm");
+        Mat do_rule(T * NV * DV, 0), dz(T * VD, 0);
+        Mat nrow(DV), dnorm(DV), ds(DV);
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t hh = 0; hh < NV; ++hh) {
+                const int64_t* orow = &dn.o[(t * NV + hh) * DV];
+                std::copy(orow, orow + DV, nrow.begin());
+                int64_t rms;
+                RmsNormRowFwd(nrow.data(), DV, gain, rms);
+                for (size_t d = 0; d < DV; ++d) {
+                    const int64_t z = dn.z[t * VD + hh * DV + d];
+                    const int64_t drow = dy[t * VD + hh * DV + d];
+                    dnorm[d] = RDiv(drow * Silu(z), ONE);
+                    ds[d] = RDiv(drow * nrow[d], ONE);
+                    dz[t * VD + hh * DV + d] = SiluBwd(ds[d], z);
+                }
+                RmsNormRowBwd(dnorm.data(), orow, gain, DV, rms, &do_rule[(t * NV + hh) * DV]);
+            }
+        }
+
+        // The recurrence.
+        std::vector<int64_t> dq(T * NK * DK, 0), dk(T * NK * DK, 0), dv(T * NV * DV, 0),
+            dalpha(T * NV, 0), dbeta(T * NV, 0), dstate0;
+        const std::vector<int64_t> state0(NV * DV * DK, 0), dstate(NV * DV * DK, 0);
+        deltanet::DeltaRuleBwd(dn.q, dn.k, dn.v, dn.alpha, dn.beta, do_rule, dstate, T, NK, NV, DK, DV,
+                               state0, dq, dk, dv, dalpha, dbeta, dstate0);
+
+        // The gates: alpha = exp(gate), gate = a_scale * softplus(a + dt).
+        const apm::Tensor& a_scale = *ctx.model->Get(p + "a_scale");
+        Mat da(T * NV, 0), db(T * NV, 0);
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t hh = 0; hh < NV; ++hh) {
+                const int64_t dgate = RDiv(dalpha[t * NV + hh] * dn.alpha[t * NV + hh], ONE);
+                const int64_t dsp = RDiv(dgate * a_scale.i64(hh), ONE);
+                da[t * NV + hh] = RDiv(dsp * Sigmoid(dn.a_arg[t * NV + hh]), ONE);
+                const int64_t sg = dn.beta[t * NV + hh];
+                db[t * NV + hh] = RDiv(dbeta[t * NV + hh] * RDiv(sg * (ONE - sg), ONE), ONE);
+            }
+        }
+
+        // The L2 norms, then the silu and the conv.
+        Mat dconv(T * CH, 0);
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t kh = 0; kh < NK; ++kh) {
+                Mat xrow(DK), drow(DK);
+                for (size_t d = 0; d < DK; ++d) xrow[d] = Silu(dn.conv[t * CH + kh * DK + d]);
+                Mat qdy(&dq[(t * NK + kh) * DK], &dq[(t * NK + kh) * DK] + DK);
+                deltanet::L2NormBwd(xrow, dn.q_den[t * NK + kh], qdy, drow);
+                std::copy(drow.begin(), drow.end(), &dconv[t * CH + kh * DK]);
+                for (size_t d = 0; d < DK; ++d) xrow[d] = Silu(dn.conv[t * CH + KD + kh * DK + d]);
+                Mat kdy(&dk[(t * NK + kh) * DK], &dk[(t * NK + kh) * DK] + DK);
+                deltanet::L2NormBwd(xrow, dn.k_den[t * NK + kh], kdy, drow);
+                std::copy(drow.begin(), drow.end(), &dconv[t * CH + KD + kh * DK]);
+            }
+            for (size_t d = 0; d < VD; ++d) dconv[t * CH + 2 * KD + d] = dv[t * VD + d];
+        }
+        Mat dscaled(T * CH, 0);
+        for (size_t i = 0; i < dscaled.size(); ++i) dscaled[i] = SiluBwd(dconv[i], dn.conv[i]);
+        std::vector<int64_t> cw(CH * cfg.linear_attention_conv_kernel), cexps(CH);
+        const apm::Tensor& cwt = *ctx.model->Get(p + "conv.q");
+        const apm::Tensor& cet = *ctx.model->Get(p + "conv.s");
+        for (size_t i = 0; i < cw.size(); ++i) cw[i] = cwt.i8()[i];
+        for (size_t ch = 0; ch < CH; ++ch) cexps[ch] = cet.i64(ch);
+        const std::vector<int64_t> dmixed = deltanet::Conv1dCausalBwd(
+            dn.conv, T, CH, cw, cfg.linear_attention_conv_kernel, dscaled, cexps);
+
+        // The six projections of the block; the output one is done above.
+        Mat dqp(T * KD), dkp(T * KD), dvp(T * VD);
+        for (size_t t = 0; t < T; ++t) {
+            std::copy(&dmixed[t * CH], &dmixed[t * CH] + KD, &dqp[t * KD]);
+            std::copy(&dmixed[t * CH + KD], &dmixed[t * CH + 2 * KD], &dkp[t * KD]);
+            std::copy(&dmixed[t * CH + 2 * KD], &dmixed[t * CH + CH], &dvp[t * VD]);
+        }
+        const std::vector<int64_t>* pieces[6] = {&dqp, &dkp, &dvp, &dz, &db, &da};
+        const std::vector<int64_t>* scales[6] = {&dn.qp_m, &dn.kp_m, &dn.vp_m, &dn.zp_m, &dn.bp_m, &dn.ap_m};
+        const char* names[6] = {"q_proj", "k_proj", "v_proj", "z_proj", "b_proj", "a_proj"};
+        const uint32_t douts[6] = {static_cast<uint32_t>(KD), static_cast<uint32_t>(KD),
+                                   static_cast<uint32_t>(VD), static_cast<uint32_t>(VD),
+                                   static_cast<uint32_t>(NV), static_cast<uint32_t>(NV)};
+        Mat dh(T * H, 0);
+        for (int j = 0; j < 6; ++j) {
+            Mat dhin, dw;
+            LinearBwd(*pieces[j], *scales[j], c.h, (*ctx.ops)[op0 + j], *(*ctx.scales)[op0 + j],
+                      T, H, douts[j], dhin, dw);
+            raw.push_back(RawGrad{p + names[j], douts[j], static_cast<uint32_t>(H), dw});
+            for (size_t i = 0; i < dh.size(); ++i) dh[i] += dhin[i];
+        }
+
+        Mat dxin(T * H);
+        for (size_t t = 0; t < T; ++t) {
+            RmsNormRowBwd(&dh[t * H], &c.x[t * H], *ctx.model->Get(p + "input_norm"), H, c.h_rms[t],
+                          &dxin[t * H]);
+        }
+        for (size_t i = 0; i < dx.size(); ++i) dx[i] = dx1[i] + dxin[i];
+        return;
     }
 
     // --- the attention part
@@ -1768,10 +1880,6 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
 bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& targets,
                         std::vector<Gradient>& grads, std::string& error) const
 {
-    if (Config().linear_attention_period > 1) {
-        error = "the linear-attention backward pass is not implemented";
-        return false;
-    }
     if (!m_head) {
         error = "the backward pass needs the v1 decoder profile";
         return false;

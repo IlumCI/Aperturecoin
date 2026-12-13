@@ -70,6 +70,21 @@ int64_t L2Norm(std::vector<int64_t>& x)
     return den;
 }
 
+void L2NormBwd(const std::vector<int64_t>& x, int64_t den, const std::vector<int64_t>& dy,
+               std::vector<int64_t>& dx)
+{
+    dx.assign(x.size(), 0);
+    if (den == 0) return;
+    std::vector<int64_t> y = x;
+    L2Norm(y);
+    int64_t dot = 0;
+    for (size_t i = 0; i < y.size(); ++i) dot += y[i] * dy[i];
+    const int64_t rdot = intmodel::RDiv(dot, ONE);
+    for (size_t i = 0; i < y.size(); ++i) {
+        dx[i] = intmodel::RDiv((dy[i] - intmodel::RDiv(y[i] * rdot, ONE)) * ONE, den);
+    }
+}
+
 std::vector<int64_t> Conv1dCausal(const std::vector<int64_t>& x, size_t rows, size_t channels,
                                  const std::vector<int64_t>& w, size_t taps)
 {
@@ -246,6 +261,30 @@ void DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k, 
         }
     }
     d_state0 = dS;
+}
+
+std::vector<int64_t> Conv1dCausalBwd(const std::vector<int64_t>& x, size_t rows, size_t channels,
+                                    const std::vector<int64_t>& w, size_t taps,
+                                    const std::vector<int64_t>& dy,
+                                    const std::vector<int64_t>& exponents)
+{
+    assert(x.size() == rows * channels && w.size() == taps * channels && dy.size() == rows * channels);
+    assert(exponents.size() == channels);
+    std::vector<int64_t> dx(rows * channels, 0);
+    for (size_t t = 0; t < rows; ++t) {
+        for (size_t j = 0; j < taps && t >= j; ++j) {
+            for (size_t c = 0; c < channels; ++c) {
+                dx[(t - j) * channels + c] += w[j * channels + c] * dy[t * channels + c];
+            }
+        }
+    }
+    for (size_t t = 0; t < rows; ++t) {
+        for (size_t c = 0; c < channels; ++c) {
+            const int64_t e = exponents[c];
+            dx[t * channels + c] = e >= 0 ? (dx[t * channels + c] << e) : (dx[t * channels + c] >> -e);
+        }
+    }
+    return dx;
 }
 
 } // namespace deltanet

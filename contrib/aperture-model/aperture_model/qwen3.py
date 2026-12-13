@@ -428,25 +428,28 @@ class IntModel:
         T = x.shape[0]
         p = f"layers.{i}."
         VD = c["linear_attention_v_heads"] * c["linear_attention_value_dim"]
-        h = I.rmsnorm(x, self.t[p + "input_norm"])
+        h, h_rms = I.rmsnorm_fwd(x, self.t[p + "input_norm"])
         qp, qq, qm = self._lin(h, p + "q_proj")
         kp, kq, km = self._lin(h, p + "k_proj")
         vp, vq, vm = self._lin(h, p + "v_proj")
         zp, zq, zm = self._lin(h, p + "z_proj")
         bp, bq, bm = self._lin(h, p + "b_proj")
         ap, aq, am = self._lin(h, p + "a_proj")
-        y = self._delta_net_core(p, T, qp, kp, vp, zp, bp, ap)
+        cache = {}
+        y = self._delta_net_core(p, T, qp, kp, vp, zp, bp, ap, cache)
         o, oq, om = self._lin(y, p + "o_proj")
-        cache = {"proj_q": [qq, kq, vq, zq, bq, aq, oq],
-                 "proj_m": [qm, km, vm, zm, bm, am, om],
-                 "proj_in": [h, h, h, h, h, h, y], "proj_out": VD}
+        cache.update({"input_norm": (x, h_rms), "proj_q": [qq, kq, vq, zq, bq, aq, oq],
+                      "proj_m": [qm, km, vm, zm, bm, am, om],
+                      "proj_in": [h, h, h, h, h, h, y],
+                      "o_proj": (y, oq, om)})
         return x + o, cache
 
-    def _delta_net_core(self, p, T, qp, kp, vp, zp, bp, ap):
+    def _delta_net_core(self, p, T, qp, kp, vp, zp, bp, ap, cache=None):
         """The block after the projections: conv, norms, gates, delta rule, gated norm.
 
         Shared by the inference forward and the training forward, so the two
-        cannot disagree - the C++ twin is DeltaNetCore.
+        cannot disagree - the C++ twin is DeltaNetCore. With `cache`, the
+        intermediates the backward needs are kept.
         """
         c = self.c
         NK, NV = c["linear_attention_k_heads"], c["linear_attention_v_heads"]
@@ -463,14 +466,19 @@ class IntModel:
         for ch in range(CH):
             e = int(ce[ch])
             conv[:, ch] = (conv[:, ch] << e) if e >= 0 else I.rdiv(conv[:, ch], np.int64(1) << -e)
+        if cache is not None:
+            cache["conv"] = np.array(conv, copy=True)
         conv = np.asarray(I.silu(conv), dtype=np.int64)
         q = np.zeros((T, NK, DK), dtype=np.int64)
         k = np.zeros((T, NK, DK), dtype=np.int64)
         v = np.zeros((T, NV, DV), dtype=np.int64)
         for t in range(T):
             for kh in range(NK):
-                q[t, kh] = deltanet.l2norm(conv[t, kh * DK:(kh + 1) * DK])
-                k[t, kh] = deltanet.l2norm(conv[t, KD + kh * DK:KD + (kh + 1) * DK])
+                q[t, kh], qden = deltanet.l2norm_with_den(conv[t, kh * DK:(kh + 1) * DK])
+                k[t, kh], kden = deltanet.l2norm_with_den(conv[t, KD + kh * DK:KD + (kh + 1) * DK])
+                if cache is not None:
+                    cache.setdefault("q_den", np.zeros(T * NK, dtype=np.int64))[t * NK + kh] = qden.reshape(-1)[0]
+                    cache.setdefault("k_den", np.zeros(T * NK, dtype=np.int64))[t * NK + kh] = kden.reshape(-1)[0]
             v[t] = conv[t, 2 * KD:].reshape(NV, DV)
         dt = np.asarray(self.t[p + "dt_bias"], dtype=np.int64)
         asc = np.asarray(self.t[p + "a_scale"], dtype=np.int64)
@@ -481,11 +489,23 @@ class IntModel:
                 sp = deltanet.softplus(ap[t, hh] + dt[hh])
                 alpha[t, hh] = I.iexp_neg(I.rdiv(asc[hh] * sp, I.ONE))
         o, _state = deltanet.delta_rule(q, k, v, alpha, beta)
+        if cache is not None:
+            cache["q"] = q
+            cache["k"] = k
+            cache["v"] = v
+            cache["z"] = zp
+            cache["beta"] = beta
+            cache["alpha"] = alpha
+            cache["a_arg"] = ap + dt[None, :]
+            cache["o"] = o
+            cache["on_rms"] = np.zeros(T * NV, dtype=np.int64)
         gain = np.asarray(self.t[p + "norm"], dtype=np.int64)
         y = np.zeros((T, VD), dtype=np.int64)
         for t in range(T):
             for hh in range(NV):
-                row = I.rmsnorm(o[t, hh], gain)
+                row, rms = I.rmsnorm_fwd(o[t, hh], gain)
+                if cache is not None:
+                    cache["on_rms"][t * NV + hh] = np.asarray(rms).reshape(-1)[0]
                 y[t, hh * DV:(hh + 1) * DV] = I.rdiv(row * I.silu(zp[t, hh * DV:(hh + 1) * DV]), I.ONE)
         return y
 
@@ -740,6 +760,93 @@ class IntModel:
         x2 = x1 + dn
         return x2, cache
 
+    def _linear_attn_bwd(self, dx1, i, cache, grads):
+        """The backward of a linear-attention layer's half, from d(x1).
+
+        Mirrors the node's LayerBwd: the output projection, the z-gated norm,
+        the delta rule, the gates, the L2 norms, the conv and the projections.
+        """
+        c = self.c
+        p = f"layers.{i}."
+        T = dx1.shape[0]
+        NK, NV = c["linear_attention_k_heads"], c["linear_attention_v_heads"]
+        DK, DV = c["linear_attention_key_dim"], c["linear_attention_value_dim"]
+        KD, VD = NK * DK, NV * DV
+        CH = 2 * KD + VD
+
+        y, o_q, o_m = cache["o_proj"]
+        dy, dwo = I.weight_matmul_bwd(dx1, o_q, o_m, y, *self.W(p + "o_proj"))
+        grads[p + "o_proj"] = dwo
+
+        # The z-gated norm: y = rdiv(rmsnorm(o) * silu(z), ONE).
+        o, z = cache["o"], cache["z"]
+        gain = np.asarray(self.t[p + "norm"], dtype=np.int64)
+        do = np.zeros_like(o)
+        dz = np.zeros_like(z)
+        for t in range(T):
+            for hh in range(NV):
+                orow = o[t, hh]
+                n, _ = I.rmsnorm_fwd(orow, gain)
+                zrow = z[t, hh * DV:(hh + 1) * DV]
+                drow = dy[t, hh * DV:(hh + 1) * DV]
+                dn = I.rdiv(drow * I.silu(zrow), I.ONE)
+                ds = I.rdiv(drow * n, I.ONE)
+                dz[t, hh * DV:(hh + 1) * DV] = I.silu_bwd(ds, zrow)
+                do[t, hh] = I.rmsnorm_bwd(dn, orow, gain, cache["on_rms"][t * NV + hh])
+
+        # The recurrence.
+        dq, dk, dv, dalpha, dbeta, _unused = deltanet.delta_rule_bwd(
+            cache["q"], cache["k"], cache["v"], cache["alpha"], cache["beta"], do,
+            np.zeros((NV, DV, DK), dtype=np.int64))
+
+        # The gates: alpha = exp(gate), gate = a_scale * softplus(a + dt).
+        alpha, beta = cache["alpha"], cache["beta"]
+        a_scale = np.asarray(self.t[p + "a_scale"], dtype=np.int64)
+        arg = cache["a_arg"]
+        da = np.zeros((T, NV), dtype=np.int64)
+        db = np.zeros((T, NV), dtype=np.int64)
+        for t in range(T):
+            for hh in range(NV):
+                dgate = I.rdiv(dalpha[t, hh] * alpha[t, hh], I.ONE)
+                dsp = I.rdiv(dgate * a_scale[hh], I.ONE)
+                da[t, hh] = I.rdiv(dsp * I.sigmoid(arg[t, hh]), I.ONE)
+                db[t, hh] = I.sigmoid_bwd(dbeta[t, hh], beta[t, hh])
+
+        # The L2 norms, then the silu and the conv.
+        conv = cache["conv"]
+        dconv = np.zeros((T, CH), dtype=np.int64)
+        for t in range(T):
+            for kh in range(NK):
+                xrow = I.silu(conv[t, kh * DK:(kh + 1) * DK])
+                dconv[t, kh * DK:(kh + 1) * DK] = deltanet.l2norm_bwd(
+                    xrow, cache["q_den"][t * NK + kh], dq[t, kh])
+                xrow = I.silu(conv[t, KD + kh * DK:KD + (kh + 1) * DK])
+                dconv[t, KD + kh * DK:KD + (kh + 1) * DK] = deltanet.l2norm_bwd(
+                    xrow, cache["k_den"][t * NK + kh], dk[t, kh])
+            dconv[t, 2 * KD:] = dv[t].reshape(-1)
+        dscaled = np.zeros((T, CH), dtype=np.int64)
+        for t in range(T):
+            for ch in range(CH):
+                dscaled[t, ch] = I.silu_bwd(dconv[t, ch], conv[t, ch])
+        dmixed = deltanet.conv1d_causal_bwd(
+            np.zeros((T, CH), dtype=np.int64), np.asarray(self.t[p + "conv.q"], dtype=np.int64),
+            dscaled, np.asarray(self.t[p + "conv.s"], dtype=np.int64))
+
+        # The seven projections; the output one is done above.
+        h = cache["proj_in"][0]
+        dh = np.zeros_like(h)
+        pieces = [("q_proj", dmixed[:, :KD]), ("k_proj", dmixed[:, KD:2 * KD]),
+                  ("v_proj", dmixed[:, 2 * KD:]), ("z_proj", dz),
+                  ("b_proj", db), ("a_proj", da)]
+        for j, (name, g) in enumerate(pieces):
+            dhin, dw = I.weight_matmul_bwd(g, cache["proj_q"][j], cache["proj_m"][j], h,
+                                           *self.W(p + name))
+            dh += dhin
+            grads[p + name] = dw
+
+        x_in, h_rms = cache["input_norm"]
+        return dx1 + I.rmsnorm_bwd(dh, x_in, self.t[p + "input_norm"], h_rms), grads
+
     def _layer_bwd(self, dx, i, cache):
         """One layer, backward. Returns (dx, {name: dw_raw})."""
         c = self.c
@@ -825,6 +932,9 @@ class IntModel:
             # h2 = rmsnorm(x1)
             dx1 = dx1 + I.rmsnorm_bwd(dh2, x1, self.t[p + "post_norm"], h2_rms)
 
+        if self.is_linear_layer(i):
+            return self._linear_attn_bwd(dx1, i, cache, grads)
+
         # --- the attention part
         att, o_q, o_m = cache["o_proj"]
         datt, do = I.weight_matmul_bwd(dx1, o_q, o_m, att, *self.W(p + "o_proj"))
@@ -908,8 +1018,11 @@ class IntModel:
         # --- the layers
         caches = []
         for i in range(c["num_hidden_layers"]):
-            assert not self.is_linear_layer(i), "the linear-attention backward pass is not implemented"
-            x, cache = self._layer_fwd(x, i)
+            if self.is_linear_layer(i):
+                x, cache = self._linear_attn_train(x, i)
+                x, cache = self._ffn_fwd(x, i, cache)
+            else:
+                x, cache = self._layer_fwd(x, i)
             caches.append(cache)
 
         # --- the head
