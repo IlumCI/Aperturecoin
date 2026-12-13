@@ -251,6 +251,11 @@ bool Corpus::Decode(const std::vector<unsigned char>& encoding, Corpus& out)
     const uint32_t count = ReadLE32(encoding.data() + i);
     i += 4;
     out.sequences.clear();
+    // The count is bounded by the bytes that are left before it is reserved:
+    // every sequence needs at least its length, and a count read straight
+    // from the input would be an allocation the sender chooses (the ASan
+    // fuzzer found exactly that).
+    if (count > (encoding.size() - i) / 4) return false;
     out.sequences.reserve(count);
     for (uint32_t k = 0; k < count; ++k) {
         if (encoding.size() < i + 4) return false;

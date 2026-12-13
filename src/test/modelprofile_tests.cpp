@@ -1495,6 +1495,22 @@ BOOST_AUTO_TEST_CASE(powv3_the_model_image_refuses_wrapped_sizes)
     BOOST_CHECK(!error.empty());
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_corpus_count_is_bounded)
+{
+    // A count that cannot fit in the bytes left is refused before anything is
+    // reserved. The sanitizer fuzzer found the reserve was unbounded: a
+    // corpus claiming 2^32 - 1 sequences asked for tens of gigabytes.
+    std::vector<unsigned char> enc{'A', 'p', 'e', 'r', 't', 'u', 'r', 'e', 'C', 'o', 'r', 'p', 'u', 's', '/', 'v', '1'};
+    enc.insert(enc.end(), {0xff, 0xff, 0xff, 0xff});
+    intmodel::Corpus out;
+    BOOST_CHECK(!intmodel::Corpus::Decode(enc, out));
+    // With the count honest, the same prefix reads as an empty corpus.
+    enc.resize(enc.size() - 4);
+    enc.insert(enc.end(), {0, 0, 0, 0});
+    BOOST_CHECK(intmodel::Corpus::Decode(enc, out));
+    BOOST_CHECK(out.sequences.empty());
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed
