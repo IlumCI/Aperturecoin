@@ -244,8 +244,8 @@ void DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k, 
             // kv = RDiv(B k, ONE)
             for (size_t j = 0; j < dv; ++j) {
                 for (size_t i = 0; i < dk; ++i) {
-                    dB[j * dk + i] = G[j * dk + i] -
-                        intmodel::RDiv(dvm[j] * k[(t * k_heads + kh) * dk + i], ONE);
+                    dB[j * dk + i] = G[j * dk + i] +
+                        intmodel::RDiv(-dvm[j] * k[(t * k_heads + kh) * dk + i], ONE);
                 }
             }
             for (size_t i = 0; i < dk; ++i) {

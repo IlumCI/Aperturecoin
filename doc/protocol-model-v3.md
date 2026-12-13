@@ -295,10 +295,11 @@ Status: **implemented in both languages, forward and backward** on the CPU
 `_delta_net_core` are the shared core, and the training forward also emits the
 proof-of-work trace). The hybrid fixture is pinned by the image's weights
 root, the logits' hash, two panel hashes and six gradient hashes in both
-tests. The device kernel of the recurrence is implemented and bit-identical to
-the node's reference (contrib/gpu-miner/src/deltanet_gpu.cu, checked on an
-RTX 3050 against the pinned golden and three random shapes); the rest of the
-layer on the device is not.
+tests. The device kernels of the recurrence, forward and backward, are
+implemented and bit-identical to the node's reference
+(contrib/gpu-miner/src/deltanet_gpu.cu, checked on an RTX 3050 against the
+pinned forward golden and several random shapes for both directions); the
+rest of the layer on the device is not.
 The full-attention layers of the hybrid are the existing profile, unchanged.
 
 Forward pass

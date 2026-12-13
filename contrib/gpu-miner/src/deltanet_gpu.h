@@ -39,6 +39,29 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
                size_t dk, size_t dv, std::vector<int64_t>& state, std::vector<int64_t>& o,
                std::string& error);
 
+/**
+ * Run the recurrence's backward on the device.
+ *
+ * d_o: the gradient of the output (tokens x v_heads x dv), d_state: the
+ * gradient of the final state. state0 is the sequence's initial state (the
+ * replay starts there). Returns the gradients of q, k, v, alpha, beta and the
+ * initial state, in the node's Q16 gradient convention.
+ *
+ * The block replays the forward to keep the incoming state of every token: a
+ * column's history is dk values per token, which is why the replay writes to
+ * a scratch buffer of tokens x v_heads x dv x dk. A checkpointed replay is
+ * the memory follow-up; the arithmetic is the node's.
+ */
+bool DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
+                  const std::vector<int64_t>& v, const std::vector<int64_t>& alpha,
+                  const std::vector<int64_t>& beta, const std::vector<int64_t>& d_o,
+                  const std::vector<int64_t>& d_state, size_t tokens, size_t k_heads,
+                  size_t v_heads, size_t dk, size_t dv, const std::vector<int64_t>& state0,
+                  std::vector<int64_t>& d_q, std::vector<int64_t>& d_k,
+                  std::vector<int64_t>& d_v, std::vector<int64_t>& d_alpha,
+                  std::vector<int64_t>& d_beta, std::vector<int64_t>& d_state0,
+                  std::string& error);
+
 } // namespace deltanet_gpu
 
 #endif // APERTURE_DELTANET_GPU_H

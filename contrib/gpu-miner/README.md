@@ -47,12 +47,16 @@ tensor-core path, otherwise the portable path.
 `deltanet_gpu_check`
 --------------------
 
-The Gated DeltaNet recurrence (`src/deltanet_gpu.cu`) against the node's
-reference `deltanet::DeltaRule` (`src/model/deltanet.cpp`), byte for byte, on
-the node's pinned golden values and on three random shapes with the state
-carried in. One thread owns one v column of the state and runs the token loop
-for it, so there is no cross-thread reduction and the result is exact by
-construction. Exit codes: 0 passed, 1 mismatch, 77 no GPU.
+The Gated DeltaNet recurrence (`src/deltanet_gpu.cu`), forward and backward,
+against the node's reference `deltanet::DeltaRule` / `DeltaRuleBwd`
+(`src/model/deltanet.cpp`), byte for byte, on the node's pinned forward golden
+values and on several random shapes with the state carried in. In the forward
+one thread owns one v column and runs the token loop for it, so there is no
+cross-thread reduction and the result is exact by construction. The backward
+replays the forward into a scratch buffer, and its cross-column sums go
+through shared-memory atomics - integer addition is exact, and the one `rdiv`
+the node applies to each sum is applied once, after a barrier, in the same
+place the node applies it. Exit codes: 0 passed, 1 mismatch, 77 no GPU.
 
 `gpu_selftest`
 --------------

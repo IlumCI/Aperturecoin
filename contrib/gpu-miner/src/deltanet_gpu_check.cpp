@@ -83,6 +83,36 @@ bool RunCase(size_t tokens, size_t k_heads, size_t v_heads, size_t dk, size_t dv
     return Check("o", dev_o, host_o) && Check("state", dev_state, host_state);
 }
 
+bool RunBwdCase(size_t tokens, size_t k_heads, size_t v_heads, size_t dk, size_t dv, bool nonzero_state)
+{
+    Xorshift rng;
+    rng.s = 0x9e3779b97f4a7c15ULL;
+    const size_t KD = tokens * k_heads * dk, VD = tokens * v_heads * dv, SD = v_heads * dv * dk;
+    std::vector<int64_t> q(KD), k(KD), v(VD), alpha(tokens * v_heads), beta(tokens * v_heads),
+        d_o(VD), d_state(SD), state0(SD, 0);
+    for (auto& x : q) x = rng.Next(2 * ONE) - ONE;
+    for (auto& x : k) x = rng.Next(2 * ONE) - ONE;
+    for (auto& x : v) x = rng.Next(2 * ONE) - ONE;
+    for (auto& x : alpha) x = ONE - rng.Next(ONE / 4);
+    for (auto& x : beta) x = rng.Next(ONE);
+    for (auto& x : d_o) x = rng.Next(2 * ONE) - ONE;
+    for (auto& x : d_state) x = rng.Next(2 * ONE) - ONE;
+    if (nonzero_state) for (auto& x : state0) x = rng.Next(2 * ONE) - ONE;
+
+    std::vector<int64_t> h_dq, h_dk, h_dv, h_da, h_db, h_ds;
+    deltanet::DeltaRuleBwd(q, k, v, alpha, beta, d_o, d_state, tokens, k_heads, v_heads, dk, dv,
+                           state0, h_dq, h_dk, h_dv, h_da, h_db, h_ds);
+    std::vector<int64_t> d_dq, d_dk, d_dv, d_da, d_db, d_ds;
+    std::string error;
+    if (!deltanet_gpu::DeltaRuleBwd(q, k, v, alpha, beta, d_o, d_state, tokens, k_heads, v_heads, dk, dv,
+                                   state0, d_dq, d_dk, d_dv, d_da, d_db, d_ds, error)) {
+        std::fprintf(stderr, "device backward failed: %s\n", error.c_str());
+        return false;
+    }
+    return Check("dq", d_dq, h_dq) && Check("dk", d_dk, h_dk) && Check("dv", d_dv, h_dv) &&
+           Check("dalpha", d_da, h_da) && Check("dbeta", d_db, h_db) && Check("dstate0", d_ds, h_ds);
+}
+
 } // namespace
 
 int main()
@@ -118,6 +148,10 @@ int main()
     if (!RunCase(5, 2, 4, 8, 8, false)) return 1;
     if (!RunCase(3, 1, 3, 16, 16, true)) return 1;
     if (!RunCase(7, 4, 8, 4, 4, true)) return 1;
+
+    if (!RunBwdCase(2, 1, 2, 4, 4, true)) return 1;
+    if (!RunBwdCase(5, 2, 4, 8, 8, false)) return 1;
+    if (!RunBwdCase(3, 1, 3, 16, 16, true)) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;

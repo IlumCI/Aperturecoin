@@ -79,6 +79,137 @@ __global__ void delta_rule_kernel(const int64_t* q, const int64_t* k, const int6
     }
 }
 
+/**
+ * The recurrence's backward.
+ *
+ * The block replays the forward first, writing every token's incoming state
+ * to a global scratch (a column's history is dk values per token). Then, in
+ * reverse, each thread owns one column: G, delta, dvm, dB and the column's
+ * dS update are column-local, and the terms that sum over columns (dq, dk,
+ * dalpha, dbeta) go through shared-memory atomics. Integer addition is
+ * exact, so the atomic order does not matter; the one RDiv the node applies
+ * to each dq/dk sum is applied once, by thread 0, after a barrier - which is
+ * where the node applies it too.
+ */
+__global__ void delta_rule_bwd_kernel(
+    const int64_t* q, const int64_t* k, const int64_t* v,
+    const int64_t* alpha, const int64_t* beta,
+    const int64_t* d_o, const int64_t* d_state,
+    const int64_t* state0,
+    int64_t* starts, int64_t* d_q, int64_t* d_k, int64_t* d_v,
+    int64_t* d_alpha, int64_t* d_beta, int64_t* d_state0,
+    int tokens, int k_heads, int v_heads, int dk, int dv)
+{
+    extern __shared__ int64_t sh[];
+    int64_t* const sh_dq = sh;                 // dk
+    int64_t* const sh_dk = sh + dk;            // dk, the G term
+    int64_t* const sh_dkb = sh + 2 * dk;       // dk, the B term (rounded apart)
+    int64_t* sh_dalpha = sh + 3 * dk;          // 1
+    int64_t* sh_dbeta = sh + 3 * dk + 1;       // 1
+
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    if (j >= dv) return;
+    const int repeat = v_heads / k_heads;
+    const int kh = h / repeat;
+    const int64_t scale = AttentionScale(dk);
+    const size_t HV = static_cast<size_t>(v_heads) * dv * dk;
+    int64_t* const S = d_state0 + (static_cast<size_t>(h) * dv + j) * dk;
+    int64_t* const hist = starts + (static_cast<size_t>(h) * dv + j) * dk;
+
+    // The replay: the incoming state of every token, from state0.
+    for (int i = 0; i < dk; ++i) S[i] = state0[(static_cast<size_t>(h) * dv + j) * dk + i];
+    for (int t = 0; t < tokens; ++t) {
+        for (int i = 0; i < dk; ++i) hist[static_cast<size_t>(t) * HV + i] = S[i];
+        const int64_t a = alpha[t * v_heads + h];
+        for (int i = 0; i < dk; ++i) S[i] = RDiv(S[i] * a, ONE);
+        int64_t acc = 0;
+        for (int i = 0; i < dk; ++i) acc += S[i] * k[(t * k_heads + kh) * dk + i];
+        const int64_t kv = RDiv(acc, ONE);
+        const int64_t b = beta[t * v_heads + h];
+        const int64_t delta = RDiv((v[(t * v_heads + h) * dv + j] - kv) * b, ONE);
+        for (int i = 0; i < dk; ++i) S[i] += RDiv(delta * k[(t * k_heads + kh) * dk + i], ONE);
+    }
+
+    // The state gradient after the last token is the caller's; the working
+    // column lives in d_state0 and ends as the initial state's gradient.
+    for (int i = 0; i < dk; ++i) S[i] = d_state[(static_cast<size_t>(h) * dv + j) * dk + i];
+
+    for (int t = tokens - 1; t >= 0; --t) {
+        for (int i = j; i < dk; i += dv) {
+            sh_dq[i] = 0;
+            sh_dk[i] = 0;
+            sh_dkb[i] = 0;
+        }
+        if (j == 0) {
+            sh_dalpha[0] = 0;
+            sh_dbeta[0] = 0;
+        }
+        __syncthreads();
+
+        const int64_t* const Aprev = hist + static_cast<size_t>(t) * HV;
+        const int64_t a = alpha[t * v_heads + h];
+        const int64_t b = beta[t * v_heads + h];
+        const int64_t* const kt = k + (t * k_heads + kh) * dk;
+        const int64_t* const qt = q + (t * k_heads + kh) * dk;
+
+        // B = the decayed incoming state, kv = B . k, delta = (v - kv) beta.
+        int64_t kv = 0;
+        for (int i = 0; i < dk; ++i) kv += RDiv(Aprev[i] * a, ONE) * kt[i];
+        kv = RDiv(kv, ONE);
+        const int64_t vm = v[(t * v_heads + h) * dv + j] - kv;
+        const int64_t delta = RDiv(vm * b, ONE);
+        const int64_t dsq = RDiv(d_o[(t * v_heads + h) * dv + j] * scale, ONE);
+
+        // G = dS + dsq q.
+        // ddelta = G . k, and the dq and dk terms the node sums over columns.
+        int64_t ddelta = 0;
+        for (int i = 0; i < dk; ++i) {
+            const int64_t G = S[i] + RDiv(dsq * qt[i], ONE);
+            ddelta += G * kt[i];
+        }
+        ddelta = RDiv(ddelta, ONE);
+        const int64_t dvm = RDiv(ddelta * b, ONE);
+        atomicAdd(reinterpret_cast<unsigned long long*>(sh_dbeta),
+                  static_cast<unsigned long long>(RDiv(ddelta * vm, ONE)));
+
+        int64_t dalpha_local = 0;
+        for (int i = 0; i < dk; ++i) {
+            const int64_t B = RDiv(Aprev[i] * a, ONE);
+            const int64_t G = S[i] + RDiv(dsq * qt[i], ONE);
+            const int64_t St = B + RDiv(delta * kt[i], ONE);
+            atomicAdd(reinterpret_cast<unsigned long long*>(&sh_dq[i]), static_cast<unsigned long long>(St * dsq));
+            atomicAdd(reinterpret_cast<unsigned long long*>(&sh_dk[i]), static_cast<unsigned long long>(G * delta));
+            const int64_t dB = G + RDiv(-dvm * kt[i], ONE);
+            atomicAdd(reinterpret_cast<unsigned long long*>(&sh_dkb[i]),
+                      static_cast<unsigned long long>(B * (-dvm)));
+            dalpha_local += RDiv(dB * Aprev[i], ONE);
+            S[i] = RDiv(dB * a, ONE);
+        }
+        d_v[(t * v_heads + h) * dv + j] += dvm;
+        atomicAdd(reinterpret_cast<unsigned long long*>(sh_dalpha),
+                  static_cast<unsigned long long>(dalpha_local));
+        __syncthreads();
+
+        if (j == 0) {
+            const size_t kbase = (static_cast<size_t>(t) * k_heads + kh) * dk;
+            for (int i = 0; i < dk; ++i) {
+                atomicAdd(reinterpret_cast<unsigned long long*>(&d_q[kbase + i]),
+                          static_cast<unsigned long long>(RDiv(sh_dq[i], ONE)));
+                atomicAdd(reinterpret_cast<unsigned long long*>(&d_k[kbase + i]),
+                          static_cast<unsigned long long>(RDiv(sh_dk[i], ONE)));
+                atomicAdd(reinterpret_cast<unsigned long long*>(&d_k[kbase + i]),
+                          static_cast<unsigned long long>(RDiv(sh_dkb[i], ONE)));
+            }
+            atomicAdd(reinterpret_cast<unsigned long long*>(&d_alpha[t * v_heads + h]),
+                      static_cast<unsigned long long>(sh_dalpha[0]));
+            atomicAdd(reinterpret_cast<unsigned long long*>(&d_beta[t * v_heads + h]),
+                      static_cast<unsigned long long>(sh_dbeta[0]));
+        }
+        __syncthreads();
+    }
+}
+
 bool Upload(int64_t*& dst, const std::vector<int64_t>& src, std::string& error)
 {
     if (gpuMalloc(reinterpret_cast<void**>(&dst), src.size() * sizeof(int64_t)) != gpuSuccess) {
@@ -156,6 +287,96 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
     gpuFree(d_beta);
     gpuFree(d_state);
     gpuFree(d_o);
+    return ok;
+}
+
+bool DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
+                  const std::vector<int64_t>& v, const std::vector<int64_t>& alpha,
+                  const std::vector<int64_t>& beta, const std::vector<int64_t>& d_o,
+                  const std::vector<int64_t>& d_state, size_t tokens, size_t k_heads,
+                  size_t v_heads, size_t dk, size_t dv, const std::vector<int64_t>& state0,
+                  std::vector<int64_t>& d_q, std::vector<int64_t>& d_k,
+                  std::vector<int64_t>& d_v, std::vector<int64_t>& d_alpha,
+                  std::vector<int64_t>& d_beta, std::vector<int64_t>& d_state0,
+                  std::string& error)
+{
+    const size_t KD = tokens * k_heads * dk;
+    const size_t VD = tokens * v_heads * dv;
+    const size_t SD = v_heads * dv * dk;
+    if (q.size() != KD || k.size() != KD || v.size() != VD || d_o.size() != VD ||
+        alpha.size() != tokens * v_heads || beta.size() != tokens * v_heads ||
+        d_state.size() != SD || state0.size() != SD) {
+        error = "the backward's inputs have the wrong shape";
+        return false;
+    }
+    if (dv > 1024) {
+        error = "dv exceeds the kernel's block size";
+        return false;
+    }
+    int64_t *d_qq = nullptr, *d_kk = nullptr, *d_vv = nullptr, *d_aa = nullptr, *d_bb = nullptr,
+            *d_st = nullptr, *d_s0 = nullptr, *d_starts = nullptr, *o_s = nullptr;
+    bool ok = Upload(d_qq, q, error) && Upload(d_kk, k, error) && Upload(d_vv, v, error) &&
+              Upload(d_aa, alpha, error) && Upload(d_bb, beta, error) && Upload(d_st, d_o, error);
+    if (ok) ok = Upload(d_s0, state0, error);
+    int64_t* d_ds = nullptr;
+    if (ok) ok = Upload(d_ds, d_state, error);
+    std::vector<int64_t> state0_zeros(SD, 0);
+    if (ok) ok = Upload(o_s, state0_zeros, error);
+    if (ok && gpuMalloc(reinterpret_cast<void**>(&d_starts), tokens * v_heads * dv * dk * sizeof(int64_t)) != gpuSuccess) {
+        error = "device allocation failed";
+        ok = false;
+    }
+    if (ok) {
+        // The output tensors: zeroed, then accumulated (the sums are exact, so
+        // the atomic order does not matter).
+        d_q.assign(KD, 0);
+        d_k.assign(KD, 0);
+        d_v.assign(VD, 0);
+        d_alpha.assign(tokens * v_heads, 0);
+        d_beta.assign(tokens * v_heads, 0);
+        d_state0.assign(SD, 0);
+        int64_t *o_q = nullptr, *o_k = nullptr, *o_v = nullptr, *o_a = nullptr, *o_b = nullptr;
+        ok = Upload(o_q, d_q, error) && Upload(o_k, d_k, error) && Upload(o_v, d_v, error) &&
+             Upload(o_a, d_alpha, error) && Upload(o_b, d_beta, error);
+        if (ok) {
+            const size_t shared = (3 * dk + 2) * sizeof(int64_t);
+            delta_rule_bwd_kernel<<<static_cast<unsigned int>(v_heads), static_cast<unsigned int>(dv),
+                                   shared>>>(d_qq, d_kk, d_vv, d_aa, d_bb, d_st, d_ds, d_s0, d_starts,
+                                             o_q, o_k, o_v, o_a, o_b, o_s,
+                                             static_cast<int>(tokens), static_cast<int>(k_heads),
+                                             static_cast<int>(v_heads), static_cast<int>(dk),
+                                             static_cast<int>(dv));
+            const gpuError_t err = gpuDeviceSynchronize();
+            if (err != gpuSuccess) {
+                error = std::string("the kernel failed: ") + gpuGetErrorString(err);
+                ok = false;
+            }
+        }
+        if (ok) {
+            ok = gpuMemcpy(d_q.data(), o_q, KD * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+                 gpuMemcpy(d_k.data(), o_k, KD * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+                 gpuMemcpy(d_v.data(), o_v, VD * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+                 gpuMemcpy(d_alpha.data(), o_a, tokens * v_heads * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+                 gpuMemcpy(d_beta.data(), o_b, tokens * v_heads * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+                 gpuMemcpy(d_state0.data(), o_s, SD * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+            if (!ok) error = "device download failed";
+        }
+        gpuFree(o_q);
+        gpuFree(o_k);
+        gpuFree(o_v);
+        gpuFree(o_a);
+        gpuFree(o_b);
+        gpuFree(o_s);
+    }
+    gpuFree(d_qq);
+    gpuFree(d_kk);
+    gpuFree(d_vv);
+    gpuFree(d_aa);
+    gpuFree(d_bb);
+    gpuFree(d_st);
+    gpuFree(d_ds);
+    gpuFree(d_s0);
+    gpuFree(d_starts);
     return ok;
 }
 
