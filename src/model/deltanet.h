@@ -95,6 +95,18 @@ void DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k, 
                   std::vector<int64_t>& d_state0);
 
 /**
+ * The layer's causal conv: int8 weight counts with per-channel power-of-two
+ * exponents, the profile's weight convention, and no rescale of the product -
+ * a count times a Q16 activation is already in the activation's units.
+ *
+ * Row t is sum_j count_j * 2^exponent_c * x[t - j], the exponent applied
+ * after the accumulation, exactly as the layer computes it.
+ */
+std::vector<int64_t> Conv1dCausalWeighted(const std::vector<int64_t>& x, size_t rows, size_t channels,
+                                         const std::vector<int64_t>& w_counts, size_t taps,
+                                         const std::vector<int64_t>& exponents);
+
+/**
  * The gradient of Conv1dCausal's input, with the weight's exponents.
  *
  * The correlation with the int8 counts, then the forward's exponent applied

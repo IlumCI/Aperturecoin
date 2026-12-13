@@ -54,6 +54,29 @@ DELTANET_HD inline int64_t ISqrt(int64_t n)
     return static_cast<int64_t>(r);
 }
 
+/** The number of significant bits (0 for 0), as the profile's BitLen. */
+DELTANET_HD inline int BitLen(uint64_t x)
+{
+    int n = 0;
+    while (x) {
+        ++n;
+        x >>= 1;
+    }
+    return n;
+}
+
+/** exp(z) in Q16 for z <= 0, the profile's IExpNeg polynomial. */
+DELTANET_HD inline int64_t IExpNeg(int64_t z)
+{
+    constexpr int64_t LN2_Q16 = 45426, EXP_A_Q16 = 23495, EXP_B_Q16 = 88670, EXP_C_Q16 = 22544;
+    const int64_t k = FloorDiv(-z, LN2_Q16);
+    if (k >= 62) return 0;
+    const int64_t p = z + k * LN2_Q16;
+    const int64_t t = p + EXP_B_Q16;
+    const int64_t poly = RDiv(EXP_A_Q16 * RDiv(t * t, ONE), ONE) + EXP_C_Q16;
+    return poly >> k;
+}
+
 /** The integer 1/sqrt(d) in Q16, as the profile computes it. */
 DELTANET_HD inline int64_t AttentionScale(int64_t d)
 {

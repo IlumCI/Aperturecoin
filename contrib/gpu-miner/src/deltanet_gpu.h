@@ -39,6 +39,17 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
                size_t dk, size_t dv, std::vector<int64_t>& state, std::vector<int64_t>& o,
                std::string& error);
 
+/** L2-normalize every row of x (rows x d) on the device, in place. */
+bool L2NormRows(std::vector<int64_t>& x, size_t rows, size_t d, std::string& error);
+
+/**
+ * The gates on the device: beta = sigmoid(b), and
+ * alpha = exp(-A softplus(a + dt)) with A = -a_scale >= 0.
+ */
+bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const std::vector<int64_t>& dt,
+           const std::vector<int64_t>& a_scale, size_t tokens, size_t v_heads,
+           std::vector<int64_t>& beta, std::vector<int64_t>& alpha, std::string& error);
+
 /**
  * Run the recurrence's backward on the device.
  *

@@ -210,6 +210,72 @@ __global__ void delta_rule_bwd_kernel(
     }
 }
 
+/**
+ * L2-normalize every row of x, one thread per row.
+ *
+ * The row is a sequential sum and a sequential division, exactly the
+ * node's L2Norm (src/model/deltanet.cpp), so one thread per row keeps the
+ * arithmetic order and the result exact.
+ */
+__global__ void l2norm_rows_kernel(int64_t* x, int rows, int d)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    int64_t* const row = x + static_cast<size_t>(r) * d;
+    int64_t mx = 0;
+    for (int i = 0; i < d; ++i) mx = max(mx, row[i] < 0 ? -row[i] : row[i]);
+    const int shift = max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (int i = 0; i < d; ++i) {
+        const int64_t v = row[i] >> shift;
+        ss += v * v;
+    }
+    const int64_t n = ISqrt(ss);
+    if (n == 0) {
+        for (int i = 0; i < d; ++i) row[i] = 0;
+        return;
+    }
+    const int64_t den = n << shift;
+    for (int i = 0; i < d; ++i) row[i] = RDiv(row[i] * ONE, den);
+}
+
+/** ln(y) in Q16 for y in [ONE, 2 * ONE], the node's ILog series. */
+__device__ int64_t ILog(int64_t y)
+{
+    constexpr int TERMS[] = {3, 5, 7, 9, 11, 13};
+    const int64_t z = RDiv((y - ONE) * ONE, y + ONE);
+    const int64_t z2 = RDiv(z * z, ONE);
+    int64_t total = z, term = z;
+    for (const int n : TERMS) {
+        term = RDiv(term * z2, ONE);
+        total += RDiv(term, n);
+    }
+    return 2 * total;
+}
+
+/**
+ * The gates, one thread per (token, v head): beta = sigmoid(b), and
+ * alpha = exp(-A softplus(a + dt)) with A >= 0.
+ */
+__global__ void gates_kernel(const int64_t* b, const int64_t* a, const int64_t* dt,
+                             const int64_t* a_scale, int64_t* beta, int64_t* alpha,
+                             int tokens, int v_heads)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * v_heads) return;
+    const int h = i % v_heads;
+    const int64_t bv = b[i];
+    const int64_t e = IExpNeg(bv < 0 ? bv : -bv);
+    const int64_t sig = RDiv(ONE * ONE, ONE + e);
+    beta[i] = bv >= 0 ? sig : ONE - sig;
+    const int64_t x = a[i] + dt[h];
+    const int64_t ax = x < 0 ? -x : x;
+    const int64_t ee = IExpNeg(-ax);
+    const int64_t ln = ILog(min(ONE + ee, 2 * ONE));
+    const int64_t sp = x >= 0 ? x + ln : ln;
+    alpha[i] = IExpNeg(RDiv(a_scale[h] * sp, ONE));
+}
+
 bool Upload(int64_t*& dst, const std::vector<int64_t>& src, std::string& error)
 {
     if (gpuMalloc(reinterpret_cast<void**>(&dst), src.size() * sizeof(int64_t)) != gpuSuccess) {
@@ -287,6 +353,57 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
     gpuFree(d_beta);
     gpuFree(d_state);
     gpuFree(d_o);
+    return ok;
+}
+
+bool L2NormRows(std::vector<int64_t>& x, size_t rows, size_t d, std::string& error)
+{
+    if (x.size() != rows * d) {
+        error = "the rows have the wrong shape";
+        return false;
+    }
+    int64_t* d_x = nullptr;
+    if (!Upload(d_x, x, error)) return false;
+    const int threads = 64;
+    const int blocks = (static_cast<int>(rows) + threads - 1) / threads;
+    l2norm_rows_kernel<<<blocks, threads>>>(d_x, static_cast<int>(rows), static_cast<int>(d));
+    bool ok = gpuDeviceSynchronize() == gpuSuccess &&
+              gpuMemcpy(x.data(), d_x, x.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+    if (!ok) error = "the l2norm kernel failed";
+    gpuFree(d_x);
+    return ok;
+}
+
+bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const std::vector<int64_t>& dt,
+           const std::vector<int64_t>& a_scale, size_t tokens, size_t v_heads,
+           std::vector<int64_t>& beta, std::vector<int64_t>& alpha, std::string& error)
+{
+    const size_t n = tokens * v_heads;
+    if (b.size() != n || a.size() != n || dt.size() != v_heads || a_scale.size() != v_heads) {
+        error = "the gates have the wrong shape";
+        return false;
+    }
+    beta.assign(n, 0);
+    alpha.assign(n, 0);
+    int64_t *d_b = nullptr, *d_a = nullptr, *d_dt = nullptr, *d_as = nullptr, *d_beta = nullptr, *d_alpha = nullptr;
+    bool ok = Upload(d_b, b, error) && Upload(d_a, a, error) && Upload(d_dt, dt, error) &&
+              Upload(d_as, a_scale, error) && Upload(d_beta, beta, error) && Upload(d_alpha, alpha, error);
+    if (ok) {
+        const int threads = 64;
+        const int blocks = (static_cast<int>(n) + threads - 1) / threads;
+        gates_kernel<<<blocks, threads>>>(d_b, d_a, d_dt, d_as, d_beta, d_alpha,
+                                         static_cast<int>(tokens), static_cast<int>(v_heads));
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(beta.data(), d_beta, n * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+             gpuMemcpy(alpha.data(), d_alpha, n * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the gates kernel failed";
+    }
+    gpuFree(d_b);
+    gpuFree(d_a);
+    gpuFree(d_dt);
+    gpuFree(d_as);
+    gpuFree(d_beta);
+    gpuFree(d_alpha);
     return ok;
 }
 

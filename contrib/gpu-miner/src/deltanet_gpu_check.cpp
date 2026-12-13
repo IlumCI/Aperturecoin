@@ -17,6 +17,7 @@
 #include "deltanet_gpu_common.h"
 
 #include <model/deltanet.h>
+#include <model/intmodel.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -113,6 +114,54 @@ bool RunBwdCase(size_t tokens, size_t k_heads, size_t v_heads, size_t dk, size_t
            Check("dalpha", d_da, h_da) && Check("dbeta", d_db, h_db) && Check("dstate0", d_ds, h_ds);
 }
 
+bool RunNormCase(size_t rows, size_t d)
+{
+    Xorshift rng;
+    rng.s = 0x2545f4914f6cdd1dULL;
+    std::vector<int64_t> x(rows * d);
+    // Spread the magnitudes: the shift in the norm is the range-dependent part.
+    for (size_t i = 0; i < x.size(); ++i) x[i] = rng.Next(8 * ONE) - 4 * ONE;
+    std::vector<int64_t> dev = x;
+    std::string error;
+    if (!deltanet_gpu::L2NormRows(dev, rows, d, error)) {
+        std::fprintf(stderr, "device l2norm failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> host = x;
+    for (size_t r = 0; r < rows; ++r) {
+        std::vector<int64_t> row(host.begin() + r * d, host.begin() + (r + 1) * d);
+        deltanet::L2Norm(row);
+        std::copy(row.begin(), row.end(), host.begin() + r * d);
+    }
+    return Check("l2norm", dev, host);
+}
+
+bool RunGatesCase(size_t tokens, size_t v_heads)
+{
+    Xorshift rng;
+    rng.s = 0x853c49e6748fea9bULL;
+    const size_t n = tokens * v_heads;
+    std::vector<int64_t> b(n), a(n), dt(v_heads), a_scale(v_heads);
+    for (auto& x : b) x = rng.Next(4 * ONE) - 2 * ONE;
+    for (auto& x : a) x = rng.Next(4 * ONE) - 2 * ONE;
+    for (auto& x : dt) x = rng.Next(2 * ONE) - ONE;
+    for (auto& x : a_scale) x = -(ONE / 4 + rng.Next(ONE));
+    std::vector<int64_t> dev_beta, dev_alpha;
+    std::string error;
+    if (!deltanet_gpu::Gates(b, a, dt, a_scale, tokens, v_heads, dev_beta, dev_alpha, error)) {
+        std::fprintf(stderr, "device gates failed: %s\n", error.c_str());
+        return false;
+    }
+    std::vector<int64_t> host_beta(n), host_alpha(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t h = i % v_heads;
+        host_beta[i] = intmodel::Sigmoid(b[i]);
+        const int64_t sp = deltanet::Softplus(a[i] + dt[h]);
+        host_alpha[i] = intmodel::IExpNeg(intmodel::RDiv(a_scale[h] * sp, ONE));
+    }
+    return Check("beta", dev_beta, host_beta) && Check("alpha", dev_alpha, host_alpha);
+}
+
 } // namespace
 
 int main()
@@ -152,6 +201,11 @@ int main()
     if (!RunBwdCase(2, 1, 2, 4, 4, true)) return 1;
     if (!RunBwdCase(5, 2, 4, 8, 8, false)) return 1;
     if (!RunBwdCase(3, 1, 3, 16, 16, true)) return 1;
+
+    if (!RunNormCase(5, 8)) return 1;
+    if (!RunNormCase(3, 32)) return 1;
+    if (!RunGatesCase(4, 2)) return 1;
+    if (!RunGatesCase(3, 8)) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;

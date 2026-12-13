@@ -138,19 +138,10 @@ void DeltaNetCore(const apm::Model& model, const std::string& p, size_t T,
     }
     const apm::Tensor& cw = *model.Get(p + "conv.q");
     const apm::Tensor& cs = *model.Get(p + "conv.s");
-    Mat conv(T * CH, 0);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t j = 0; j < KW; ++j) {
-            if (t < j) continue;
-            for (size_t ch = 0; ch < CH; ++ch) {
-                conv[t * CH + ch] += static_cast<int64_t>(cw.i8()[j * CH + ch]) * mixed[(t - j) * CH + ch];
-            }
-        }
-    }
-    for (size_t i = 0; i < conv.size(); ++i) {
-        const int64_t e = cs.i64(i % CH);
-        conv[i] = e >= 0 ? (conv[i] << e) : RDiv(conv[i], int64_t{1} << -e);
-    }
+    std::vector<int64_t> w_counts(CH * KW), exponents(CH);
+    for (size_t i = 0; i < w_counts.size(); ++i) w_counts[i] = cw.i8()[i];
+    for (size_t ch = 0; ch < CH; ++ch) exponents[ch] = cs.i64(ch);
+    Mat conv = deltanet::Conv1dCausalWeighted(mixed, T, CH, w_counts, KW, exponents);
     if (cache) cache->conv = conv;
     for (size_t i = 0; i < conv.size(); ++i) conv[i] = Silu(conv[i]);
 

@@ -263,6 +263,31 @@ void DeltaRuleBwd(const std::vector<int64_t>& q, const std::vector<int64_t>& k, 
     d_state0 = dS;
 }
 
+std::vector<int64_t> Conv1dCausalWeighted(const std::vector<int64_t>& x, size_t rows, size_t channels,
+                                         const std::vector<int64_t>& w_counts, size_t taps,
+                                         const std::vector<int64_t>& exponents)
+{
+    assert(x.size() == rows * channels && w_counts.size() == taps * channels);
+    assert(exponents.size() == channels);
+    std::vector<int64_t> acc(rows * channels, 0);
+    for (size_t t = 0; t < rows; ++t) {
+        for (size_t j = 0; j < taps; ++j) {
+            if (t < j) continue;
+            for (size_t c = 0; c < channels; ++c) {
+                acc[t * channels + c] += w_counts[j * channels + c] * x[(t - j) * channels + c];
+            }
+        }
+    }
+    for (size_t t = 0; t < rows; ++t) {
+        for (size_t c = 0; c < channels; ++c) {
+            const int64_t e = exponents[c];
+            acc[t * channels + c] = e >= 0 ? (acc[t * channels + c] << e)
+                                          : intmodel::RDiv(acc[t * channels + c], int64_t{1} << -e);
+        }
+    }
+    return acc;
+}
+
 std::vector<int64_t> Conv1dCausalBwd(const std::vector<int64_t>& x, size_t rows, size_t channels,
                                     const std::vector<int64_t>& w, size_t taps,
                                     const std::vector<int64_t>& dy,
