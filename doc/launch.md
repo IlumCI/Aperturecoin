@@ -72,9 +72,20 @@ What to decide before the date
   assets).
 - The development fund's key holders and the ceremony date.
 - The elastic ceiling and the dispute window's unit.
-- Whether the epoch advances at launch or the chain launches as a
-  single-epoch chain. If it is the latter, say so in the release notes,
-  because the model then does not advance until a planned fork.
+
+Decided (2026-12-13):
+
+- **The Jan 1 launch is without the epoch's automatic advance.** It is the
+  first upgrade after launch, and the release notes must say so.
+- **An epoch is a fixed number of steps**, and at its boundary the chain
+  adopts the latest settled model if there is one, otherwise it keeps
+  training the same one.
+- **Families compete; any family's model result can win.** The rules are in
+  `doc/research-market.md`, "Which family's result becomes the model":
+  eligible only if the result is a model, measured by each family's own
+  relative improvement, margin first, the chain's held-out gate last.
+- **The epoch's corpus is the adopted round's corpus**, which the settlement
+  must carry.
 
 Operational checklist
 ---------------------

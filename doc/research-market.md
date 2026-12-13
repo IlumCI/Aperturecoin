@@ -98,9 +98,9 @@ Architecture
 - **Disbursement.** Only settlement transactions valid under section 4 can pay
   out. Payouts are limited per epoch (2,016 blocks) to
   `min(pool_balance × 20%, accrued in the previous epoch × 2)`.
-- **Schedule.** `research_bps` starts at 1,000 and rises to 1,500 then 2,500
-  through two BIP9 deployments, `RESEARCH_15` and `RESEARCH_25`. Raising the
-  share restricts the coinbase further, so each step is a soft fork.
+- **Schedule.** `research_bps` is 250 at launch (the owner's choice; see
+  `doc/economics.md`). Raising it restricts the coinbase further, so each
+  step is a soft fork, and a step is planned rather than implied.
 
 ### 2. Families and challenges
 
@@ -116,6 +116,38 @@ release, so there is no on-chain governance token.
 | **M1** | **ML** | **A training round for the pinned student**: the spec's knobs, run from the pinned incumbent on the pinned corpus | A validation shard selected from a sealed pool index by a later block hash | **Held-out loss or bits per byte** (continuous - see below) |
 | **M2** | **ML** | Compression or a language model under a size cap | Text appearing after the deadline in a pinned public feed; each committee member snapshots it independently and they must agree on the hash | Bits per byte |
 | **M3** | **ML** | **A training recipe for the flagship** - code, config and process trace - run by the evaluator from scratch on a pinned train split within a FLOP budget | A validation shard from a sealed pool index | The flagship's task score against the pinned graders |
+
+### Which family's result becomes the model
+
+The families compete for the chain's model, and the competition's rules are
+the part that has to be written down, because the families do not share a
+metric:
+
+- **Eligibility.** Only a family whose submission *is* a model can win: the
+  protocol families that produce a weights root. A kernel family's result
+  (a faster kernel, a broken assumption) is paid for but never adopted as
+  the model, however large its improvement.
+- **The measure is each family's own.** A candidate is scored by its
+  relative improvement over its family's record - `(record - score) / record`
+  for a lower-is-better metric, the mirror for higher-is-better
+  (`RelativeImprovement`, `src/research/pool.cpp`). That is what makes the
+  tracks comparable: a family's score is only ever compared with its own
+  history, never with another family's absolute number.
+- **The margin still applies.** A settlement is only valid if it beats its
+  family's record by the family's significance margin, so a candidate has
+  already cleared its own noise floor before it competes across families.
+- **The chain's own held-out gate is the final word.** Different families
+  evaluate on different held-out data, so the cross-family comparison is a
+  *screening*, not a decision: the candidate is adopted only after the
+  chain's pinned held-out evaluation (the epoch's `eval_root`) passes it.
+  That field is not in the spec yet, and the adoption rule cannot be
+  complete without it.
+- **Ties.** The earlier settlement wins; at equal settlement heights, the
+  lower round id.
+
+The epoch's corpus is the adopted round's corpus, so the settlement has to
+carry the corpus root (it currently carries the result root and the inputs'
+commitment only). That is a settlement field to add with the adoption rule.
 
 **M1's metric is continuous, and that is not a detail.** The pinned student is
 at most about 0.5B parameters. A model that size scores near the floor on the
