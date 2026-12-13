@@ -110,12 +110,19 @@ class ResearchDisputeTest(BitcoinTestFramework):
         self.log.info("A round commits, and the reveal window passes")
         commitment = bytes(range(32))
         self.send_marker(node, [CTxOut(0, CScript(RoundCommit(7, commitment).marker_script()))])
-        node.generatetoaddress(REVEAL_WINDOW + 1, addr)
+        node.generatetoaddress(1, addr)
+        commit_height = node.getblockcount()
+        node.generatetoaddress(REVEAL_WINDOW + 6, addr)
 
         self.log.info("The settlement: two drawn, one signs")
-        drawn = sample_committee(bytes(32), bonds, COMMITTEE)
+        # The seed is the chain's, not the submitter's: the hash of the block
+        # six after the reveal deadline (doc/research-market.md). The node
+        # refuses a settlement whose seed is anything else.
+        seed = bytes.fromhex(node.getblockhash(commit_height + REVEAL_WINDOW + 6))[::-1]
+        drawn = sample_committee(seed, bonds, COMMITTEE)
         payout = CScript(bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"]))
-        att = Attestation(7, FIRST_RESULT, -100, HELDOUT, submitter_hash=blake3(payout), committee_hash=blake3(payout))
+        att = Attestation(7, FIRST_RESULT, -100, HELDOUT, seed=seed, submitter_hash=blake3(payout),
+                          committee_hash=blake3(payout))
         sig = sign_schnorr(by_xonly[order[drawn[0]]].get_bytes(), blake3(att.encode()))
         self.send_marker(node, [CTxOut(0, CScript(self.settlement_script(0, att, [sig], payout, payout)))])
         node.generatetoaddress(1, addr)

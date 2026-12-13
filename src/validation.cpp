@@ -2201,6 +2201,21 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
                                      "the reveal deadline has not passed");
             }
+            // The committee's seed is the chain's, not the submitter's: the
+            // hash of the block six after the reveal deadline
+            // (doc/research-market.md, "Held-out draw"). Nothing else would
+            // stop a submitter grinding the seed until the draw - and the
+            // held-out set that derives from it - is favorable.
+            const int seed_height = snapshot_height + 6;
+            const CBlockIndex* seed_index = ::ChainActive()[seed_height];
+            if (!seed_index || seed_height >= pindex->nHeight) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
+                                     "the seed block is not in the chain");
+            }
+            if (settlement.att.seed != seed_index->GetBlockHash()) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-powv3-settlement",
+                                     "the seed is not the chain's");
+            }
             research::RegistrySnapshot snapshot;
             // The registry has to outlive the loop: a reference to a member of a
             // temporary is not lifetime-extended by the range-for.

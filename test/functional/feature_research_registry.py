@@ -161,10 +161,15 @@ class ResearchRegistryTest(BitcoinTestFramework):
 
         self.log.info("The reveal deadline passes")
         node.generatetoaddress(REVEAL_WINDOW, addr)
+        # The seed block: six after the reveal deadline. The committee's seed
+        # is the chain's, not the submitter's (doc/research-market.md), and
+        # the node refuses a settlement that names another.
+        node.generatetoaddress(6, addr)
+        seed7 = bytes.fromhex(node.getblockhash(node.getblockcount()))[::-1]
 
         self.log.info("A round settles, signed by the committee the registry gives")
         committee_script = CScript(bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"]))
-        att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)),
+        att = Attestation(7, bytes.fromhex(STUDENT_ROOT), -123456789, bytes(range(32, 64)), seed=seed7,
                           submitter_hash=blake3(owner), committee_hash=blake3(committee_script))
         sig = sign_schnorr(key.get_bytes(), blake3(att.encode()))
         self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att, [sig], owner, committee_script)))])
@@ -194,7 +199,9 @@ class ResearchRegistryTest(BitcoinTestFramework):
         self.log.info("A second round improves the record, and the coinbase pays it")
         self.send_outputs(node, [CTxOut(0, CScript(RoundCommit(8, commitment).marker_script()))])
         node.generatetoaddress(REVEAL_WINDOW + 1, addr)
-        att2 = Attestation(8, bytes.fromhex(STUDENT_ROOT), -200000000, bytes(range(32, 64)),
+        node.generatetoaddress(6, addr)
+        seed8 = bytes.fromhex(node.getblockhash(node.getblockcount()))[::-1]
+        att2 = Attestation(8, bytes.fromhex(STUDENT_ROOT), -200000000, bytes(range(32, 64)), seed=seed8,
                            submitter_hash=blake3(owner), committee_hash=blake3(committee_script))
         sig2 = sign_schnorr(key.get_bytes(), blake3(att2.encode()))
         self.send_outputs(node, [CTxOut(0, CScript(settlement_script(0, att2, [sig2], owner, committee_script)))])

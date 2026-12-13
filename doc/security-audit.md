@@ -60,17 +60,17 @@ Open
    same round can be settled under whichever family's record is weakest.
    Closing it means the family in the commit (a format change) or a rule
    that the settlement's family is part of what the committee signs.
-9. **The committee's seed is the submitter's choice (high).** The
+9. **The committee's seed was the submitter's choice (high) - fixed.** The
    attestation carries `seed`, the committee is sampled from the registry
-   with it, and nothing checks it against the chain. A submitter can grind
-   the seed until the draw is favorable - and with a modest share of the
-   bonds the odds per draw are small but the draws are free, so the capture
-   is cheap. The same seed selects the held-out set, so it is ground twice
-   over. `doc/research-market.md` already says what the seed should be: the
-   hash of the block at `reveal_deadline + 6`. The fix is to check it in
-   `ConnectBlock` (the block index is there) and to make the functional
-   tests that submit settlements compute it; the SDK's settlement builders
-   take it as an argument today.
+   with it, and nothing checked it against the chain, so a submitter could
+   grind the seed until the draw - and the held-out set that derives from it
+   - was favorable, for free. `ConnectBlock` now requires it to be the hash
+   of the block at `reveal_deadline + 6`
+   (`doc/research-market.md`'s own rule), and the two functional tests that
+   submit settlements compute it from the node. The negative case (a
+   settlement naming another seed in a block) has no test yet: it needs a
+   hand-built block, since the invalid settlement would stall the mempool's
+   miner.
 10. **The held-out hash is not checked against a chain-derived set
    (medium).** It is in the signed statement and in the record, but no rule
    ties it to a selection the submitter cannot choose. It needs 9's seed
@@ -114,6 +114,9 @@ The gaps this sweep leaves
 - The pool's paid wiring is unit-tested at the registry, not end to end on a
   chain; a functional test that settles a round and checks the next block's
   budget is the missing piece.
+- The seed rule's refusal (a settlement with another seed inside a block) is
+  not tested; the two functional tests pin the derivation by accepting a
+  settlement that names the chain's seed.
 - The duplicate-settlement and shared-script rules are not exercised by a
   functional test.
 - The sweep covered the chain's own code (the model and profile, the
