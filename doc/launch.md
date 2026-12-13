@@ -1,0 +1,91 @@
+Launch checklist
+================
+
+Status: **the code is ready to run a v3 chain; the chain's own parameters
+are not set.** This is the list of what has to be true before a public
+launch, grounded in what the node actually checks (`src/init.cpp`,
+`src/chainparams.cpp`). The target is 2027-01-01; nothing here is dated by
+the code, so the list can be worked in any order except where it says
+otherwise.
+
+What a node needs to start on mainnet
+------------------------------------
+
+`CMainParams` activates ApertureMatMul v3 at height 1 (`nPowV3Height = 1`),
+and the node refuses to start until all of these exist:
+
+1. **The epoch's corpus root and length** (`powV3CorpusRoot`,
+   `powV3CorpusLen`) and **the student's weights root** (`powV3WeightsRoot`).
+   They are empty today, and `init.cpp` stops with "the epoch is not
+   announced".
+2. **The model file** (`-powv3model=<file.apm>`), whose root must be the
+   chain's `powV3WeightsRoot`. The node checks it and refuses a different
+   one.
+3. **The corpus file** (`-powv3corpus=<file>`), whose Merkle root must be the
+   chain's `powV3CorpusRoot`.
+4. **The development fund script**, currently a placeholder
+   (`OP_RETURN "DEVFUND"`, unspendable) - it must be the published multisig
+   P2WSH.
+5. The genesis parameters: the timestamp and the mined nonce, with the pinned
+   `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`).
+
+The order matters: the development fund script is part of the genesis
+coinbase, so the key ceremony comes before the genesis is re-mined.
+
+The genesis timestamp
+---------------------
+
+It is `nTime` in `CreateGenesisBlock(...)` in `CMainParams`. For a New
+Year's launch the natural value is **2027-01-01 00:00:00 UTC, 1798761600**.
+It has to be in the past when the first block is mined (the first block's
+time must exceed it), so it is a birthday, not a deadline. Testnet uses one
+second later by convention. Do not set it until the dev fund script is final:
+both go into the genesis hash.
+
+Consensus work still open
+-------------------------
+
+These are the plan's critical path (`doc/pouw-v3.md`, section 3 of the
+collective-training plan), and they gate whether the chain's model advances
+and whether a big model's work is verifiable:
+
+1. **The epoch's activation rule.** The chain has no record of accepted
+   rounds that moves the epoch forward: the student is checked against the
+   round named in the parameters at the activation height
+   (`CheckEpochStudent`), and nothing advances from there. The epoch's spec
+   is a static chain parameter. This is the piece that makes mining actually
+   train the flagship.
+2. **Sampled verification and the re-pointed fraud proof.** Needs the sample
+   rate, the slashing rule and the dispute window's unit (blocks or a
+   duration under elastic time).
+3. **The model store.** The root pinning and the local check exist
+   (`-powv3model`, `roundmodel`); fetching the weights by root from peers is
+   the missing half. For a launch where every miner is handed the file, it is
+   not a blocker.
+4. **The elastic block interval's ceiling** and whether idle means no
+   blocks.
+
+What to decide before the date
+-----------------------------
+
+- The first epoch's corpus and student, and their roots (the owner's
+  assets).
+- The development fund's key holders and the ceremony date.
+- The elastic ceiling and the dispute window's unit.
+- Whether the epoch advances at launch or the chain launches as a
+  single-epoch chain. If it is the latter, say so in the release notes,
+  because the model then does not advance until a planned fork.
+
+Operational checklist
+---------------------
+
+- Seed nodes and DNS names, with the mainnet P2P port.
+- Signed release binaries for the platforms miners use, and the docs to join
+  (build, `-powv3model`, `-powv3corpus`, mining).
+- The explorer re-pointed at the new genesis (`https://explorer.aperture.institute`
+  is deployed).
+- The Pi services (`aperture-explorer`, `aperture-cloudflared`) restarted only
+  if they are `aperture-*`, never the owner's other units.
+- A regtest rehearsal of the whole flow with the launch parameters, and the
+  full test suite green (`modelprofile_tests`, the functional tests, the
+  Python model tests, the GPU check).
