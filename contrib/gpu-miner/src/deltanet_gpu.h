@@ -66,6 +66,18 @@ bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const s
            const std::vector<int64_t>& a_scale, size_t tokens, size_t v_heads,
            std::vector<int64_t>& beta, std::vector<int64_t>& alpha, std::string& error);
 
+/**
+ * The backward of one weight matmul on the device: the input's gradient and
+ * the weights'. `w` is the int8 weights (dout x din), `ws_exponents` their
+ * per-output-channel exponents, `m` the forward's per-group activation
+ * scales, `group` the profile's grouping and `ws_shift` the Q30 shift.
+ */
+bool LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
+               const std::vector<int64_t>& x, const std::vector<int8_t>& w,
+               const std::vector<int64_t>& ws_exponents, size_t T, size_t din, size_t dout,
+               unsigned group, int64_t qmax, int64_t ws_shift, std::vector<int64_t>& dx,
+               std::vector<int64_t>& dw, std::string& error);
+
 /** The L2 norm's input gradient on the device, per row. */
 bool L2NormBwdRows(const std::vector<int64_t>& x, const std::vector<int64_t>& den,
                    const std::vector<int64_t>& dy, size_t rows, size_t d,

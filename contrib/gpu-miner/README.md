@@ -62,8 +62,9 @@ against the node's own functions and primitives; the recurrence's backward
 is checked against `DeltaRuleBwd`; and the whole linear-attention half is
 assembled from them (with the device weight-matmul path for the
 projections) and compared with the node's
-`IntModel::LinearAttentionForward`. Exit codes: 0 passed, 1 mismatch, 77
-no GPU.
+`IntModel::LinearAttentionForward`. The generic weight-matmul backward is
+checked against the node's `LinearBwd` as well (the input's gradient and the
+weights'). Exit codes: 0 passed, 1 mismatch, 77 no GPU.
 
 `gpu_selftest`
 --------------
@@ -153,8 +154,9 @@ against the node's own functions and primitives; the recurrence's backward
 is checked against `DeltaRuleBwd`; and the whole linear-attention half is
 assembled from them (with the device weight-matmul path for the
 projections) and compared with the node's
-`IntModel::LinearAttentionForward`. Exit codes: 0 passed, 1 mismatch, 77
-no GPU.
+`IntModel::LinearAttentionForward`. The generic weight-matmul backward is
+checked against the node's `LinearBwd` as well (the input's gradient and the
+weights'). Exit codes: 0 passed, 1 mismatch, 77 no GPU.
 
 Measured on an RTX 3050 Laptop (sm_86), CUDA 13.5, 2026-12-03: the device's
 hash is bit-identical to the node's reference at every dimension, and the

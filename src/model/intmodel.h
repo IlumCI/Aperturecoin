@@ -148,6 +148,18 @@ public:
     void LinearAttentionForward(uint32_t l, std::vector<int64_t>& x, size_t T) const;
 
     /**
+     * The backward of one weight matmul, for the cross-hardware check: the
+     * gradient of its input and the raw gradient of its weights.
+     *
+     * `dy` is the output's gradient, `m` the forward's per-group activation
+     * scales and `x` the forward's input; `op` names the matmul.
+     */
+    void WeightMatmulBackward(uint16_t op, const std::vector<int64_t>& dy,
+                              const std::vector<int64_t>& m, const std::vector<int64_t>& x,
+                              size_t T, std::vector<int64_t>& dx,
+                              std::vector<int64_t>& dw) const;
+
+    /**
      * The decoder head's logits for the last token, one per vocabulary entry
      * (Q16). The v1 decoder profile only (doc/protocol-model-v3.md).
      */

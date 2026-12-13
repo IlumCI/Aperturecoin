@@ -433,6 +433,52 @@ __global__ void gated_norm_bwd_kernel(const int64_t* dy, const int64_t* o, const
     }
 }
 
+__device__ int64_t WeightScaleDev(const int64_t* ws, int o, int ws_shift)
+{
+    const int64_t e = ws[o] + ws_shift;
+    return (e < 0 || e > 62) ? 0 : (int64_t{1} << e);
+}
+
+/** dacc[t][o][g] = rdiv(rdiv(dy * s, 2^shift) * m_g, qmax), one thread each. */
+__global__ void linear_bwd_dacc_kernel(const int64_t* dy, const int64_t* m, const int64_t* ws,
+                                      int64_t* dacc, int T, int dout, int ng, int qmax, int ws_shift)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * dout * ng) return;
+    const int g = idx % ng;
+    const int o = (idx / ng) % dout;
+    const int t = idx / (ng * dout);
+    const int64_t s = WeightScaleDev(ws, o, ws_shift);
+    dacc[idx] = RDiv(RDiv(dy[t * dout + o] * s, int64_t{1} << ws_shift) * m[t * ng + g], qmax);
+}
+
+/** dx[t][k] = rdiv(sum_o dacc * w, m_g), one thread per (t, k). */
+__global__ void linear_bwd_dx_kernel(const int64_t* dacc, const int8_t* w, const int64_t* m,
+                                    int64_t* dx, int T, int din, int dout, int ng, int group, int qmax)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * din) return;
+    const int t = idx / din;
+    const int kk = idx % din;
+    const int g = kk / group;
+    int64_t acc = 0;
+    for (int o = 0; o < dout; ++o) acc += dacc[(t * dout + o) * ng + g] * w[o * din + kk];
+    dx[idx] = RDiv(acc * qmax, m[t * ng + g]);
+}
+
+/** dw[o][k] = sum_t dy[t][o] * x[t][k], one thread per (o, k). */
+__global__ void linear_bwd_dw_kernel(const int64_t* dy, const int64_t* x, int64_t* dw,
+                                    int T, int din, int dout)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= dout * din) return;
+    const int o = idx / din;
+    const int kk = idx % din;
+    int64_t acc = 0;
+    for (int t = 0; t < T; ++t) acc += dy[t * dout + o] * x[t * din + kk];
+    dw[idx] = acc;
+}
+
 bool Upload(int64_t*& dst, const std::vector<int64_t>& src, std::string& error)
 {
     if (gpuMalloc(reinterpret_cast<void**>(&dst), src.size() * sizeof(int64_t)) != gpuSuccess) {
@@ -620,6 +666,68 @@ bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const s
     gpuFree(d_as);
     gpuFree(d_beta);
     gpuFree(d_alpha);
+    return ok;
+}
+
+bool LinearBwd(const std::vector<int64_t>& dy, const std::vector<int64_t>& m,
+               const std::vector<int64_t>& x, const std::vector<int8_t>& w,
+               const std::vector<int64_t>& ws_exponents, size_t T, size_t din, size_t dout,
+               unsigned group, int64_t qmax, int64_t ws_shift, std::vector<int64_t>& dx,
+               std::vector<int64_t>& dw, std::string& error)
+{
+    const size_t ng = din / group;
+    if (dy.size() != T * dout || m.size() != T * ng || x.size() != T * din ||
+        w.size() != dout * din || ws_exponents.size() != dout) {
+        error = "the matmul backward's inputs have the wrong shape";
+        return false;
+    }
+    dx.assign(T * din, 0);
+    dw.assign(dout * din, 0);
+    std::vector<int64_t> dacc(T * dout * ng, 0);
+    int64_t *d_dy = nullptr, *d_m = nullptr, *d_x = nullptr, *d_ws = nullptr, *d_dacc = nullptr,
+            *d_dx = nullptr, *d_dw = nullptr;
+    int8_t* d_w = nullptr;
+    bool ok = Upload(d_dy, dy, error) && Upload(d_m, m, error) && Upload(d_x, x, error) &&
+              Upload(d_ws, ws_exponents, error) && Upload(d_dacc, dacc, error) &&
+              Upload(d_dx, dx, error) && Upload(d_dw, dw, error);
+    if (ok &&
+        gpuMalloc(reinterpret_cast<void**>(&d_w), w.size() * sizeof(int8_t)) == gpuSuccess &&
+        gpuMemcpy(d_w, w.data(), w.size() * sizeof(int8_t), gpuMemcpyHostToDevice) == gpuSuccess) {
+        const int threads = 256;
+        {
+            const int n = static_cast<int>(T * dout * ng);
+            linear_bwd_dacc_kernel<<<(n + threads - 1) / threads, threads>>>(
+                d_dy, d_m, d_ws, d_dacc, static_cast<int>(T), static_cast<int>(dout),
+                static_cast<int>(ng), static_cast<int>(qmax), static_cast<int>(ws_shift));
+        }
+        {
+            const int n = static_cast<int>(T * din);
+            linear_bwd_dx_kernel<<<(n + threads - 1) / threads, threads>>>(
+                d_dacc, d_w, d_m, d_dx, static_cast<int>(T), static_cast<int>(din),
+                static_cast<int>(dout), static_cast<int>(ng), static_cast<int>(group),
+                static_cast<int>(qmax));
+        }
+        {
+            const int n = static_cast<int>(dout * din);
+            linear_bwd_dw_kernel<<<(n + threads - 1) / threads, threads>>>(
+                d_dy, d_x, d_dw, static_cast<int>(T), static_cast<int>(din), static_cast<int>(dout));
+        }
+        ok = gpuDeviceSynchronize() == gpuSuccess &&
+             gpuMemcpy(dx.data(), d_dx, dx.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess &&
+             gpuMemcpy(dw.data(), d_dw, dw.size() * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "the matmul backward kernel failed";
+    } else if (ok) {
+        error = "device allocation failed";
+        ok = false;
+    }
+    gpuFree(d_dy);
+    gpuFree(d_m);
+    gpuFree(d_x);
+    gpuFree(d_w);
+    gpuFree(d_ws);
+    gpuFree(d_dacc);
+    gpuFree(d_dx);
+    gpuFree(d_dw);
     return ok;
 }
 

@@ -189,6 +189,44 @@ bool Project(const apm::Model& model, const std::string& base, const std::vector
  * The linear-attention half of a hybrid layer assembled on the device, and
  * compared with the node's LinearAttentionForward.
  */
+bool RunLinearBwdCase()
+{
+    // The hybrid fixture's first op: the weights and their exponents come
+    // from the model, and the node's WeightMatmulBackward is the reference.
+    std::string error;
+    auto tensors = std::make_unique<apm::Model>();
+    if (!tensors->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    auto owned = std::make_unique<apm::Model>();
+    if (!owned->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    intmodel::IntModel node;
+    if (!node.Init(std::move(owned), error)) return false;
+    const apm::Config& c = node.Config();
+    const size_t H = c.hidden_size;
+    const size_t dout = c.linear_attention_k_heads * c.linear_attention_key_dim;
+    const size_t T = 9, ng = H / 256;
+    Xorshift rng;
+    rng.s = 0x510e527fade682d1ULL;
+    std::vector<int64_t> dy(T * dout), m(T * ng), x(T * H);
+    for (auto& e : dy) e = rng.Next(2 * ONE) - ONE;
+    for (auto& e : m) e = ONE / 2 + rng.Next(ONE);
+    for (auto& e : x) e = rng.Next(2 * ONE) - ONE;
+    std::vector<int64_t> h_dx, h_dw;
+    node.WeightMatmulBackward(0, dy, m, x, T, h_dx, h_dw);
+
+    std::vector<int8_t> w(dout * H);
+    std::vector<int64_t> exps(dout);
+    const apm::Tensor* wq = tensors->Get("layers.0.q_proj.q");
+    const apm::Tensor* wsc = tensors->Get("layers.0.q_proj.s");
+    for (size_t i = 0; i < w.size(); ++i) w[i] = wq->i8()[i];
+    for (size_t i = 0; i < dout; ++i) exps[i] = wsc->i64(i);
+    std::vector<int64_t> d_dx, d_dw;
+    if (!deltanet_gpu::LinearBwd(dy, m, x, w, exps, T, H, dout, 256, 95, 30, d_dx, d_dw, error)) {
+        std::fprintf(stderr, "device matmul backward failed: %s\n", error.c_str());
+        return false;
+    }
+    return Check("matmul bwd dx", d_dx, h_dx) && Check("matmul bwd dw", d_dw, h_dw);
+}
+
 bool RunHalfCase()
 {
     std::string error;
@@ -519,6 +557,7 @@ int main()
     if (!RunGatesBwdCase(3, 8)) return 1;
     if (!RunGatedNormBwdCase(3, 2, 8)) return 1;
     if (!RunGatedNormBwdCase(2, 3, 16)) return 1;
+    if (!RunLinearBwdCase()) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;

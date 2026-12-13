@@ -1789,6 +1789,13 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
 
 } // namespace
 
+void IntModel::WeightMatmulBackward(uint16_t op, const Mat& dy, const Mat& m, const Mat& x,
+                                    size_t T, Mat& dx, Mat& dw) const
+{
+    const size_t din = m_ops[op].d_in, dout = m_ops[op].d_out;
+    LinearBwd(dy, m, x, m_ops[op], *m_scales[op], T, din, dout, dx, dw);
+}
+
 bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTrace>& trace,
                               std::string& error) const
 {
