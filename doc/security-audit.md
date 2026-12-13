@@ -60,6 +60,32 @@ Open
    same round can be settled under whichever family's record is weakest.
    Closing it means the family in the commit (a format change) or a rule
    that the settlement's family is part of what the committee signs.
+9. **The committee's seed is the submitter's choice (high).** The
+   attestation carries `seed`, the committee is sampled from the registry
+   with it, and nothing checks it against the chain. A submitter can grind
+   the seed until the draw is favorable - and with a modest share of the
+   bonds the odds per draw are small but the draws are free, so the capture
+   is cheap. The same seed selects the held-out set, so it is ground twice
+   over. `doc/research-market.md` already says what the seed should be: the
+   hash of the block at `reveal_deadline + 6`. The fix is to check it in
+   `ConnectBlock` (the block index is there) and to make the functional
+   tests that submit settlements compute it; the SDK's settlement builders
+   take it as an argument today.
+10. **The held-out hash is not checked against a chain-derived set
+   (medium).** It is in the signed statement and in the record, but no rule
+   ties it to a selection the submitter cannot choose. It needs 9's seed
+   binding first, and the family's held-out pool index on chain.
+11. **The dispute's re-sample seed is the dispute block's hash (low).** A
+   disputer who also mines that block can grind it, but the re-sampled
+   committee needs two thirds of 21, so the attack is only practical with a
+   large bond share. A seed from a block the disputer does not produce
+   would close it.
+
+Also noted, not a finding but a range assumption: `RDiv` computes `2a + b`
+in int64, so its caller must keep `a` below 2^62. The profile's shapes do;
+a future op with wider values would silently wrap (the Python reference
+would not), which is a consensus split rather than a crash. An explicit
+bound, or a checked variant for new code, is worth having.
 
 Checked and found sound
 -----------------------
@@ -72,9 +98,10 @@ Checked and found sound
 - The coinbase limit excludes the research share unless a settlement
   releases it, and the settlement's budget is recomputed per settlement with
   the block's earlier payouts subtracted.
-- The settlement's signatures, the committee draw, the snapshot, the vesting,
-  the dispute and the resolution are checked against the registry replayed at
-  the right height; the pool's arithmetic uses `__int128`.
+- The settlement's signatures, the committee draw (given the seed), the
+  snapshot, the vesting, the dispute and the resolution are checked against
+  the registry replayed at the right height; the pool's arithmetic uses
+  `__int128`; the resolution's draw excludes the first committee.
 - A bond can only be registered from its own creating transaction, once, and
   can only be spent by an unbond or a proven slash - the bond script is
   `OP_TRUE`, so that consensus rule is the whole authority, as documented.
