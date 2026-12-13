@@ -21,6 +21,14 @@
 
 #include "deltanet_gpu_common.h"
 
+namespace aperture_gpu_forward {
+// The device-side weight matmul, from aperture_gpu_forward.cu: a chain of ops
+// keeps its buffers on the device, so it calls the device form directly.
+void LinearOpDevice(const int64_t* d_in, const int8_t* d_w, const int64_t* d_wscale, size_t T, size_t din,
+                    size_t dout, unsigned group, int64_t qmax, int64_t ws_shift, int64_t* d_out,
+                    int8_t* d_q, int64_t* d_m, int32_t* d_acc);
+} // namespace aperture_gpu_forward
+
 #include <cstring>
 #include <stdexcept>
 
@@ -326,6 +334,57 @@ __global__ void delta_rule_kernel_reg(const int64_t* q, const int64_t* k, const 
  * node's L2Norm (src/model/deltanet.cpp), so one thread per row keeps the
  * arithmetic order and the result exact.
  */
+/** The row norm forward, exactly the node's RmsNormRowFwd. */
+__global__ void norm_rows_kernel(const int64_t* x, const int64_t* gain, int64_t* y, int64_t* rms_out,
+                                int rows, int d)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int64_t* const xr = x + static_cast<size_t>(r) * d;
+    int64_t* const yr = y + static_cast<size_t>(r) * d;
+    int64_t mx = 0;
+    for (int c = 0; c < d; ++c) mx = max(mx, xr[c] < 0 ? -xr[c] : xr[c]);
+    const int shift = max(BitLen(static_cast<uint64_t>(mx)) - 24, 0);
+    int64_t ss = 0;
+    for (int c = 0; c < d; ++c) {
+        const int64_t xs = xr[c] >> shift;
+        ss += xs * xs;
+    }
+    const int64_t mean = ss / d;
+    int64_t rms = ISqrt(mean + (EPS_Q32 >> min(2 * shift, 62)));
+    rms = max(rms, int64_t{1}) << shift;
+    if (rms_out) rms_out[r] = rms;
+    for (int c = 0; c < d; ++c) yr[c] = RDiv(xr[c] * gain[c], rms);
+}
+
+/** The conv's input: [q | k | v] per token, from the three projections. */
+__global__ void concat_qkv_kernel(const int64_t* qp, const int64_t* kp, const int64_t* vp, int64_t* mixed,
+                                 int tokens, int KD, int VD)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int CH = 2 * KD + VD;
+    if (idx >= tokens * CH) return;
+    const int t = idx / CH;
+    const int ch = idx % CH;
+    mixed[idx] = ch < KD ? qp[t * KD + ch]
+               : ch < 2 * KD ? kp[t * KD + ch - KD]
+                             : vp[t * VD + ch - 2 * KD];
+}
+
+/** The conv's output split back into q, k and v. */
+__global__ void split_qkv_kernel(const int64_t* conv, int64_t* q, int64_t* k, int64_t* v,
+                                int tokens, int KD, int VD)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int CH = 2 * KD + VD;
+    if (idx >= tokens * CH) return;
+    const int t = idx / CH;
+    const int ch = idx % CH;
+    if (ch < KD) q[t * KD + ch] = conv[idx];
+    else if (ch < 2 * KD) k[t * KD + ch - KD] = conv[idx];
+    else v[t * VD + ch - 2 * KD] = conv[idx];
+}
+
 __global__ void l2norm_rows_kernel(int64_t* x, int64_t* den_out, int rows, int d)
 {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -787,6 +846,178 @@ bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const s
     gpuFree(d_as);
     gpuFree(d_beta);
     gpuFree(d_alpha);
+    return ok;
+}
+
+bool LinearAttentionHalfChained(const HalfTensors& ts, const std::vector<int64_t>& x, size_t T,
+                                std::vector<int64_t>& y, std::string& error)
+{
+    const size_t H = ts.hidden, NK = ts.k_heads, NV = ts.v_heads;
+    const size_t DK = ts.key_dim, DV = ts.value_dim, KW = ts.conv_kernel;
+    const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+    const size_t ng = H / 256;
+    if (x.size() != T * H || ts.w_q.size() != H * KD || ts.w_v.size() != H * VD ||
+        ts.w_o.size() != H * VD || ts.conv_counts.size() != KW * CH ||
+        ts.conv_exponents.size() != CH || ts.norm_gain.size() != DV ||
+        ts.input_norm_gain.size() != H || ts.ws_q.size() != KD || ts.ws_v.size() != VD) {
+        error = "the chained half's inputs have the wrong shape";
+        return false;
+    }
+    // One workspace for the whole chain: nothing round-trips through the
+    // host between the kernels.
+    const size_t W = ts.w_q.size() + ts.w_k.size() + ts.w_v.size() + ts.w_z.size() + ts.w_b.size() +
+                     ts.w_a.size() + ts.w_o.size();
+    const size_t n_i64 = 2 * T * H + 2 * T * KD + 2 * T * VD + 2 * T * NV + T * CH * 3 + 2 * T * KD +
+                         T * VD + 2 * T * NK + 3 * T * NV + 2 * T * VD + T * NV + T * H + NV * DV * DK +
+                         ts.ws_q.size() + ts.ws_k.size() + ts.ws_v.size() + ts.ws_z.size() +
+                         ts.ws_b.size() + ts.ws_a.size() + ts.ws_o.size() + ts.conv_counts.size() +
+                         ts.conv_exponents.size() + ts.dt_bias.size() + ts.a_scale.size() +
+                         ts.norm_gain.size() + ts.input_norm_gain.size() + (W + 7) / 8;
+    int64_t* base = nullptr;
+    if (gpuMalloc(reinterpret_cast<void**>(&base), n_i64 * sizeof(int64_t)) != gpuSuccess) {
+        error = "device allocation failed";
+        return false;
+    }
+    int64_t* cur = base;
+    auto take = [&](size_t n) { int64_t* p = cur; cur += n; return p; };
+    auto put = [&](int64_t* dst, const std::vector<int64_t>& src) {
+        gpuMemcpy(dst, src.data(), src.size() * sizeof(int64_t), gpuMemcpyHostToDevice);
+    };
+    auto put_i8 = [&](int8_t* dst, const std::vector<int8_t>& src) {
+        gpuMemcpy(dst, src.data(), src.size() * sizeof(int8_t), gpuMemcpyHostToDevice);
+    };
+    int64_t* d_x = take(T * H);
+    int64_t* d_h = take(T * H);
+    int64_t* d_qp = take(T * KD);
+    int64_t* d_kp = take(T * KD);
+    int64_t* d_vp = take(T * VD);
+    int64_t* d_zp = take(T * VD);
+    int64_t* d_bp = take(T * NV);
+    int64_t* d_ap = take(T * NV);
+    int64_t* d_mixed = take(T * CH);
+    int64_t* d_conv = take(T * CH);
+    int64_t* d_conv_pre = take(T * CH);
+    int64_t* d_q = take(T * KD);
+    int64_t* d_k = take(T * KD);
+    int64_t* d_v = take(T * VD);
+    int64_t* d_q_den = take(T * NK);
+    int64_t* d_k_den = take(T * NK);
+    int64_t* d_beta = take(T * NV);
+    int64_t* d_alpha = take(T * NV);
+    int64_t* d_o = take(T * VD);
+    int64_t* d_on = take(T * VD);
+    int64_t* d_on_rms = take(T * NV);
+    int64_t* d_y = take(T * H);
+    int64_t* d_state = take(NV * DV * DK);
+    int8_t* d_wq = reinterpret_cast<int8_t*>(take((ts.w_q.size() + 7) / 8));
+    int8_t* d_wk = reinterpret_cast<int8_t*>(take((ts.w_k.size() + 7) / 8));
+    int8_t* d_wv = reinterpret_cast<int8_t*>(take((ts.w_v.size() + 7) / 8));
+    int8_t* d_wz = reinterpret_cast<int8_t*>(take((ts.w_z.size() + 7) / 8));
+    int8_t* d_wb = reinterpret_cast<int8_t*>(take((ts.w_b.size() + 7) / 8));
+    int8_t* d_wa = reinterpret_cast<int8_t*>(take((ts.w_a.size() + 7) / 8));
+    int8_t* d_wo = reinterpret_cast<int8_t*>(take((ts.w_o.size() + 7) / 8));
+    int64_t* d_sq = take(ts.ws_q.size());
+    int64_t* d_sk = take(ts.ws_k.size());
+    int64_t* d_sv = take(ts.ws_v.size());
+    int64_t* d_sz = take(ts.ws_z.size());
+    int64_t* d_sb = take(ts.ws_b.size());
+    int64_t* d_sa = take(ts.ws_a.size());
+    int64_t* d_so = take(ts.ws_o.size());
+    int64_t* d_cw = take(ts.conv_counts.size());
+    int64_t* d_ce = take(ts.conv_exponents.size());
+    int64_t* d_dt = take(ts.dt_bias.size());
+    int64_t* d_as = take(ts.a_scale.size());
+    int64_t* d_ng = take(ts.norm_gain.size());
+    int64_t* d_ig = take(ts.input_norm_gain.size());
+    put(d_x, x);
+    put_i8(d_wq, ts.w_q); put_i8(d_wk, ts.w_k); put_i8(d_wv, ts.w_v); put_i8(d_wz, ts.w_z);
+    put_i8(d_wb, ts.w_b); put_i8(d_wa, ts.w_a); put_i8(d_wo, ts.w_o);
+    put(d_sq, ts.ws_q); put(d_sk, ts.ws_k); put(d_sv, ts.ws_v); put(d_sz, ts.ws_z);
+    put(d_sb, ts.ws_b); put(d_sa, ts.ws_a); put(d_so, ts.ws_o);
+    put(d_cw, ts.conv_counts); put(d_ce, ts.conv_exponents);
+    put(d_dt, ts.dt_bias); put(d_as, ts.a_scale); put(d_ng, ts.norm_gain); put(d_ig, ts.input_norm_gain);
+    {
+        const std::vector<int64_t> zeros(NV * DV * DK, 0);
+        put(d_state, zeros);
+    }
+
+    // The matmul scratch, reused by every projection.
+    const size_t max_dout = std::max(std::max(KD, VD), std::max(NV, H));
+    int8_t* d_qq = nullptr;
+    int64_t* d_m = nullptr;
+    int32_t* d_acc = nullptr;
+    bool ok = gpuMalloc(reinterpret_cast<void**>(&d_qq), T * H * sizeof(int8_t)) == gpuSuccess &&
+              gpuMalloc(reinterpret_cast<void**>(&d_m), T * ng * sizeof(int64_t)) == gpuSuccess &&
+              gpuMalloc(reinterpret_cast<void**>(&d_acc), T * max_dout * ng * sizeof(int32_t)) == gpuSuccess;
+    if (!ok) {
+        error = "device allocation failed";
+        gpuFree(base);
+        return false;
+    }
+    const unsigned threads = 256;
+    const auto blocks_for = [](size_t n, unsigned th) { return static_cast<unsigned>((n + th - 1) / th); };
+    const auto blocks = [&](size_t n) { return blocks_for(n, 256); };
+    auto mm = [&](const int64_t* in, const int8_t* w, const int64_t* ws, size_t din, size_t dout, int64_t* out) {
+        aperture_gpu_forward::LinearOpDevice(in, w, ws, T, din, dout, 256, 95, 30, out, d_qq, d_m, d_acc);
+    };
+    norm_rows_kernel<<<blocks(T), threads>>>(d_x, d_ig, d_h, nullptr, static_cast<int>(T), static_cast<int>(H));
+    mm(d_h, d_wq, d_sq, H, KD, d_qp);
+    mm(d_h, d_wk, d_sk, H, KD, d_kp);
+    mm(d_h, d_wv, d_sv, H, VD, d_vp);
+    mm(d_h, d_wz, d_sz, H, VD, d_zp);
+    mm(d_h, d_wb, d_sb, H, NV, d_bp);
+    mm(d_h, d_wa, d_sa, H, NV, d_ap);
+    concat_qkv_kernel<<<blocks(T * CH), threads>>>(d_qp, d_kp, d_vp, d_mixed, static_cast<int>(T),
+                                                   static_cast<int>(KD), static_cast<int>(VD));
+    conv_silu_kernel<<<blocks_for(CH, 128), 128>>>(d_mixed, d_cw, d_ce, d_conv, d_conv_pre, static_cast<int>(T),
+                                         static_cast<int>(CH), static_cast<int>(KW));
+    split_qkv_kernel<<<blocks(T * CH), threads>>>(d_conv, d_q, d_k, d_v, static_cast<int>(T),
+                                                  static_cast<int>(KD), static_cast<int>(VD));
+    l2norm_rows_kernel<<<blocks_for(T * NK, 64), 64>>>(d_q, d_q_den, static_cast<int>(T * NK), static_cast<int>(DK));
+    l2norm_rows_kernel<<<blocks_for(T * NK, 64), 64>>>(d_k, d_k_den, static_cast<int>(T * NK), static_cast<int>(DK));
+    gates_kernel<<<blocks_for(T * NV, 64), 64>>>(d_bp, d_ap, d_dt, d_as, d_beta, d_alpha,
+                                        static_cast<int>(T), static_cast<int>(NV));
+    {
+        const unsigned b = static_cast<unsigned>(NV), th = static_cast<unsigned>(DV);
+        switch (DK) {
+        case 32:
+            delta_rule_kernel_reg<32><<<b, th>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(T), static_cast<int>(NK), static_cast<int>(NV), static_cast<int>(DV));
+            break;
+        case 64:
+            delta_rule_kernel_reg<64><<<b, th>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(T), static_cast<int>(NK), static_cast<int>(NV), static_cast<int>(DV));
+            break;
+        case 128:
+            delta_rule_kernel_reg<128><<<b, th>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(T), static_cast<int>(NK), static_cast<int>(NV), static_cast<int>(DV));
+            break;
+        default:
+            delta_rule_kernel<<<b, th>>>(d_q, d_k, d_v, d_alpha, d_beta, d_state, d_o,
+                static_cast<int>(T), static_cast<int>(NK), static_cast<int>(NV),
+                static_cast<int>(DK), static_cast<int>(DV));
+            break;
+        }
+    }
+    gated_norm_kernel<<<blocks_for(T * NV, 64), 64>>>(d_o, d_zp, d_ng, d_on, d_on_rms, static_cast<int>(T),
+                                             static_cast<int>(NV), static_cast<int>(DV));
+    mm(d_on, d_wo, d_so, VD, H, d_y);
+    const gpuError_t err = gpuDeviceSynchronize();
+    if (err != gpuSuccess) {
+        error = std::string("the chained kernel failed: ") + gpuGetErrorString(err);
+        ok = false;
+    }
+    if (ok) {
+        y.assign(T * H, 0);
+        ok = gpuMemcpy(y.data(), d_y, T * H * sizeof(int64_t), gpuMemcpyDeviceToHost) == gpuSuccess;
+        if (!ok) error = "device download failed";
+        // The residual, added on the host: exact integer addition.
+        for (size_t i = 0; i < y.size(); ++i) y[i] += x[i];
+    }
+    gpuFree(d_qq);
+    gpuFree(d_m);
+    gpuFree(d_acc);
+    gpuFree(base);
     return ok;
 }
 

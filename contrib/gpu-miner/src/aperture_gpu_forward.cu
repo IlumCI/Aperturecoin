@@ -218,6 +218,21 @@ void Products(const int8_t* q, const int8_t* w, size_t T, size_t din, size_t dou
  * and `wscale` is d_out of the profile's weight multipliers. The result is
  * T x d_out of Q16, byte for byte what the node computes.
  */
+void LinearOpDevice(const int64_t* d_in, const int8_t* d_w, const int64_t* d_wscale, size_t T, size_t din,
+                    size_t dout, unsigned group, int64_t qmax, int64_t ws_shift, int64_t* d_out,
+                    int8_t* d_q, int64_t* d_m, int32_t* d_acc)
+{
+    const unsigned ng = static_cast<unsigned>(din / group);
+    const unsigned threads = 256;
+    KQuantize<<<(static_cast<unsigned>(T) + threads - 1) / threads, threads>>>(
+        d_in, d_q, d_m, static_cast<unsigned>(T), static_cast<unsigned>(din), ng, qmax);
+    const unsigned total = static_cast<unsigned>(T) * dout * ng;
+    KGemmGroups<<<(total + threads - 1) / threads, threads>>>(
+        d_q, d_w, d_acc, static_cast<unsigned>(T), static_cast<unsigned>(din), static_cast<unsigned>(dout), ng, group);
+    KDequantize<<<(static_cast<unsigned>(T * dout) + threads - 1) / threads, threads>>>(
+        d_acc, d_m, d_wscale, d_out, static_cast<unsigned>(T), static_cast<unsigned>(dout), ng, qmax, ws_shift);
+}
+
 void LinearOp(const int64_t* in, const int8_t* w, const int64_t* wscale, size_t T, size_t din, size_t dout,
               unsigned group, int64_t qmax, int64_t ws_shift, int64_t* out)
 {
@@ -237,20 +252,7 @@ void LinearOp(const int64_t* in, const int8_t* w, const int64_t* wscale, size_t 
     GPU_CHECK(gpuMemcpy(d_in, in, T * din * sizeof(int64_t), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(d_scale, wscale, dout * sizeof(int64_t), gpuMemcpyHostToDevice));
 
-    const unsigned threads = 256;
-    KQuantize<<<(static_cast<unsigned>(T) + threads - 1) / threads, threads>>>(d_in, d_q, d_m, static_cast<unsigned>(T),
-                                                                              static_cast<unsigned>(din), ng, qmax);
-    GPU_CHECK(gpuDeviceSynchronize());
-    GPU_CHECK(gpuGetLastError());
-
-    const unsigned total = static_cast<unsigned>(T) * dout * ng;
-    KGemmGroups<<<(total + threads - 1) / threads, threads>>>(d_q, w, d_acc, static_cast<unsigned>(T), static_cast<unsigned>(din),
-                                                              static_cast<unsigned>(dout), ng, group);
-    GPU_CHECK(gpuDeviceSynchronize());
-    GPU_CHECK(gpuGetLastError());
-
-    KDequantize<<<(static_cast<unsigned>(T * dout) + threads - 1) / threads, threads>>>(d_acc, d_m, d_scale, d_out,
-                                                                                          static_cast<unsigned>(T), static_cast<unsigned>(dout), ng, qmax, ws_shift);
+    LinearOpDevice(d_in, w, d_scale, T, din, dout, group, qmax, ws_shift, d_out, d_q, d_m, d_acc);
     GPU_CHECK(gpuDeviceSynchronize());
     GPU_CHECK(gpuGetLastError());
 

@@ -73,6 +73,23 @@ bool Gates(const std::vector<int64_t>& b, const std::vector<int64_t>& a, const s
            const std::vector<int64_t>& a_scale, size_t tokens, size_t v_heads,
            std::vector<int64_t>& beta, std::vector<int64_t>& alpha, std::string& error);
 
+/** The linear-attention layer's tensors, for the chained device forward. */
+struct HalfTensors {
+    uint32_t hidden{0}, k_heads{0}, v_heads{0}, key_dim{0}, value_dim{0}, conv_kernel{0};
+    std::vector<int8_t> w_q, w_k, w_v, w_z, w_b, w_a, w_o;
+    std::vector<int64_t> ws_q, ws_k, ws_v, ws_z, ws_b, ws_a, ws_o; //!< the Q30 multipliers
+    std::vector<int64_t> conv_counts, conv_exponents;
+    std::vector<int64_t> dt_bias, a_scale, norm_gain, input_norm_gain;
+};
+
+/**
+ * The linear-attention half in one device pass: the input norm, the seven
+ * projections, the DeltaNet block and the output projection, chained on the
+ * device with one copy in and one out (plus the weights, uploaded per call).
+ */
+bool LinearAttentionHalfChained(const HalfTensors& ts, const std::vector<int64_t>& x, size_t T,
+                                std::vector<int64_t>& y, std::string& error);
+
 /**
  * The backward of one weight matmul on the device: the input's gradient and
  * the weights'. `w` is the int8 weights (dout x din), `ws_exponents` their

@@ -470,6 +470,91 @@ bool RunHalfBwdCase()
     return true;
 }
 
+/** The chained device forward (one copy in and out) against the node, timed. */
+bool RunChainedCase()
+{
+    std::string error;
+    auto tensors = std::make_unique<apm::Model>();
+    if (!tensors->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    auto owned = std::make_unique<apm::Model>();
+    if (!owned->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    intmodel::IntModel node;
+    if (!node.Init(std::move(owned), error)) return false;
+    const apm::Config& c = node.Config();
+    const size_t H = c.hidden_size;
+    const std::string p = "layers.0.";
+    deltanet_gpu::HalfTensors ts;
+    ts.hidden = c.hidden_size;
+    ts.k_heads = c.linear_attention_k_heads;
+    ts.v_heads = c.linear_attention_v_heads;
+    ts.key_dim = c.linear_attention_key_dim;
+    ts.value_dim = c.linear_attention_value_dim;
+    ts.conv_kernel = c.linear_attention_conv_kernel;
+    const auto get_weight = [&](const char* name, std::vector<int8_t>& wq, std::vector<int64_t>& ws) {
+        const apm::Tensor* w = tensors->Get(p + name + ".q");
+        const apm::Tensor* sc = tensors->Get(p + name + ".s");
+        wq.assign(w->i8(), w->i8() + w->shape[0] * w->shape[1]);
+        std::vector<int64_t> exps(sc->shape[0]);
+        for (size_t i = 0; i < exps.size(); ++i) exps[i] = sc->i64(i);
+        ws = aperture_gpu_forward::WeightScales(exps, 30);
+    };
+    get_weight("q_proj", ts.w_q, ts.ws_q);
+    get_weight("k_proj", ts.w_k, ts.ws_k);
+    get_weight("v_proj", ts.w_v, ts.ws_v);
+    get_weight("z_proj", ts.w_z, ts.ws_z);
+    get_weight("b_proj", ts.w_b, ts.ws_b);
+    get_weight("a_proj", ts.w_a, ts.ws_a);
+    get_weight("o_proj", ts.w_o, ts.ws_o);
+    {
+        const apm::Tensor* cw = tensors->Get(p + "conv.q");
+        const apm::Tensor* cs = tensors->Get(p + "conv.s");
+        ts.conv_counts.resize(cw->shape[0] * cw->shape[1]);
+        for (size_t i = 0; i < ts.conv_counts.size(); ++i) ts.conv_counts[i] = cw->i8()[i];
+        ts.conv_exponents.resize(cs->shape[0]);
+        for (size_t i = 0; i < ts.conv_exponents.size(); ++i) ts.conv_exponents[i] = cs->i64(i);
+        const auto get_vec = [&](const char* name, std::vector<int64_t>& out) {
+            const apm::Tensor* t = tensors->Get(p + name);
+            out.resize(t->shape[0]);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = t->i64(i);
+        };
+        get_vec("dt_bias", ts.dt_bias);
+        get_vec("a_scale", ts.a_scale);
+        get_vec("norm", ts.norm_gain);
+        get_vec("input_norm", ts.input_norm_gain);
+    }
+
+    // A realistic sequence length: the linear half has no position limit,
+    // and at 13 tokens the per-call weight upload dominates the timing.
+    std::vector<uint32_t> ids = node.TokenizeBytes("ApertureCoin");
+    while (ids.size() < 512) ids.push_back(ids[ids.size() % 13]);
+    const size_t T = ids.size();
+    const std::vector<int64_t> x = node.Tokens(ids);
+    std::vector<int64_t> cpu_x = x;
+    node.LinearAttentionForward(0, cpu_x, T);
+    std::vector<int64_t> gpu_x;
+    if (!deltanet_gpu::LinearAttentionHalfChained(ts, x, T, gpu_x, error)) {
+        std::fprintf(stderr, "chained half failed: %s\n", error.c_str());
+        return false;
+    }
+    if (!Check("chained half", gpu_x, cpu_x)) return false;
+
+    // The same work through the piecewise path, and the node, timed.
+    const int iters = 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) {
+        std::vector<int64_t> xx = x;
+        node.LinearAttentionForward(0, xx, T);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) deltanet_gpu::LinearAttentionHalfChained(ts, x, T, gpu_x, error);
+    const auto t2 = std::chrono::steady_clock::now();
+    const double cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    const double gpu_ms = std::chrono::duration<double, std::milli>(t2 - t1).count() / iters;
+    std::printf("linear attention half, %zu tokens: node %.2f ms, chained device %.2f ms (%.2fx)\n",
+                T, cpu_ms, gpu_ms, cpu_ms / gpu_ms);
+    return true;
+}
+
 bool RunLinearBwdCase()
 {
     // The hybrid fixture's first op: the weights and their exponents come
@@ -869,6 +954,7 @@ int main()
     if (!RunGatedNormBwdCase(3, 2, 8)) return 1;
     if (!RunGatedNormBwdCase(2, 3, 16)) return 1;
     if (!RunLinearBwdCase()) return 1;
+    if (!RunChainedCase()) return 1;
     if (!RunHalfBwdCase()) return 1;
 
     Benchmark();
