@@ -1399,6 +1399,30 @@ BOOST_AUTO_TEST_CASE(powv3_the_hybrid_backward)
     BOOST_CHECK_EQUAL(hash_grad("lm_head"), "f95a1f214c5b3b441955c3159e4cad3b8c12cbb91647acf7bde065d2d125a37b");
 }
 
+BOOST_AUTO_TEST_CASE(powv3_the_hybrid_round_replays)
+{
+    // A whole round on the hybrid stack: the training forward and backward
+    // through both layer kinds, the gradient quantization and the optimizer.
+    // The result root is the Python reference's (test_powv3.py runs the same
+    // round on tiny_hybrid_model), so the two round implementations are
+    // compared end to end, not just their gradients.
+    std::string error;
+    auto apm_model = std::make_unique<apm::Model>();
+    BOOST_REQUIRE(apm_model->Load(intmodel::BuildTinyHybridModel(1), error));
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(apm_model), error));
+    const intmodel::Corpus corpus = intmodel::BuildTinyCorpus();
+    intmodel::RoundKnobs knobs;
+    knobs.lr_q16 = 4096;
+    knobs.beta1_q16 = 58982;
+    knobs.beta2_q16 = 58982;
+    knobs.eps_q16 = 1;
+    std::vector<intmodel::RoundMatrix> after;
+    BOOST_REQUIRE_MESSAGE(intmodel::RunRound(model, corpus, knobs, 1, after, error), error);
+    BOOST_CHECK_EQUAL(HexStr(intmodel::HashRoundWeights(model.Config().profile, after)),
+                      "6ddcb76f3460faedebd766e8be5c1f7d2021163614995bda9b2c266081dc174c");
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed

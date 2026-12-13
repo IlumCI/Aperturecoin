@@ -362,6 +362,18 @@ class HybridLayerTest(unittest.TestCase):
         self.assertEqual(apm.blake3_hex(np.asarray(logits, dtype=np.int64).tobytes()),
                          "a84e1a950a50e05d666219af79947ed41ad322ae66d83b12f46f3dd0a1f1dcb6")
 
+    def test_the_round_replays(self):
+        # A whole round on the hybrid: the forward, the backward, the gradient
+        # quantization and the optimizer. The node's test pins the same root
+        # (modelprofile_tests), so the two round implementations are compared
+        # end to end. A fresh model: the round trains in place.
+        from aperture_model.round import run_round, tiny_corpus
+        from aperture_sdk.round import hash_round_weights
+        model = IntModel(self.path)
+        mats = run_round(model, tiny_corpus(), 4096, 58982, 58982, 1, 1)
+        self.assertEqual(hash_round_weights(model.c["profile"], mats).hex(),
+                         "6ddcb76f3460faedebd766e8be5c1f7d2021163614995bda9b2c266081dc174c")
+
     def test_the_backward_is_pinned(self):
         # The hybrid backward, quantized the way the node quantizes it, and
         # hashed with the node's scheme (name, rows, cols, exponents, int8

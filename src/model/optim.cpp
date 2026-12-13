@@ -51,9 +51,25 @@ int64_t CanonicalShift(int64_t mx, int64_t we)
 }
 
 /** The exponential moving average, in Q16. */
+/**
+ * RDiv in 128 bits: the mantissas reach 62 bits, so the products are wider
+ * than int64 and a wrapped product would be a silently different update.
+ */
+int64_t WideRDiv(__int128 a, int64_t b)
+{
+    const __int128 n = 2 * a + b;
+    const __int128 d = 2 * static_cast<__int128>(b);
+    __int128 q = n / d;
+    // C++ truncates toward zero; RDiv floors.
+    if (n % d != 0 && n < 0) --q;
+    return static_cast<int64_t>(q);
+}
+
 int64_t Ema(int64_t beta_q16, int64_t one_minus_beta, int64_t old_val, int64_t new_val)
 {
-    return RDiv(beta_q16 * old_val + one_minus_beta * new_val, ONE);
+    const __int128 sum = static_cast<__int128>(beta_q16) * old_val +
+                         static_cast<__int128>(one_minus_beta) * new_val;
+    return WideRDiv(sum, ONE);
 }
 
 /** The root mean square of a row, from the sum of its squares, in Q16. */
@@ -148,7 +164,7 @@ void FixedPointOptimizer::Step(const OptimizerState& in,
 
         // The ratio moment: the current energy over the moment, both in the
         // moment's exponent, so the ratio is dimensionless.
-        const int64_t ratio = RDiv(s_mant * ONE, m_new);
+        const int64_t ratio = WideRDiv(static_cast<__int128>(s_mant) * ONE, m_new);
         int64_t v = ratio;
         if (!first) v = Ema(m_beta2, m_one_minus_beta2, in.v[r], ratio);
 

@@ -99,8 +99,11 @@ def _ema(beta_q16, old, new):
     `old` is the running average and `new` this step's value. The average
     is a convex combination of the two, so it stays between them.
     """
+    # The mantissas reach 62 bits, so the products are wider than int64:
+    # Python's own integers are exact, and the rounding is rdiv's.
     one_minus = I.ONE - beta_q16
-    return int(I.rdiv(np.int64(beta_q16) * np.int64(old) + np.int64(one_minus) * np.int64(new), np.int64(I.ONE)))
+    total = int(beta_q16) * int(old) + int(one_minus) * int(new)
+    return (2 * total + I.ONE) // (2 * I.ONE)
 
 
 def _rms_q16(sq_sum, n):
@@ -202,11 +205,11 @@ class FixedPointOptimizer:
 
             # The ratio moment: the current energy over the moment, both in
             # the moment's exponent, so the ratio is dimensionless.
-            ratio = int(I.rdiv(np.int64(s_mant) * np.int64(I.ONE), np.int64(m_new)))
-            if first:
-                v = I.ONE
-            else:
-                v = _ema(self.beta2, int(v_state[r]), ratio)
+            # Exact, like the node's 128-bit rdiv.
+            ratio = (2 * (int(s_mant) * I.ONE) + int(m_new)) // (2 * int(m_new))
+            # On the first step the ratio is the only observation, so it is
+            # the moment - the node does the same (src/model/optim.cpp).
+            v = ratio if first else _ema(self.beta2, int(v_state[r]), ratio)
 
             # The moment's mantissa is renormalized into its range, and the
             # exponent moves with it. The step of 6 keeps the exponent 4
