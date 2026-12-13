@@ -797,6 +797,16 @@ void IntModel::LinearAttention(uint32_t l, const Mat& h, size_t T, uint16_t op0,
     for (size_t z = 0; z < x.size(); ++z) x[z] += o[z];
 }
 
+void IntModel::LinearAttentionForward(uint32_t l, Mat& x, size_t T) const
+{
+    const apm::Config& c = Config();
+    const size_t H = c.hidden_size;
+    const std::string p = strprintf("layers.%u.", l);
+    Mat h = x;
+    for (size_t t = 0; t < T; ++t) RmsNormRow(&h[t * H], H, *m_model->Get(p + "input_norm"));
+    LinearAttention(l, h, T, IntModel::LayerOpBase(c, l), x, nullptr, nullptr);
+}
+
 std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
 {
     if (!m_head) return {};

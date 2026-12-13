@@ -135,6 +135,16 @@ public:
                std::vector<std::vector<int64_t>>* op_inputs = nullptr) const;
 
     /**
+     * The linear-attention half of a hybrid layer's block, including its
+     * projections and output projection, added into x.
+     *
+     * Exposed for the cross-hardware check: the device implementation in
+     * contrib/gpu-miner has to agree with exactly this, and this is the same
+     * code the forward runs.
+     */
+    void LinearAttentionForward(uint32_t l, std::vector<int64_t>& x, size_t T) const;
+
+    /**
      * The decoder head's logits for the last token, one per vocabulary entry
      * (Q16). The v1 decoder profile only (doc/protocol-model-v3.md).
      */

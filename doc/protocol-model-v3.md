@@ -299,8 +299,9 @@ tests. The device kernels of the block are implemented and bit-identical to
 the node's reference (contrib/gpu-miner/src/deltanet_gpu.cu: the recurrence
 forward and backward, the conv, the L2 norm, the gates and the z-gated output
 norm; checked on an RTX 3050 against the pinned forward golden and random
-shapes for every piece). The assembly of the whole block on the device, and
-the projections' device path inside it, is what remains.
+shapes for every piece). The whole linear-attention half is assembled from
+them - the device weight-matmul path for the projections included - and
+compared byte for byte with the node's `IntModel::LinearAttentionForward`.
 The full-attention layers of the hybrid are the existing profile, unchanged.
 
 Forward pass

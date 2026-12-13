@@ -380,6 +380,7 @@ bool DeltaRule(const std::vector<int64_t>& q, const std::vector<int64_t>& k,
         error = "dv exceeds the kernel's block size";
         return false;
     }
+    o.assign(tokens * v_heads * dv, 0);
     int64_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_alpha = nullptr, *d_beta = nullptr,
             *d_state = nullptr, *d_o = nullptr;
     bool ok = Upload(d_q, q, error) && Upload(d_k, k, error) && Upload(d_v, v, error) &&

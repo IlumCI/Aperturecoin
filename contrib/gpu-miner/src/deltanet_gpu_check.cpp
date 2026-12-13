@@ -19,9 +19,17 @@
 #include <model/deltanet.h>
 #include <model/intmodel.h>
 
+#include <memory>
+
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+
+namespace aperture_gpu_forward {
+void LinearOp(const int64_t* in, const int8_t* w, const int64_t* wscale, size_t T, size_t din, size_t dout,
+              unsigned group, int64_t qmax, int64_t ws_shift, int64_t* out);
+std::vector<int64_t> WeightScales(const std::vector<int64_t>& exponents, int64_t ws_shift);
+} // namespace aperture_gpu_forward
 
 namespace {
 
@@ -162,6 +170,117 @@ bool RunGatesCase(size_t tokens, size_t v_heads)
     return Check("beta", dev_beta, host_beta) && Check("alpha", dev_alpha, host_alpha);
 }
 
+/** The projection of h through a weight matmul, on the device. */
+bool Project(const apm::Model& model, const std::string& base, const std::vector<int64_t>& h,
+             size_t T, size_t din, size_t dout, std::vector<int64_t>& out)
+{
+    const apm::Tensor* w = model.Get(base + ".q");
+    const apm::Tensor* sc = model.Get(base + ".s");
+    if (!w || !sc || sc->shape[0] != dout) return false;
+    std::vector<int64_t> exps(dout);
+    for (size_t i = 0; i < dout; ++i) exps[i] = sc->i64(i);
+    const std::vector<int64_t> ws = aperture_gpu_forward::WeightScales(exps, 30);
+    out.assign(T * dout, 0);
+    aperture_gpu_forward::LinearOp(h.data(), w->i8(), ws.data(), T, din, dout, 256, 95, 30, out.data());
+    return true;
+}
+
+/**
+ * The linear-attention half of a hybrid layer assembled on the device, and
+ * compared with the node's LinearAttentionForward.
+ */
+bool RunHalfCase()
+{
+    std::string error;
+    auto apm_model = std::make_unique<apm::Model>();
+    if (!apm_model->Load(intmodel::BuildTinyHybridModel(1), error)) {
+        std::fprintf(stderr, "load failed: %s\n", error.c_str());
+        return false;
+    }
+    auto tensors = std::make_unique<apm::Model>();
+    if (!tensors->Load(intmodel::BuildTinyHybridModel(1), error)) return false;
+    intmodel::IntModel node;
+    if (!node.Init(std::move(apm_model), error)) {
+        std::fprintf(stderr, "init failed: %s\n", error.c_str());
+        return false;
+    }
+    const apm::Config& c = node.Config();
+    const size_t H = c.hidden_size, NK = c.linear_attention_k_heads, NV = c.linear_attention_v_heads;
+    const size_t DK = c.linear_attention_key_dim, DV = c.linear_attention_value_dim;
+    const size_t KW = c.linear_attention_conv_kernel;
+    const size_t KD = NK * DK, VD = NV * DV, CH = 2 * KD + VD;
+    const uint32_t layer = 0;
+    const std::string p = "layers.0.";
+    const std::vector<uint32_t> ids = node.TokenizeBytes("ApertureCoin");
+    const size_t T = ids.size();
+
+    std::vector<int64_t> cpu_x = node.Tokens(ids);
+    node.LinearAttentionForward(layer, cpu_x, T);
+
+    // The device assembly: the input norm on the node's row norm, then the
+    // kernels in the order the layer runs them.
+    std::vector<int64_t> x = node.Tokens(ids);
+    std::vector<int64_t> h(T * H);
+    {
+        const apm::Tensor& g = *tensors->Get(p + "input_norm");
+        for (size_t t = 0; t < T; ++t) {
+            std::copy(&x[t * H], &x[t * H] + H, &h[t * H]);
+            int64_t rms = 0;
+            intmodel::RmsNormRowFwd(&h[t * H], H, g, rms);
+        }
+    }
+    std::vector<int64_t> qp, kp, vp, zp, bp, ap;
+    if (!Project(*tensors, p + "q_proj", h, T, H, KD, qp) ||
+        !Project(*tensors, p + "k_proj", h, T, H, KD, kp) ||
+        !Project(*tensors, p + "v_proj", h, T, H, VD, vp) ||
+        !Project(*tensors, p + "z_proj", h, T, H, VD, zp) ||
+        !Project(*tensors, p + "b_proj", h, T, H, NV, bp) ||
+        !Project(*tensors, p + "a_proj", h, T, H, NV, ap)) {
+        std::fprintf(stderr, "projection failed\n");
+        return false;
+    }
+    std::vector<int64_t> mixed(T * CH);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t i = 0; i < KD; ++i) {
+            mixed[t * CH + i] = qp[t * KD + i];
+            mixed[t * CH + KD + i] = kp[t * KD + i];
+        }
+        for (size_t i = 0; i < VD; ++i) mixed[t * CH + 2 * KD + i] = vp[t * VD + i];
+    }
+    std::vector<int64_t> conv_w(CH * KW), conv_e(CH);
+    for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = tensors->Get(p + "conv.q")->i8()[i];
+    for (size_t i = 0; i < CH; ++i) conv_e[i] = tensors->Get(p + "conv.s")->i64(i);
+    std::vector<int64_t> conv;
+    if (!deltanet_gpu::ConvSilu(mixed, T, CH, conv_w, KW, conv_e, conv, error)) return false;
+    std::vector<int64_t> q(T * KD), k(T * KD), v(T * VD);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t i = 0; i < KD; ++i) {
+            q[t * KD + i] = conv[t * CH + i];
+            k[t * KD + i] = conv[t * CH + KD + i];
+        }
+        for (size_t i = 0; i < VD; ++i) v[t * VD + i] = conv[t * CH + 2 * KD + i];
+    }
+    if (!deltanet_gpu::L2NormRows(q, T * NK, DK, error)) return false;
+    if (!deltanet_gpu::L2NormRows(k, T * NK, DK, error)) return false;
+    std::vector<int64_t> dt(NV), a_scale(NV);
+    for (size_t i = 0; i < NV; ++i) {
+        dt[i] = tensors->Get(p + "dt_bias")->i64(i);
+        a_scale[i] = tensors->Get(p + "a_scale")->i64(i);
+    }
+    std::vector<int64_t> beta, alpha;
+    if (!deltanet_gpu::Gates(bp, ap, dt, a_scale, T, NV, beta, alpha, error)) return false;
+    std::vector<int64_t> state(NV * DV * DK, 0), o;
+    if (!deltanet_gpu::DeltaRule(q, k, v, alpha, beta, T, NK, NV, DK, DV, state, o, error)) return false;
+    std::vector<int64_t> norm_gain(DV);
+    for (size_t i = 0; i < DV; ++i) norm_gain[i] = tensors->Get(p + "norm")->i64(i);
+    std::vector<int64_t> on;
+    if (!deltanet_gpu::GatedNorm(o, zp, norm_gain, T, NV, DV, on, error)) return false;
+    std::vector<int64_t> out;
+    if (!Project(*tensors, p + "o_proj", on, T, VD, H, out)) return false;
+    for (size_t i = 0; i < x.size(); ++i) x[i] += out[i];
+    return Check("linear attention half", x, cpu_x);
+}
+
 apm::Tensor GainTensor(const std::vector<int64_t>& gain)
 {
     apm::Tensor t;
@@ -268,6 +387,7 @@ int main()
     if (!RunConvCase(4, 8, 2)) return 1;
     if (!RunGatedNormCase(3, 2, 8)) return 1;
     if (!RunGatedNormCase(2, 3, 16)) return 1;
+    if (!RunHalfCase()) return 1;
 
     std::printf("deltanet GPU: ok\n");
     return 0;
