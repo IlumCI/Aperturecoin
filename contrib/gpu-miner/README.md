@@ -69,6 +69,15 @@ compared raw, by name, with the node's `IntModel::LayerBackward` - the FFN
 included, so the input's gradient is compared too. Exit codes: 0 passed,
 1 mismatch, 77 no GPU.
 
+Throughput: the recurrence's state is register-resident for `dk` of 32, 64
+and 128 (a template parameter, with the global-memory kernel as the fallback
+for other sizes), and the token's k and q rows are staged in shared memory
+once per block instead of being read from global by every thread. The check
+prints a baseline for a Felixitas-shaped recurrence; the remaining win is
+chaining the layer's kernels on the device so the intermediates never
+round-trip through host memory (each kernel's wrapper copies in and out
+today).
+
 `gpu_selftest`
 --------------
 
