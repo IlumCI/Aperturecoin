@@ -32,9 +32,10 @@ Emission
 - The development fund is 1.5% of the subsidy (150 basis points,
   `consensus.nDevFundBasisPoints`) and ends at the first halving
   (`nDevFundEndHeight`). It pays to a script fixed in the chain parameters.
-- The research pool is a share of the subsidy set by
-  `nResearchBasisPoints`. It is paid out only through settlements of
-  research rounds, which the research market decides
+- The research pool is 2.5% of the subsidy (250 basis points,
+  `nResearchBasisPoints`, set in the main and test chain parameters and
+  overridable with `-researchbps`). It is paid out only through settlements
+  of research rounds, which the research market decides
   (`doc/research-market.md`).
 - Transaction fees go to the miner's coinbase output, as usual.
 
@@ -90,9 +91,6 @@ jurisdiction, and it needs counsel. This document does not settle it.
 What is not yet decided or built
 --------------------------------
 
-- **The research share is zero by default.** `nResearchBasisPoints` is 0
-  unless `-researchbps` sets it; a launched chain that wants the research
-  pool has to set it in its parameters. That is a launch decision.
 - **The development fund's key ceremony.** The fund's script is a chain
   parameter, and the ceremony that produces it is the owner's.
 - **The genesis block's timestamp and the first epoch's corpus**, which fix

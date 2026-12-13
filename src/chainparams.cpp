@@ -140,6 +140,10 @@ public:
         consensus.devFundScript = DevFundPlaceholderScript();
         consensus.nDevFundBasisPoints = 150;
         consensus.nDevFundEndHeight = consensus.nSubsidyHalvingInterval;
+        // The research pool: 2.5% of the subsidy, paid out only through
+        // settled research rounds (doc/economics.md). -researchbps overrides
+        // it for a test network.
+        consensus.nResearchBasisPoints = 250;
 
         /**
          * The message start string is designed to be unlikely to occur in normal data.
@@ -255,6 +259,7 @@ public:
         consensus.devFundScript = DevFundPlaceholderScript();
         consensus.nDevFundBasisPoints = 150;
         consensus.nDevFundEndHeight = consensus.nSubsidyHalvingInterval;
+        consensus.nResearchBasisPoints = 250;
 
         pchMessageStart[0] = 0xb3;
         pchMessageStart[1] = 0xd5;
