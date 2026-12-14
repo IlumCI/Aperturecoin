@@ -23,9 +23,8 @@ and the node refuses to start until all of these exist:
    one.
 3. **The corpus file** (`-powv3corpus=<file>`), whose Merkle root must be the
    chain's `powV3CorpusRoot`.
-4. **The development fund script**, currently a placeholder
-   (`OP_RETURN "DEVFUND"`, unspendable) - it must be the published multisig
-   P2WSH.
+4. **The development fund script** - done on mainnet: the 2-of-3 P2WSH
+   multisig in `doc/devfund.md`. (Testnet still carries the placeholder.)
 5. The genesis parameters: the timestamp and the mined nonce, with the pinned
    `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`).
 

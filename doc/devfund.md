@@ -12,6 +12,26 @@ coins would be burned until it is replaced.
 
 The owner's choice: a **2-of-3 P2WSH multisig**.
 
+The fund
+--------
+
+The 2-of-3 descriptor (the checksum makes it a descriptor a wallet reads):
+
+```
+wsh(multi(2,[d3f98b0f/0'/0'/0']03758b3b1b8afd07d0e8bce3c95108f745cba9d5762cceb6a4f308ca443c1da65f,[c014609b]024af268ac68fd999a3ed89ad98ce49a1a0b54bdfb53e0f702f0a1feae6b5c0074,[a69c9670]03d1584182c471bba97208f117a4ab4826d6506f6509cb4cc044bcaf85e276fc86))#2064jj6x
+```
+
+and the chain's parameter, which is the script of that descriptor (its SHA256
+witness script, checked by recomputing it):
+
+```
+consensus.devFundScript = 00207b9d3c1a0ce1d96ae89ed70611c170d2dc60b5d1cc47a0d2b3f8a98aca5cb0e6
+```
+
+`CMainParams` carries it. The private keys and their passphrases are backed up
+outside this repository, and the descriptor is recorded here because recovery
+needs it and it is public anyway.
+
 The ceremony
 ------------
 

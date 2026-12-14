@@ -136,8 +136,11 @@ public:
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
-        // Development fund: 1.5% of the subsidy until the first halving.
-        consensus.devFundScript = DevFundPlaceholderScript();
+        // Development fund: 1.5% of the subsidy until the first halving,
+        // paid to a 2-of-3 P2WSH multisig
+        // (wsh(multi(2,...))#2064jj6x, doc/devfund.md). The placeholder is
+        // gone: an unspendable script would burn the fund.
+        consensus.devFundScript = ParseHex("00207b9d3c1a0ce1d96ae89ed70611c170d2dc60b5d1cc47a0d2b3f8a98aca5cb0e6");
         consensus.nDevFundBasisPoints = 150;
         consensus.nDevFundEndHeight = consensus.nSubsidyHalvingInterval;
         // The research pool: 2.5% of the subsidy, paid out only through
