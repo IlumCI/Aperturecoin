@@ -65,11 +65,32 @@ and whether a big model's work is verifiable:
 4. **The elastic block interval's ceiling** and whether idle means no
    blocks.
 
+The first epoch
+---------------
+
+Decided (recorded here because the plan it came from is outside the repo):
+
+- **One model: Felixitas.** It is the flagship, the teacher and the student's
+  lineage - no other model is used at launch. The student is the chain's
+  model in the integer profile, distilled from the teacher, so this is
+  self-distillation: the teacher is the student's own lineage.
+- **The corpus is Felixitas's own outputs** on the project's agency and
+  terminal prompt set, which is licence-clean by construction, at a scale
+  that matches the fleet's throughput.
+- The teacher is reached through its OpenAI-compatible gateway
+  (`contrib/aperture-model/distill.py corpus --teacher-url`).
+
+What does not exist yet are the **artifacts**: the corpus file (and so its
+Merkle root) and the student `.apm` (and so its weights root). The chain
+parameters stay empty until they are produced, which is why a mainnet node
+refuses to start today. Producing them is the teacher run plus the
+conversion to the profile - not a decision.
+
 What to decide before the date
 -----------------------------
 
-- The first epoch's corpus and student, and their roots (the owner's
-  assets).
+- The roots of the first epoch's corpus and student, once the artifacts
+  exist.
 - The development fund's key holders and the ceremony date.
 - The elastic ceiling and the dispute window's unit.
 
