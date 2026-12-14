@@ -52,6 +52,13 @@ struct Config {
      * attention gate the Felixitas GGUF carries.
      */
     uint32_t attention_output_gate{0};
+    /**
+     * Whether a full-attention layer normalizes q and k per head before the
+     * rotary embedding (the Qwen-style `q_norm`/`k_norm`). It is on when the
+     * field is absent, because every model written before it had the tensors;
+     * a model without them (Nanbeige, Llama-shaped) writes 0.
+     */
+    uint32_t qk_norm{1};
     int qmax{0};
 
     /** Whether layer `l` is linear attention (doc/protocol-model-v3.md). */

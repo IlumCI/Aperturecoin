@@ -328,6 +328,36 @@ class PoWBoundaryTest(unittest.TestCase):
             batch_boundaries(self.model, self.entries, [(0, 1), (1, 1)])
 
 
+class NoQkNormTest(unittest.TestCase):
+    """Llama-shaped attention (the Nanbeige student has none): no per-head
+    q/k normalization, and no q_norm/k_norm tensors at all.
+
+    The C++ twin is BuildTinyDecoderModel(1, 0) and the node's test pins the
+    same image root and logits hash.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.dir.name, "tiny_noqk.apm")
+        tiny_decoder_model(cls.path, qk_norm=False)
+        cls.model = IntModel(cls.path)
+
+    def test_the_image(self):
+        with open(self.path, "rb") as f:
+            self.assertEqual(apm.blake3_hex(f.read()),
+                             "7127e880275d19d59044c98aa8b8afc47c7b242b17963572eb9f2e9af3a982a5")
+
+    def test_the_forward_and_backward(self):
+        self.assertEqual(self.model.c.get("qk_norm"), 0)
+        ids = [ord(ch) for ch in "ApertureCoin"] + [self.model.c["eos_token_id"]]
+        logits = self.model.logits(ids)
+        self.assertEqual(apm.blake3_hex(np.asarray(logits, dtype=np.int64).tobytes()),
+                         "6bf96d9325cc949612268991d60c745e9ccffddfb0d89e9f4b8ad020522b7acf")
+        # The round path runs without the tensors: 2 layers x 7 + embed + head.
+        self.assertEqual(len(self.model.backward(ids, ids[1:] + [0])), 16)
+
+
 class HybridLayerTest(unittest.TestCase):
     """The hybrid fixture: layer 0 linear attention, layer 1 attention.
 

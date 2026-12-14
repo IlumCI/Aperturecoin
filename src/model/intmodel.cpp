@@ -480,6 +480,15 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
         error = "the model has more weight matmuls than the op index can name";
         return false;
     }
+    if (c.qk_norm) {
+        for (uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+            const std::string p = strprintf("layers.%u.", l);
+            if (!c.IsLinearLayer(l) && (!m_model->Get(p + "q_norm") || !m_model->Get(p + "k_norm"))) {
+                error = "missing tensor " + p + "q_norm";
+                return false;
+            }
+        }
+    }
     for (const char* name : {"embed.q", "embed.s", "norm", "rope.cos", "rope.sin"}) {
         if (!m_model->Get(name)) {
             error = std::string("missing tensor ") + name;
@@ -674,11 +683,11 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     const apm::Tensor& rc = *m_model->Get("rope.cos");
     const apm::Tensor& rs = *m_model->Get("rope.sin");
     const size_t half = D / 2;
-    auto rope_norm = [&](Mat& v, size_t heads, const apm::Tensor& g) {
+    auto rope_norm = [&](Mat& v, size_t heads, const apm::Tensor* g) {
         for (size_t t = 0; t < T; ++t) {
             for (size_t h = 0; h < heads; ++h) {
                 int64_t* row = &v[(t * heads + h) * D];
-                RmsNormRow(row, D, g);
+                if (g) RmsNormRow(row, D, *g);
                 std::vector<int64_t> r(D);
                 for (size_t f = 0; f < half; ++f) {
                     const int64_t cs = rc.i64(t * half + f), sn = rs.i64(t * half + f);
@@ -702,8 +711,8 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     Mat attn_gate;
     if (c.attention_output_gate) attn_gate = linear(h, H, op0 + 1);
     Mat k = linear(h, H, op0 + k_op), v = linear(h, H, op0 + k_op + 1);
-    rope_norm(q, NH, *m_model->Get(p + "q_norm"));
-    rope_norm(k, KV, *m_model->Get(p + "k_norm"));
+    rope_norm(q, NH, c.qk_norm ? m_model->Get(p + "q_norm") : nullptr);
+    rope_norm(k, KV, c.qk_norm ? m_model->Get(p + "k_norm") : nullptr);
     Mat att(T * NH * D, 0);
     // Heads are independent and write disjoint parts of att: run them in
     // parallel (bit-identical to the sequential order).
@@ -1262,16 +1271,19 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 1], *(*ctx.scales)[op0 + 1], c.q_k, c.m_k, k, ctx.products);
     LinearFwd(c.h.data(), T, H, KV * D, (*ctx.ops)[op0 + 2], *(*ctx.scales)[op0 + 2], c.q_v, c.m_v, v, ctx.products);
 
-    // The normed q and k: the projections, normalized per head.
+    // The normed q and k: the projections, normalized per head when the
+    // model has the norm (some do not - Nanbeige is Llama-shaped).
     c.qn.assign(q.begin(), q.end());
     c.kn.assign(k.begin(), k.end());
-    c.qn_rms.resize(T * NH);
-    c.kn_rms.resize(T * KV);
-    for (size_t t = 0; t < T; ++t) {
-        for (size_t hh = 0; hh < NH; ++hh)
-            RmsNormRowFwd(&c.qn[(t * NH + hh) * D], D, *ctx.model->Get(p + "q_norm"), c.qn_rms[t * NH + hh]);
-        for (size_t kk = 0; kk < KV; ++kk)
-            RmsNormRowFwd(&c.kn[(t * KV + kk) * D], D, *ctx.model->Get(p + "k_norm"), c.kn_rms[t * KV + kk]);
+    c.qn_rms.resize(T * NH, 0);
+    c.kn_rms.resize(T * KV, 0);
+    if (cfg.qk_norm) {
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t hh = 0; hh < NH; ++hh)
+                RmsNormRowFwd(&c.qn[(t * NH + hh) * D], D, *ctx.model->Get(p + "q_norm"), c.qn_rms[t * NH + hh]);
+            for (size_t kk = 0; kk < KV; ++kk)
+                RmsNormRowFwd(&c.kn[(t * KV + kk) * D], D, *ctx.model->Get(p + "k_norm"), c.kn_rms[t * KV + kk]);
+        }
     }
 
     const apm::Tensor& rc = *ctx.model->Get("rope.cos");
@@ -1734,10 +1746,10 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
     }
     for (size_t t = 0; t < T; ++t) {
         for (size_t hh = 0; hh < NH; ++hh)
-            RmsNormRowBwd(&dqr[(t * NH + hh) * D], &c.qn[(t * NH + hh) * D], *ctx.model->Get(p + "q_norm"), D,
+            if (cfg.qk_norm) RmsNormRowBwd(&dqr[(t * NH + hh) * D], &c.qn[(t * NH + hh) * D], *ctx.model->Get(p + "q_norm"), D,
                           c.qn_rms[t * NH + hh], &dqr[(t * NH + hh) * D]);
         for (size_t kk = 0; kk < KV; ++kk)
-            RmsNormRowBwd(&dkr[(t * KV + kk) * D], &c.kn[(t * KV + kk) * D], *ctx.model->Get(p + "k_norm"), D,
+            if (cfg.qk_norm) RmsNormRowBwd(&dkr[(t * KV + kk) * D], &c.kn[(t * KV + kk) * D], *ctx.model->Get(p + "k_norm"), D,
                           c.kn_rms[t * KV + kk], &dkr[(t * KV + kk) * D]);
     }
 
@@ -2129,7 +2141,7 @@ struct TinyTensors {
 };
 
 /** The tensors, in the order the .apm header lists them. */
-TinyTensors BuildTinyTensors(Xof& xof, uint32_t linear_period)
+TinyTensors BuildTinyTensors(Xof& xof, uint32_t linear_period, uint32_t qk_norm)
 {
     TinyTensors t;
     t.H = 256;
@@ -2223,8 +2235,12 @@ TinyTensors BuildTinyTensors(Xof& xof, uint32_t linear_period)
             }
             norm(p + "norm", t.DV);
         } else {
-            norm(p + "q_norm", t.D);
-            norm(p + "k_norm", t.D);
+            // A Llama-shaped model has no per-head q/k norm, and then the
+            // tensors are not there at all.
+            if (qk_norm) {
+                norm(p + "q_norm", t.D);
+                norm(p + "k_norm", t.D);
+            }
             for (int pr = 0; pr < 4; ++pr) weight(p + PROJ[pr], shapes[pr][0], shapes[pr][1], QMAX, true);
         }
         weight(p + "gate_proj", t.FF, t.H, QMAX, true);
@@ -2257,9 +2273,9 @@ TinyTensors BuildTinyTensors(Xof& xof, uint32_t linear_period)
 }
 
 /** The .apm image: the header and the tensors. */
-std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t linear_period)
+std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t linear_period, uint32_t qk_norm)
 {
-    const TinyTensors t = BuildTinyTensors(xof, linear_period);
+    const TinyTensors t = BuildTinyTensors(xof, linear_period, qk_norm);
     const unsigned char bytes_tok[] = {'b', 'y', 't', 'e', 's'};
     // Canonical JSON header, identical to json.dumps(sort_keys=True, separators=(",", ":")).
     std::string header = "{\"config\":{";
@@ -2274,6 +2290,7 @@ std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t line
     header += strprintf("\"max_positions\":%u,", t.MAXPOS);
     header += strprintf("\"num_attention_heads\":%u,\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", t.NH, t.L, t.KV);
     header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
+    if (!qk_norm) header += "\"qk_norm\":0,";
     header += strprintf("\"qmax\":%d,\"source\":\"%s(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX,
                         linear_period > 1 ? "tiny_hybrid_model" : "tiny_decoder_model", seed);
     header += strprintf("\"tokenizer_blake3\":\"%s\",\"vocab_size\":%u},\"tensors\":[", apm::Blake3Hex(bytes_tok, sizeof(bytes_tok)), t.V);
@@ -2415,7 +2432,7 @@ std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed)
     return out;
 }
 
-std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed)
+std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm)
 {
     // The XOF seed matches the Python reference's
     // BLAKE3-XOF("ApertureTinyDecoder/v1" || seed as u32 LE).
@@ -2424,7 +2441,7 @@ std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed)
     WriteLE32(sb, seed);
     xs.insert(xs.end(), sb, sb + 4);
     Xof xof(xs);
-    return BuildTinyImage(xof, seed, 0);
+    return BuildTinyImage(xof, seed, 0, qk_norm);
 }
 
 std::vector<unsigned char> BuildTinyHybridModel(uint32_t seed)
@@ -2437,7 +2454,7 @@ std::vector<unsigned char> BuildTinyHybridModel(uint32_t seed)
     WriteLE32(sb, seed);
     xs.insert(xs.end(), sb, sb + 4);
     Xof xof(xs);
-    return BuildTinyImage(xof, seed, 2);
+    return BuildTinyImage(xof, seed, 2, 1);
 }
 
 

@@ -145,7 +145,7 @@ def tiny_moe_model(out_path, seed=1):
     return apm.write(out_path, cfg, tensors)
 
 
-def tiny_decoder_model(out_path, seed=1):
+def tiny_decoder_model(out_path, seed=1, qk_norm=True):
     """Deterministic random-weight decoder model, for regtest and test vectors.
 
     Same shape as tiny_model, under the v1 profile (doc/protocol-model-v3.md):
@@ -163,6 +163,8 @@ def tiny_decoder_model(out_path, seed=1):
         "pooling": "decoder", "qmax": I.QMAX, "tokenizer": "bytes",
         "tokenizer_blake3": apm.blake3_hex(b"bytes"), "source": f"tiny_decoder_model(seed={seed})",
     }
+    if not qk_norm:
+        config["qk_norm"] = 0
     tensors = []
 
     def weight(name, dout, din, qmax, exponent_scale=True):
@@ -196,8 +198,9 @@ def tiny_decoder_model(out_path, seed=1):
         p = f"layers.{i}."
         norm(p + "input_norm", H)
         norm(p + "post_norm", H)
-        norm(p + "q_norm", D)
-        norm(p + "k_norm", D)
+        if qk_norm:
+            norm(p + "q_norm", D)
+            norm(p + "k_norm", D)
         for pr in PROJ:
             weight(p + pr, *shapes[pr], I.QMAX)
     norm("norm", H)
@@ -526,8 +529,12 @@ class IntModel:
                 q = self.linear(h, p + "q_proj").reshape(T, H, D)
                 k = self.linear(h, p + "k_proj").reshape(T, KV, D)
                 v = self.linear(h, p + "v_proj").reshape(T, KV, D)
-                q = self.rope(I.rmsnorm(q, self.t[p + "q_norm"]), T)
-                k = self.rope(I.rmsnorm(k, self.t[p + "k_norm"]), T)
+                if c.get("qk_norm", 1):
+                    q = self.rope(I.rmsnorm(q, self.t[p + "q_norm"]), T)
+                    k = self.rope(I.rmsnorm(k, self.t[p + "k_norm"]), T)
+                else:
+                    q = self.rope(q, T)
+                    k = self.rope(k, T)
                 out = np.empty((T, H, D), dtype=np.int64)
                 for hh in range(H):
                     kv = hh // (H // KV)
@@ -672,8 +679,13 @@ class IntModel:
         v = v.reshape(T, KV, D)
         cache["qkv"] = (h, q_q, q_m, k_q, k_m, v_q, v_m)
 
-        qn, qn_rms = I.rmsnorm_fwd(q.reshape(T, H, D), self.t[p + "q_norm"])
-        kn, kn_rms = I.rmsnorm_fwd(k.reshape(T, KV, D), self.t[p + "k_norm"])
+        if c.get("qk_norm", 1):
+            qn, qn_rms = I.rmsnorm_fwd(q.reshape(T, H, D), self.t[p + "q_norm"])
+            kn, kn_rms = I.rmsnorm_fwd(k.reshape(T, KV, D), self.t[p + "k_norm"])
+        else:
+            qn, kn = q.reshape(T, H, D), k.reshape(T, KV, D)
+            qn_rms = np.zeros(T * H, dtype=np.int64)
+            kn_rms = np.zeros(T * KV, dtype=np.int64)
         qr = self.rope(qn, T)
         kr = self.rope(kn, T)
         cache["qrope"] = (qn, qn_rms, qr)
@@ -969,8 +981,12 @@ class IntModel:
         s_rope = self.t["rope.sin"][:T, None, :].astype(np.int64)
         dqr = I.rope_bwd(dqr, c_rope, s_rope)
         dkr = I.rope_bwd(dkr, c_rope, s_rope)
-        dq = I.rmsnorm_bwd(dqr, qn, self.t[p + "q_norm"], qn_rms).reshape(T, H * D)
-        dk = I.rmsnorm_bwd(dkr, kn, self.t[p + "k_norm"], kn_rms).reshape(T, KV * D)
+        if c.get("qk_norm", 1):
+            dq = I.rmsnorm_bwd(dqr, qn, self.t[p + "q_norm"], qn_rms).reshape(T, H * D)
+            dk = I.rmsnorm_bwd(dkr, kn, self.t[p + "k_norm"], kn_rms).reshape(T, KV * D)
+        else:
+            dq = dqr.reshape(T, H * D)
+            dk = dkr.reshape(T, KV * D)
 
         # the three projections
         h, q_q, q_m, k_q, k_m, v_q, v_m = cache["qkv"]

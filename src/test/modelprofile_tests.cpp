@@ -1512,6 +1512,37 @@ BOOST_AUTO_TEST_CASE(powv3_the_corpus_count_is_bounded)
     BOOST_CHECK(out.sequences.empty());
 }
 
+BOOST_AUTO_TEST_CASE(powv3_a_model_without_qk_norm)
+{
+    // Llama-shaped attention (the Nanbeige student has none): no per-head
+    // q/k normalization, and no q_norm/k_norm tensors at all. The forward,
+    // the training forward and the backward have to run without them, and
+    // the image is the Python twin's byte for byte.
+    const std::vector<unsigned char> image = intmodel::BuildTinyDecoderModel(1, 0);
+    auto apm_model = std::make_unique<apm::Model>();
+    std::string error;
+    BOOST_REQUIRE(apm_model->Load(image, error));
+    BOOST_CHECK_EQUAL(apm_model->GetConfig().qk_norm, 0U);
+    BOOST_CHECK_EQUAL(apm_model->WeightsRootHex(),
+                      "7127e880275d19d59044c98aa8b8afc47c7b242b17963572eb9f2e9af3a982a5");
+    intmodel::IntModel model;
+    BOOST_REQUIRE(model.Init(std::move(apm_model), error));
+    const std::vector<uint32_t> ids = model.TokenizeBytes("ApertureCoin");
+    std::vector<int64_t> x = model.Tokens(ids);
+    for (uint32_t l = 0; l < model.Config().num_hidden_layers; ++l) model.Layer(l, x, ids.size());
+    const std::vector<int64_t> logits = model.Logits(x, ids.size());
+    BOOST_CHECK_EQUAL(apm::Blake3Hex(reinterpret_cast<const unsigned char*>(logits.data()),
+                                    logits.size() * sizeof(int64_t)),
+                      "6bf96d9325cc949612268991d60c745e9ccffddfb0d89e9f4b8ad020522b7acf");
+    std::vector<intmodel::OpTrace> trace;
+    BOOST_REQUIRE_MESSAGE(model.TrainingTrace(ids, trace, error), error);
+    std::vector<uint32_t> targets(ids.begin() + 1, ids.end());
+    targets.push_back(0);
+    std::vector<intmodel::IntModel::Gradient> grads;
+    BOOST_REQUIRE_MESSAGE(model.Backprop(ids, targets, grads, error), error);
+    BOOST_CHECK_EQUAL(grads.size(), 16U);
+}
+
 BOOST_AUTO_TEST_CASE(powv3_block_body)
 {
     // The block's body is the batch: the corpus sequences the miner computed

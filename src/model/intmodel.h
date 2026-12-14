@@ -344,7 +344,7 @@ private:
  * (doc/protocol-model-v3.md, regtest). The same shape as the v0 tiny model,
  * plus the decoder head, and the weight scales are powers of two.
  */
-std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed);
+std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm = 1);
 
 /**
  * The tiny hybrid fixture: the same decoder, with the first layer linear
