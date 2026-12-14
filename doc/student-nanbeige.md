@@ -1,9 +1,10 @@
 The student: Nanbeige4.3-3B against the profile
 ==============================================
 
-Status: **survey, 2026-12-14.** The owner chose Nanbeige4.3-3B as the base of
-the student that Felixitas distills into. This records what it is and what
-the profile needs before it can run it. Nothing here is implemented.
+Status: **survey, 2026-12-14; the q/k norm gap is closed** (`a5f398e99`: the
+`qk_norm` flag, pinned in both implementations by a no-qk-norm fixture). The
+owner chose Nanbeige4.3-3B as the base of the student that Felixitas distills
+into. This records what it is and what the profile still needs.
 
 The model
 ---------
@@ -33,9 +34,8 @@ What the profile already expresses
 What it does not
 ----------------
 
-1. **No per-head q/k norm.** The profile applies `q_norm` and `k_norm` to
-   every attention layer; Nanbeige has none. A config flag (`qk_norm`) has to
-   switch them off, and the profile's op layout and tensor list follow it.
+1. **No per-head q/k norm - done.** The `qk_norm` flag switches them off, and
+   a model without the tensors is pinned in both implementations.
 2. **The loop.** Either the profile grows a `num_loops` field (the whole
    stack repeated, with the norm rule the model specifies), or the `.apm`
    unrolls it into 44 layers with the weights written twice - which doubles
@@ -52,11 +52,10 @@ What it does not
 What is needed to make the student the chain's model
 ----------------------------------------------------
 
-1. The `qk_norm` flag (small).
-2. The loop feature (a real change: config, forward, backward, both
-   implementations, goldens).
-3. The tokenizer decision.
-4. The converter.
+1. The loop feature (a real change: config, forward, backward, both
+   implementations, goldens - and the trace, since the same ops run twice).
+2. The tokenizer decision.
+3. The converter.
 
 Until 1 and 2 are in, the node cannot compute this model's function, so a
 converted `.apm` would be a different model than the one the owner chose -

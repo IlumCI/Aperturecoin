@@ -65,6 +65,17 @@ and whether a big model's work is verifiable:
 4. **The elastic block interval's ceiling** and whether idle means no
    blocks.
 
+Where the code stands (2026-12-14)
+----------------------------------
+
+Done and in the tree: the proof of work with pipeline stages, the research
+market, the Gated DeltaNet layer (both implementations, forward and backward,
+with device kernels), the `qk_norm` flag, and the security sweep's fixes
+(`doc/security-audit.md`). Open: the epoch's advance (the first upgrade,
+`doc/epoch.md`), the student's loops and tokenizer
+(`doc/student-nanbeige.md`), the elastic interval, and the decisions listed
+below.
+
 The first epoch
 ---------------
 
