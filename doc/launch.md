@@ -29,8 +29,10 @@ and the node refuses to start until all of these exist:
 5. The genesis parameters: the timestamp and the mined nonce, with the pinned
    `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`).
 
-The order matters: the development fund script is part of the genesis
-coinbase, so the key ceremony comes before the genesis is re-mined.
+The development fund script is a chain parameter, not part of the genesis
+block, so the ceremony and the genesis re-mine are independent - both just
+have to be done before launch. (An earlier version of this note said the
+script was in the genesis coinbase; it is not.)
 
 The genesis timestamp
 ---------------------
