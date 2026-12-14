@@ -46,6 +46,12 @@ struct Config {
     uint32_t linear_attention_key_dim{0}, linear_attention_value_dim{0};
     /** The causal conv's kernel width over [q, k, v]. */
     uint32_t linear_attention_conv_kernel{0};
+    /**
+     * Whether a full-attention layer gates its attention output with
+     * `sigmoid(attn_gate h)` before the output projection - the Qwen-style
+     * attention gate the Felixitas GGUF carries.
+     */
+    uint32_t attention_output_gate{0};
     int qmax{0};
 
     /** Whether layer `l` is linear attention (doc/protocol-model-v3.md). */

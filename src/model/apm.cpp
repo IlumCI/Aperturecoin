@@ -187,6 +187,7 @@ bool Model::Parse(std::string& error)
     m_config.linear_attention_key_dim = num("linear_attention_key_dim");
     m_config.linear_attention_value_dim = num("linear_attention_value_dim");
     m_config.linear_attention_conv_kernel = num("linear_attention_conv_kernel");
+    m_config.attention_output_gate = num("attention_output_gate");
     m_config.num_hidden_layers = num("num_hidden_layers");
     m_config.num_attention_heads = num("num_attention_heads");
     m_config.num_key_value_heads = num("num_key_value_heads");

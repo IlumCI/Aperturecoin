@@ -317,9 +317,10 @@ int64_t Silu(int64_t x) { return RDiv(x * Sigmoid(x), ONE); }
 
 uint32_t IntModel::OpsInLayer(const apm::Config& c, uint32_t l)
 {
-    // The attention half: four matmuls for a softmax layer, seven for the
+    // The attention half: four matmuls for a softmax layer (five with the
+    // output gate: q, the gate, k, v and the output), seven for the
     // linear-attention one (q, k, v, z, b, a and the output).
-    const uint32_t attn = c.IsLinearLayer(l) ? 7 : 4;
+    const uint32_t attn = c.IsLinearLayer(l) ? 7 : (c.attention_output_gate ? 5 : 4);
     if (c.num_experts <= 1) return attn + 3;
     uint32_t n = attn + 1 + 3 * c.num_experts;
     if (c.shared_expert_intermediate_size > 0) n += c.shared_expert_gate ? 4 : 3;
@@ -444,8 +445,12 @@ bool IntModel::Init(std::unique_ptr<apm::Model> model, std::string& error)
                     return false;
                 }
             }
-        } else if (!add_matrix(p + "q_proj", H, QD) || !add_matrix(p + "k_proj", H, KD) ||
-                   !add_matrix(p + "v_proj", H, KD) || !add_matrix(p + "o_proj", QD, H)) return false;
+        } else {
+            if (!add_matrix(p + "q_proj", H, QD)) return false;
+            if (c.attention_output_gate && !add_matrix(p + "attn_gate", H, QD)) return false;
+            if (!add_matrix(p + "k_proj", H, KD) || !add_matrix(p + "v_proj", H, KD) ||
+                !add_matrix(p + "o_proj", QD, H)) return false;
+        }
         if (!moe) {
             if (!add_matrix(p + "gate_proj", H, FF) || !add_matrix(p + "up_proj", H, FF) ||
                 !add_matrix(p + "down_proj", FF, H)) return false;
@@ -692,7 +697,11 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
     if (c.IsLinearLayer(l)) {
         LinearAttention(l, h, T, op0, x, trace, op_inputs);
     } else {
-    Mat q = linear(h, H, op0 + 0), k = linear(h, H, op0 + 1), v = linear(h, H, op0 + 2);
+    const uint16_t k_op = c.attention_output_gate ? 2 : 1;
+    Mat q = linear(h, H, op0 + 0);
+    Mat attn_gate;
+    if (c.attention_output_gate) attn_gate = linear(h, H, op0 + 1);
+    Mat k = linear(h, H, op0 + k_op), v = linear(h, H, op0 + k_op + 1);
     rope_norm(q, NH, *m_model->Get(p + "q_norm"));
     rope_norm(k, KV, *m_model->Get(p + "k_norm"));
     Mat att(T * NH * D, 0);
@@ -722,14 +731,18 @@ void IntModel::Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<
             }
         }
     });
-    const Mat o = linear(att, NH * D, op0 + 3);
+    if (c.attention_output_gate) {
+        for (size_t i = 0; i < att.size(); ++i) att[i] = RDiv(att[i] * Sigmoid(attn_gate[i]), ONE);
+    }
+    const Mat o = linear(att, NH * D, op0 + k_op + 2);
     for (size_t z = 0; z < x.size(); ++z) x[z] += o[z];
     }
     h = x;
     for (size_t t = 0; t < T; ++t) RmsNormRow(&h[t * H], H, *m_model->Get(p + "post_norm"));
     // The feed-forward block's ops follow the attention half's, and the half
     // has a different width per layer kind.
-    const uint16_t ffn0 = static_cast<uint16_t>(op0 + (c.IsLinearLayer(l) ? 7 : 4));
+    const uint16_t ffn0 = static_cast<uint16_t>(
+        op0 + (c.IsLinearLayer(l) ? 7 : (c.attention_output_gate ? 5 : 4)));
     if (!IsMoE()) {
         const size_t FF = c.intermediate_size;
         Mat g = linear(h, H, ffn0 + 0);
