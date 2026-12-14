@@ -58,10 +58,11 @@ research::Attestation Example()
     return att;
 }
 
-research::Settlement SettlementAt(uint64_t round_id, const uint256& result, int64_t score)
+research::Settlement SettlementAt(uint64_t round_id, const uint256& result, int64_t score,
+                                 uint32_t family = 0)
 {
     research::Settlement st;
-    st.family = 0;
+    st.family = family;
     st.att.round_id = round_id;
     st.att.result_root = result;
     st.att.score_q16 = score;
@@ -174,6 +175,20 @@ BOOST_AUTO_TEST_CASE(a_settlement_needs_a_committed_round_and_settles_once)
     // A round nobody committed cannot settle.
     BOOST_CHECK(!research::CheckRoundSettlement(SettlementAt(8, Hash(1), 0), registry.Round(8), why));
     BOOST_CHECK(why.find("was not committed") != std::string::npos);
+    // The family is the commit's: a round committed for family 0 cannot be
+    // settled under another family's record.
+    BOOST_CHECK(!research::CheckRoundSettlement(SettlementAt(7, Hash(1), 0, 1), registry.Round(7), why));
+    BOOST_CHECK(why.find("committed for family") != std::string::npos);
+    // And a commit for another family settles under that one.
+    research::Delta other;
+    other.height = 5;
+    research::RoundCommit commit2;
+    commit2.round_id = 9;
+    commit2.family = 2;
+    other.committed.push_back(commit2);
+    registry.Apply(other);
+    BOOST_CHECK(research::CheckRoundSettlement(SettlementAt(9, Hash(3), 0, 2), registry.Round(9), why));
+    BOOST_CHECK(!research::CheckRoundSettlement(SettlementAt(9, Hash(3), 0, 3), registry.Round(9), why));
 
     research::Delta settle;
     settle.height = 6;
