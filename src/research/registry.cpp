@@ -105,6 +105,11 @@ bool CheckRoundSettlement(const Settlement& settlement, const RoundRecord* round
         why = strprintf("round %u was not committed", settlement.att.round_id);
         return false;
     }
+    if (settlement.family != round->commit.family) {
+        why = strprintf("round %u was committed for family %u, not %u", settlement.att.round_id,
+                        round->commit.family, settlement.family);
+        return false;
+    }
     if (round->settled) {
         why = round->result_root == settlement.att.result_root
             ? strprintf("round %u has already settled", settlement.att.round_id)

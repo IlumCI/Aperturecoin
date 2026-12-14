@@ -21,10 +21,12 @@ const char* const RESOLUTION_TAG = "APSR";
 
 CScript MakeCommitScript(const RoundCommit& commit)
 {
-    std::vector<unsigned char> round(8);
+    std::vector<unsigned char> round(8), family(4);
     WriteLE64(round.data(), commit.round_id);
+    WriteLE32(family.data(), commit.family);
     return CScript() << OP_RETURN << std::vector<unsigned char>(COMMIT_TAG, COMMIT_TAG + std::strlen(COMMIT_TAG))
-                     << round << std::vector<unsigned char>(commit.inputs_commitment.begin(), commit.inputs_commitment.end());
+                     << round << family
+                     << std::vector<unsigned char>(commit.inputs_commitment.begin(), commit.inputs_commitment.end());
 }
 
 bool ParseCommitScript(const CScript& script, RoundCommit& out)
@@ -39,6 +41,8 @@ bool ParseCommitScript(const CScript& script, RoundCommit& out)
     }
     if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 8) return false;
     out.round_id = ReadLE64(data.data());
+    if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 4) return false;
+    out.family = ReadLE32(data.data());
     if (!script.GetOp(pc, opcode, data) || opcode != data.size() || data.size() != 32) return false;
     std::copy(data.begin(), data.end(), out.inputs_commitment.begin());
     return pc == script.end();

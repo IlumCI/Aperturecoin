@@ -55,11 +55,12 @@ Fixed
 Open
 ----
 
-8. **A round's family is not bound at commit (medium).** `RoundCommit`
-   carries the round id and the inputs' commitment, not the family, so the
-   same round can be settled under whichever family's record is weakest.
-   Closing it means the family in the commit (a format change) or a rule
-   that the settlement's family is part of what the committee signs.
+8. **A round's family was not bound at commit (medium) - fixed.** The
+   commit carried the round id and the inputs' commitment, not the family,
+   so the same round could be settled under whichever family's record was
+   weakest. The marker now carries the family (both C++ twins and the SDK),
+   and `CheckRoundSettlement` refuses a settlement whose family is not the
+   committed one.
 9. **The committee's seed was the submitter's choice (high) - fixed.** The
    attestation carries `seed`, the committee is sampled from the registry
    with it, and nothing checked it against the chain, so a submitter could

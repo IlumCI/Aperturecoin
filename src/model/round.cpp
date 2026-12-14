@@ -293,6 +293,10 @@ std::vector<unsigned char> RoundCommit::MarkerScript() const
     unsigned char id[8];
     WriteLE64(id, round_id);
     out.insert(out.end(), id, id + 8);
+    out.push_back(4); // a direct push of the family
+    unsigned char fam[4];
+    WriteLE32(fam, family);
+    out.insert(out.end(), fam, fam + 4);
     out.push_back(32); // a direct push of the commitment
     out.insert(out.end(), inputs_commitment.begin(), inputs_commitment.end());
     return out;
@@ -300,13 +304,15 @@ std::vector<unsigned char> RoundCommit::MarkerScript() const
 
 bool RoundCommit::DecodeScript(const std::vector<unsigned char>& script, RoundCommit& out)
 {
-    // OP_RETURN || push(4) "APSC" || push(8) id || push(32) commitment.
-    if (script.size() != 1 + 1 + 4 + 1 + 8 + 1 + 32) return false;
+    // OP_RETURN || push(4) "APSC" || push(8) id || push(4) family ||
+    // push(32) commitment.
+    if (script.size() != 1 + 1 + 4 + 1 + 8 + 1 + 4 + 1 + 32) return false;
     if (script[0] != 0x6a || script[1] != 4) return false;
     if (memcmp(script.data() + 2, COMMIT_TAG, 4) != 0) return false;
-    if (script[6] != 8 || script[15] != 32) return false;
+    if (script[6] != 8 || script[15] != 4 || script[20] != 32) return false;
     out.round_id = ReadLE64(script.data() + 7);
-    out.inputs_commitment.assign(script.begin() + 16, script.end());
+    out.family = ReadLE32(script.data() + 16);
+    out.inputs_commitment.assign(script.begin() + 21, script.end());
     return out.Valid();
 }
 

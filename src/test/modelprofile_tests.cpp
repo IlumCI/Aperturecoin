@@ -627,7 +627,7 @@ BOOST_AUTO_TEST_CASE(round_commit_marker)
     const std::vector<unsigned char> script = commit.MarkerScript();
     // The marker is an OP_RETURN and everything after it is a push, so the
     // output is provably unspendable.
-    BOOST_REQUIRE_EQUAL(script.size(), 1U + 1U + 4U + 1U + 8U + 1U + 32U);
+    BOOST_REQUIRE_EQUAL(script.size(), 1U + 1U + 4U + 1U + 8U + 1U + 4U + 1U + 32U);
     BOOST_CHECK_EQUAL(script[0], 0x6aU);
     BOOST_CHECK_EQUAL(script[1], 4U);
     BOOST_CHECK_EQUAL(memcmp(script.data() + 2, "APSC", 4), 0);
@@ -636,6 +636,7 @@ BOOST_AUTO_TEST_CASE(round_commit_marker)
     intmodel::RoundCommit back;
     BOOST_CHECK(intmodel::RoundCommit::DecodeScript(script, back));
     BOOST_CHECK_EQUAL(back.round_id, 7U);
+    BOOST_CHECK_EQUAL(back.family, commit.family);
     BOOST_CHECK(back.inputs_commitment == commit.inputs_commitment);
 
     // A script that is not the marker is not read as one.

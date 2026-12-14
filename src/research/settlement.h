@@ -100,7 +100,8 @@ bool IsResolutionScript(const CScript& script);
 /**
  * A round's commit: the plan's commitment, before the round runs.
  *
- * The submitter commits `OP_RETURN "APSC" <round_id u64 LE> <inputs commitment>`.
+ * The submitter commits `OP_RETURN "APSC" <round_id u64 LE> <family u32 LE>
+ * <inputs commitment>`.
  * Everything after the OP_RETURN is a push, so the output is provably
  * unspendable - an output that could be spent would let the commitment be put
  * back into the chain's data, which would make the commit meaningless.
@@ -108,8 +109,14 @@ bool IsResolutionScript(const CScript& script);
 struct RoundCommit {
     uint64_t round_id{0};
     uint256 inputs_commitment;
+    /**
+     * The research family the round is for. It is committed with the plan,
+     * before the result is known, so a submitter cannot settle a round under
+     * whichever family's record turns out to be the weakest.
+     */
+    uint32_t family{0};
 
-    SERIALIZE_METHODS(RoundCommit, obj) { READWRITE(obj.round_id, obj.inputs_commitment); }
+    SERIALIZE_METHODS(RoundCommit, obj) { READWRITE(obj.round_id, obj.inputs_commitment, obj.family); }
 };
 
 CScript MakeCommitScript(const RoundCommit& commit);

@@ -201,12 +201,18 @@ std::vector<unsigned char> HashRoundWeights(const std::string& profile,
 struct RoundCommit {
     uint64_t round_id{0};
     std::vector<unsigned char> inputs_commitment; //!< 32 bytes
+    /**
+     * The research family the round is for. It is committed with the plan,
+     * before the result is known, so a submitter cannot settle a round under
+     * whichever family's record turns out to be the weakest.
+     */
+    uint32_t family{0};
 
     /**
      * The marker, as the script of the commit's output.
      *
      * OP_RETURN || a direct push of the four-byte tag || a push of the round
-     * id || a push of the commitment. Everything after the OP_RETURN is a
+     * id || a push of the family || a push of the commitment. Everything after the OP_RETURN is a
      * push, so the output is provably unspendable - an output that is not
      * provably unspendable can be spent to get the commitment back into the
      * chain's data, which would make the commit meaningless.

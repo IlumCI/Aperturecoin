@@ -303,9 +303,10 @@ class RoundCommit:
     reader can tell which round a commit is for without looking anything up.
     """
 
-    def __init__(self, round_id, inputs_commitment):
+    def __init__(self, round_id, inputs_commitment, family=0):
         self.round_id = int(round_id)
         self.inputs_commitment = bytes(inputs_commitment)
+        self.family = int(family)
         if len(self.inputs_commitment) != HASH_LEN:
             raise ValueError("the inputs' commitment must be %d bytes" % HASH_LEN)
         if self.round_id < 0 or self.round_id >= 1 << 64:
@@ -321,6 +322,7 @@ class RoundCommit:
         """
         return (bytes([OP_RETURN, len(COMMIT_TAG)]) + COMMIT_TAG
                 + bytes([8]) + struct.pack("<Q", self.round_id)
+                + bytes([4]) + struct.pack("<I", self.family)
                 + bytes([HASH_LEN]) + self.inputs_commitment)
 
     def __repr__(self):
@@ -581,9 +583,10 @@ def find_commits(output_scripts):
     out = []
     for script in output_scripts:
         script = bytes(script)
-        if (len(script) == 1 + 1 + 4 + 1 + 8 + 1 + 32 and script[0] == 0x6A and script[1] == 4
-                and script[2:6] == COMMIT_TAG and script[6] == 8 and script[15] == 32):
-            out.append(RoundCommit(int.from_bytes(script[7:15], "little"), script[16:]))
+        if (len(script) == 1 + 1 + 4 + 1 + 8 + 1 + 4 + 1 + 32 and script[0] == 0x6A and script[1] == 4
+                and script[2:6] == COMMIT_TAG and script[6] == 8 and script[15] == 4 and script[20] == 32):
+            out.append(RoundCommit(int.from_bytes(script[7:15], "little"), script[21:],
+                                   int.from_bytes(script[16:20], "little")))
     return out
 
 

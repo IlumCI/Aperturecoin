@@ -36,12 +36,15 @@ REPETITIONS = 200
 MARGIN_Q16 = 65536
 GOLDEN_COMMITMENT = "2016d6b915a0bd932aff0ed125c02a9fdc94dee2484ac3f7afe4033b77aee902"
 
-# The commit's marker: OP_RETURN || push("APSC") || push(round id) || push(commitment).
+# The commit's marker: OP_RETURN || push("APSC") || push(round id) ||
+# push(family) || push(commitment).
 GOLDEN_MARKER = (
     "6a04"
     "41505343"
     "08"
     "0700000000000000"
+    "04"
+    "00000000"
     "20"
     "2016d6b915a0bd932aff0ed125c02a9fdc94dee2484ac3f7afe4033b77aee902"
 )
@@ -149,11 +152,12 @@ class RoundCommitTest(unittest.TestCase):
         """Everything after the OP_RETURN is a push, so the output cannot be spent."""
         script = RoundCommit(7, inputs().commitment()).marker_script()
         self.assertEqual(script[0], 0x6A)
-        # The pushes: four bytes of tag, eight of round id, thirty-two of
-        # commitment. Every one of them is a direct push.
+        # The pushes: four bytes of tag, eight of round id, four of family,
+        # thirty-two of commitment. Every one of them is a direct push.
         self.assertEqual(script[1], 4)
         self.assertEqual(script[6], 8)
-        self.assertEqual(script[15], 32)
+        self.assertEqual(script[15], 4)
+        self.assertEqual(script[20], 32)
 
     def test_result_commitment(self):
         got = result_commitment(inputs().commitment(), GOLDEN_RESULT_ROOT).hex()
