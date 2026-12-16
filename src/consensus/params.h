@@ -200,6 +200,13 @@ struct Params {
     std::vector<uint8_t> devFundScript;
     int nDevFundBasisPoints{0};
     int nDevFundEndHeight{0};
+    /**
+     * The treasury's share of each block's transaction fees, in basis points
+     * (doc/token-tax.md, "Gas"). The coinbase pays it to treasuryScript, inside
+     * the reward cap. 0, or an empty script, disables it.
+     */
+    int64_t nTreasuryFeeBasisPoints{0};
+    std::vector<uint8_t> treasuryScript;
     /** The best chain should have at least this much work */
     uint256 nMinimumChainWork;
     /** By default assume that the signatures in ancestors of this block are valid */

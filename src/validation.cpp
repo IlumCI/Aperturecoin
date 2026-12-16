@@ -1401,6 +1401,14 @@ CAmount GetDevFundAmount(int nHeight, const Consensus::Params& consensusParams)
     return GetBlockSubsidy(nHeight, consensusParams) * consensusParams.nDevFundBasisPoints / 10000;
 }
 
+CAmount GetTreasuryFeeAmount(CAmount nFees, const Consensus::Params& consensusParams)
+{
+    if (nFees <= 0 || consensusParams.nTreasuryFeeBasisPoints <= 0 || consensusParams.treasuryScript.empty()) return 0;
+    // __int128: the fee share of the whole money supply at 100% overflows int64.
+    const __int128 share = __int128{nFees} * consensusParams.nTreasuryFeeBasisPoints / 10000;
+    return static_cast<CAmount>(share);
+}
+
 CoinsViews::CoinsViews(
     std::string ldb_name,
     size_t cache_size_bytes,
@@ -2632,6 +2640,26 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     if (block.vtx[0]->GetValueOut() > blockReward) {
         LogPrintf("ERROR: ConnectBlock(): coinbase pays too much (actual=%d vs limit=%d)\n", block.vtx[0]->GetValueOut(), blockReward);
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount");
+    }
+
+    // The treasury's share of the fees (doc/token-tax.md, "Gas"): inside the
+    // cap above, a coinbase output to the treasury's script. One output per
+    // block, so a low rate costs the UTXO set nothing per transaction.
+    const CAmount nTreasuryFee = GetTreasuryFeeAmount(nFees, chainparams.GetConsensus());
+    if (nTreasuryFee > 0) {
+        const std::vector<uint8_t>& treasury = chainparams.GetConsensus().treasuryScript;
+        const CScript treasuryScript(treasury.begin(), treasury.end());
+        bool paid = false;
+        for (const CTxOut& out : block.vtx[0]->vout) {
+            if (out.scriptPubKey == treasuryScript && out.nValue >= nTreasuryFee) {
+                paid = true;
+                break;
+            }
+        }
+        if (!paid) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-treasury",
+                                 "coinbase does not pay the treasury its share of the fees");
+        }
     }
 
     if (!control.Wait()) {

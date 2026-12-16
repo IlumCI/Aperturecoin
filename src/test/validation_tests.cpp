@@ -75,4 +75,24 @@ BOOST_AUTO_TEST_CASE(devfund_amount_test)
     BOOST_CHECK_EQUAL(nSum, CAmount{788400} * COIN);
 }
 
+BOOST_AUTO_TEST_CASE(treasury_fee_amount_test)
+{
+    Consensus::Params params;
+    params.nTreasuryFeeBasisPoints = 1000;
+    params.treasuryScript = {0x51};
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(0, params), 0);
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(-1, params), 0);
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(999, params), 99);
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(1000, params), 100);
+    // 100% of the whole money supply: an int64 product would overflow.
+    params.nTreasuryFeeBasisPoints = 10000;
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(MAX_MONEY, params), MAX_MONEY);
+    // An empty script or a zero rate disables it.
+    params.treasuryScript.clear();
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(1000, params), 0);
+    params.treasuryScript = {0x51};
+    params.nTreasuryFeeBasisPoints = 0;
+    BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(1000, params), 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

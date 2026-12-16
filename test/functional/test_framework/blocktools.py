@@ -37,6 +37,7 @@ from .script import (
     CScriptOp,
     OP_0,
     OP_1,
+    OP_2,
     OP_CHECKMULTISIG,
     OP_CHECKSIG,
     OP_RETURN,
@@ -124,6 +125,17 @@ DEVFUND_BASIS_POINTS = 150
 def devfund_amount(height):
     """Minimum regtest development fund payment at the given height, if enforced."""
     return ((50 * COIN) >> (height // 150)) * DEVFUND_BASIS_POINTS // 10000
+
+
+# Regtest treasury script: P2WSH(OP_2), distinct from the development fund's.
+# The fee share is enforced only when -treasuryfee is set (default 0).
+TREASURY_REGTEST_SCRIPT = CScript([OP_0, sha256(CScript([OP_2]))])
+TREASURY_FEE_BASIS_POINTS = 1000
+
+
+def treasury_fee_amount(fees):
+    """The treasury's share of the given fees, at the regtest test's rate."""
+    return fees * TREASURY_FEE_BASIS_POINTS // 10000
 
 
 def create_coinbase(height, pubkey=None, extra_output_script=None, fees=0):

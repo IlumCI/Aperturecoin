@@ -74,6 +74,16 @@ static std::vector<uint8_t> DevFundRegTestScript()
     return std::vector<uint8_t>(script.begin(), script.end());
 }
 
+/** Regtest treasury script: P2WSH(OP_2), distinct from the development fund's. */
+static std::vector<uint8_t> TreasuryRegTestScript()
+{
+    const CScript witness_script = CScript() << OP_2;
+    uint256 hash;
+    CSHA256().Write(witness_script.data(), witness_script.size()).Finalize(hash.begin());
+    const CScript script = CScript() << OP_0 << std::vector<unsigned char>(hash.begin(), hash.end());
+    return std::vector<uint8_t>(script.begin(), script.end());
+}
+
 /**
  * Main network
  */
@@ -147,6 +157,10 @@ public:
         // settled research rounds (doc/economics.md). -researchbps overrides
         // it for a test network.
         consensus.nResearchBasisPoints = 250;
+        // The treasury's share of fees (doc/token-tax.md, "Gas"): 10%, paid to
+        // treasuryScript - which is set before launch; an empty script leaves
+        // the rule inactive.
+        consensus.nTreasuryFeeBasisPoints = 1000;
 
         /**
          * The message start string is designed to be unlikely to occur in normal data.
@@ -263,6 +277,7 @@ public:
         consensus.nDevFundBasisPoints = 150;
         consensus.nDevFundEndHeight = consensus.nSubsidyHalvingInterval;
         consensus.nResearchBasisPoints = 250;
+        consensus.nTreasuryFeeBasisPoints = 1000;
 
         pchMessageStart[0] = 0xb3;
         pchMessageStart[1] = 0xd5;
@@ -371,6 +386,9 @@ public:
         consensus.devFundScript = DevFundRegTestScript();
         consensus.nDevFundBasisPoints = 150;
         consensus.nDevFundEndHeight = 0;
+        // The treasury fee share is off by default on regtest; see -treasuryfee.
+        consensus.treasuryScript = TreasuryRegTestScript();
+        consensus.nTreasuryFeeBasisPoints = 0;
         pchMessageStart[0] = 0xa1;
         pchMessageStart[1] = 0xc5;
         pchMessageStart[2] = 0xe9;
@@ -447,6 +465,18 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         const std::string hex = args.GetArg("-devfundscript", "");
         if (hex.empty() || !IsHex(hex)) throw std::runtime_error("-devfundscript must be a non-empty hex script");
         consensus.devFundScript = ParseHex(hex);
+    }
+
+    if (args.IsArgSet("-treasuryscript")) {
+        const std::string hex = args.GetArg("-treasuryscript", "");
+        if (hex.empty() || !IsHex(hex)) throw std::runtime_error("-treasuryscript must be a non-empty hex script");
+        consensus.treasuryScript = ParseHex(hex);
+    }
+
+    if (args.IsArgSet("-treasuryfee")) {
+        const int64_t bps = args.GetArg("-treasuryfee", consensus.nTreasuryFeeBasisPoints);
+        if (bps < 0 || bps > 10000) throw std::runtime_error(strprintf("The treasury fee share %ld is out of range.", bps));
+        consensus.nTreasuryFeeBasisPoints = bps;
     }
 
     if (args.IsArgSet("-devfundendheight")) {

@@ -242,6 +242,14 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         coinbaseTx.vout[0].nValue -= nDevFund;
         coinbaseTx.vout.emplace_back(nDevFund, CScript(script.begin(), script.end()));
     }
+    // The treasury's share of the fees (doc/token-tax.md, "Gas"), carved out
+    // of the same reward the miner would otherwise claim.
+    const CAmount nTreasuryFee = GetTreasuryFeeAmount(nFees, chainparams.GetConsensus());
+    if (nTreasuryFee > 0) {
+        const std::vector<uint8_t>& script = chainparams.GetConsensus().treasuryScript;
+        coinbaseTx.vout[0].nValue -= nTreasuryFee;
+        coinbaseTx.vout.emplace_back(nTreasuryFee, CScript(script.begin(), script.end()));
+    }
     // The research pool's payout: a settlement in this block releases it, and
     // the coinbase pays the scripts the committee signed. The validator
     // computes the same payout with the same function, so a block the miner

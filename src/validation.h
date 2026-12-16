@@ -186,6 +186,8 @@ bool ActivateBestChain(BlockValidationState& state, const CChainParams& chainpar
 CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams);
 /** Minimum amount the coinbase at nHeight must pay to the development fund script. */
 CAmount GetDevFundAmount(int nHeight, const Consensus::Params& consensusParams);
+/** The treasury's share of a block's fees, 0 when it is disabled. */
+CAmount GetTreasuryFeeAmount(CAmount nFees, const Consensus::Params& consensusParams);
 
 /** Guess verification progress (as a fraction between 0.0=genesis and 1.0=current tip). */
 double GuessVerificationProgress(const ChainTxData& data, const CBlockIndex* pindex);

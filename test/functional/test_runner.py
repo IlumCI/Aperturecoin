@@ -222,6 +222,7 @@ BASE_SCRIPTS = [
     'feature_nulldummy.py',
     'feature_devfund.py',
     'feature_devfund_multisig.py',
+    'feature_treasury_fee.py',
     'feature_sv2.py',
     'feature_tokens.py',
     'wallet_tokens.py',

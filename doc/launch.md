@@ -104,6 +104,8 @@ What to decide before the date
 - The roots of the first epoch's corpus and student, once the artifacts
   exist.
 - The development fund's key holders and the ceremony date.
+- The treasury script for the fee share (10% of transaction fees,
+  doc/token-tax.md): the share is inactive while the script is empty.
 - The elastic ceiling and the dispute window's unit.
 
 Decided (2026-12-13):

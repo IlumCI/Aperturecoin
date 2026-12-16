@@ -1162,12 +1162,21 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("transactions", transactions);
     result.pushKV("coinbaseaux", aux);
     const CAmount nDevFund = GetDevFundAmount(pindexPrev->nHeight + 1, consensusParams);
-    result.pushKV("coinbasevalue", (int64_t)(pblock->vtx[0]->vout[0].nValue + nDevFund));
+    CAmount nFees = 0;
+    for (size_t i = 1; i < pblocktemplate->vTxFees.size(); ++i) nFees += pblocktemplate->vTxFees[i];
+    const CAmount nTreasuryFee = GetTreasuryFeeAmount(nFees, consensusParams);
+    result.pushKV("coinbasevalue", (int64_t)(pblock->vtx[0]->vout[0].nValue + nDevFund + nTreasuryFee));
     if (nDevFund > 0) {
         UniValue devfund(UniValue::VOBJ);
         devfund.pushKV("script", HexStr(consensusParams.devFundScript));
         devfund.pushKV("amount", (int64_t)nDevFund);
         result.pushKV("devfund", devfund);
+    }
+    if (nTreasuryFee > 0) {
+        UniValue treasury(UniValue::VOBJ);
+        treasury.pushKV("script", HexStr(consensusParams.treasuryScript));
+        treasury.pushKV("amount", (int64_t)nTreasuryFee);
+        result.pushKV("treasuryfee", treasury);
     }
     if (pblock->IsPowV3()) {
         // ApertureMatMul v3 (doc/pouw-v3.md): the epoch's spec, the ticket's

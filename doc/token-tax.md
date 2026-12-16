@@ -183,6 +183,12 @@ Three shapes:
   with real use.
 - **Rate:** 1,000 bps (10%) matches the committee share; 250 bps matches the
   research share.
+- **Status (2026-12-16): implemented.** `nTreasuryFeeBasisPoints` and
+  `treasuryScript` are `Consensus::Params`, checked in `ConnectBlock`
+  (`bad-cb-treasury`), paid by the block template and reported by
+  `getblocktemplate`; `feature_treasury_fee.py` runs it end to end. Mainnet
+  carries 1,000 bps and an empty script: the share is inactive until the
+  treasury script is set before launch.
 
 **Recommendation:** if gas is wanted, G3 at 1,000 bps, and after launch rather
 than in it - at launch the fees are negligible, and it touches the coinbase
@@ -237,9 +243,9 @@ Recommendation
 3. **B only if you want the stake**, and only with the understanding that the
    treasury becomes a holder in every project it taxes.
 4. **Not C.**
-5. **Gas, if wanted, as G3** - the fee share at 1,000 bps - and in the first
-   upgrade rather than before launch. It is the only shape that adds a
-   protocol take without adding a floor or state.
+5. **Gas: G3, the fee share at 1,000 bps - decided and implemented.** It adds
+   a protocol take without a floor or state; the treasury script is the one
+   parameter still to set.
 
 If A is chosen: the change
 --------------------------
