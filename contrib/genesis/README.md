@@ -25,6 +25,7 @@ Example, the mainnet parameters from `src/chainparams.cpp`:
 Mainnet launch checklist
 ------------------------
 
-- Replace the development fund placeholder script (a provably unspendable
-  `OP_RETURN`) in `CMainParams` with the published multisig P2WSH.
-- Re-mine the genesis block and update the asserts in `CMainParams`.
+- The development fund script: done - the 2-of-3 P2WSH is in `CMainParams`
+  (`doc/devfund.md`).
+- Re-mine the genesis block and update the asserts in `CMainParams`: done
+  for the 2027-01-01 timestamp (nonce 7804, genesis `267dc5c8...`).

@@ -26,7 +26,8 @@ and the node refuses to start until all of these exist:
 4. **The development fund script** - done on mainnet: the 2-of-3 P2WSH
    multisig in `doc/devfund.md`. (Testnet still carries the placeholder.)
 5. The genesis parameters: the timestamp and the mined nonce, with the pinned
-   `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`).
+   `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`) - done,
+   2026-12-16, for the New Year's timestamp.
 
 The development fund script is a chain parameter, not part of the genesis
 block, so the ceremony and the genesis re-mine are independent - both just
@@ -40,8 +41,15 @@ It is `nTime` in `CreateGenesisBlock(...)` in `CMainParams`. For a New
 Year's launch the natural value is **2027-01-01 00:00:00 UTC, 1798761600**.
 It has to be in the past when the first block is mined (the first block's
 time must exceed it), so it is a birthday, not a deadline. Testnet uses one
-second later by convention. Do not set it until the dev fund script is final:
-both go into the genesis hash.
+second later by convention.
+
+**Set (2026-12-16):** mainnet `1798761600` (nonce 7804, genesis
+`267dc5c886b8ee86bb563c6f20e4ffabfbfe1d86499d88c50b413278b0cc9fb9`), testnet
+`1798761601` (nonce 474, genesis
+`9cf7fd5d9702d5f036156751aea5d7f167f3da4c4f52862644fdce9733646e72`), mined
+with `contrib/genesis/mine_genesis.py`. The genesis coinbase message is
+shared with regtest, so it was left unchanged. It can be re-mined if the
+date changes: a birthday, not a commitment.
 
 Consensus work still open
 -------------------------
