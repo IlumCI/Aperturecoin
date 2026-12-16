@@ -161,8 +161,10 @@ class SwapExchangeTest(BitcoinTestFramework):
             offer_path = self.write_offer("draft.json", draft)
             accepted = json.loads(self.cli("accept", "--role", "token", "--offer", offer_path, "--file", bob))
             accepted_path = self.write_offer("accepted.json", accepted)
-            self.cli("adopt", "--offer", accepted_path, "--file", alice)
-            offer = swap.Offer.from_dict(accepted)
+            final = json.loads(self.cli("adopt", "--offer", accepted_path, "--file", alice))
+            final_path = self.write_offer("final.json", final)
+            self.cli("finalize", "--offer", final_path, "--file", bob)
+            offer = swap.Offer.from_dict(accepted["offer"])
 
             self.log.info("The SCIENCE side locks the HTLC")
             self.cli("lock", "--file", alice)

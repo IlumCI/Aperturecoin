@@ -98,6 +98,7 @@ aperture_swap.py --cookie <cookie> init --role science --file alice.json \
     --amount 1 --token <erc20> --evm-address <addr> --token-amount 1000
 aperture_swap.py ... accept --role token --offer draft.json --file bob.json
 aperture_swap.py ... adopt --offer accepted.json --file alice.json
+aperture_swap.py ... finalize --offer final.json --file bob.json
 
 # the HTLC: fund it, then claim it (with the secret) or refund it (after the timeout)
 aperture_swap.py ... lock --file alice.json

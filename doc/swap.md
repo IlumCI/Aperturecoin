@@ -50,8 +50,13 @@ The offer
 | `science_is_initiator` | which side locks first |
 | `expiry` | when the offer is void |
 
-The offer is advisory, not authority: the coins are locked by the HTLCs,
-which name the keys, so a forged offer can waste time but cannot take coins.
+The offer is signed: each side signs the final offer with its HTLC key
+(BIP340 over a tagged hash of the canonical encoding, `aperture_sdk.swap.
+sign_offer` / `verify_offer`). Signing is agreeing - the signature covers every
+field, both keys included - and the CLI refuses to lock or spend unless both
+signatures verify. Without it a tampered offer could not steal, but it could
+misdirect: a substituted key would make someone lock against a script they did
+not intend.
 
 The margin rule
 ---------------
@@ -74,15 +79,18 @@ With the SCIENCE side as the initiator (it holds S and locks first):
 
 1. Agree the terms; the initiator runs `init` - it generates S and its key,
    and writes the draft offer. Send the JSON to the other side.
-2. The token side runs `accept` - it adds its claim key and agrees.
-3. The initiator runs `adopt` with the accepted offer.
-4. The SCIENCE side runs `lock` - the wallet funds the HTLC.
-5. The token side deploys `SwapERC20` with the SCIENCE side's EVM address as
+2. The token side runs `accept` - it adds its claim key, checks the margin
+   rule, and signs.
+3. The initiator runs `adopt` with the accepted offer - it checks the terms
+   are unchanged, verifies the signature, and signs too. Send the result back.
+4. The token side runs `finalize` with the fully signed offer.
+5. The SCIENCE side runs `lock` - the wallet funds the HTLC.
+6. The token side deploys `SwapERC20` with the SCIENCE side's EVM address as
    the receiver, approves it, and deposits (`0x01`).
-6. The SCIENCE side claims the token side with S (`0x02 || S`), revealing S.
-7. The token side runs `claim`, with S, spending the SCIENCE HTLC.
+7. The SCIENCE side claims the token side with S (`0x02 || S`), revealing S.
+8. The token side runs `claim`, with S, spending the SCIENCE HTLC.
 
-If the token side is the initiator, steps 4 and 5 swap places, and the token
+If the token side is the initiator, steps 5 and 6 swap places, and the token
 side claims the SCIENCE HTLC (it already holds S) before the SCIENCE side
 claims the tokens with the revealed S.
 
@@ -101,8 +109,11 @@ aperture_swap.py --cookie <cookie> init --role science --file alice.json \
 # the other side: agree (prints the accepted offer)
 aperture_swap.py ... accept --role token --offer draft.json --file bob.json
 
-# initiator: take it back
+# initiator: take it back, and sign it
 aperture_swap.py ... adopt --offer accepted.json --file alice.json
+
+# the other side: take the fully signed offer
+aperture_swap.py ... finalize --offer final.json --file bob.json
 
 # the SCIENCE side funds (the wallet pays the fee)
 aperture_swap.py ... lock --file alice.json

@@ -8,12 +8,17 @@ A swap is two HTLCs bound to one secret (doc/swap.md, aperture_sdk/swap.py).
 The token half is the EVM contract in contrib/evm; this tool is the ApertureCoin
 half: the offer, the HTLC's funding, and its two spends.
 
-    initiator  init    choose the secret and the terms, with this party's key
-    other side accept  read the offer, add this party's key, agree to it
-    initiator  adopt   take the accepted offer back into this party's file
-    SCIENCE    lock    fund the HTLC from the wallet
-    token side claim   take the HTLC with the secret
-    SCIENCE    refund  take it back after the timeout
+    initiator  init     choose the secret and the terms, with this party's key
+    other side accept   read the offer, add this party's key, sign it
+    initiator  adopt    take the accepted offer back, check it, sign it too
+    other side finalize take the fully signed offer into this party's file
+    SCIENCE    lock     fund the HTLC from the wallet
+    token side claim    take the HTLC with the secret
+    SCIENCE    refund   take it back after the timeout
+
+An offer is the terms, and both sides sign the final one with their HTLC keys:
+a lock is refused unless the two signatures verify, so a tampered offer cannot
+misdirect anyone's coins.
 
 The swap file holds the offer, this party's private key and (for the initiator)
 the secret: it is a key file, keep it like a wallet. Every command reads it and
@@ -132,6 +137,30 @@ def require_offer(data):
     return offer
 
 
+def verify_signatures(offer, signatures):
+    """Check every signature against the offer's own two keys."""
+    keys = {offer.science_key.hex(), offer.claim_key.hex()}
+    for key, sig in signatures.items():
+        if key not in keys:
+            raise SystemExit("a signature is from %s, which is not one of the offer's keys" % key)
+        if not swap.verify_offer(offer, bytes.fromhex(key), bytes.fromhex(sig)):
+            raise SystemExit("the signature of %s does not verify" % key)
+
+
+def require_signed(data):
+    """The completed offer, with both sides' signatures verified."""
+    offer = require_offer(data)
+    signatures = data.get("signatures", {})
+    verify_signatures(offer, signatures)
+    if set(signatures) != {offer.science_key.hex(), offer.claim_key.hex()}:
+        raise SystemExit("the offer is not signed by both sides")
+    return offer
+
+
+def envelope(offer, signatures):
+    return json.dumps({"offer": offer, "signatures": signatures}, indent=1, sort_keys=True)
+
+
 def htlc_contract(offer):
     """The HTLC's tapscript, taproot output and control block."""
     script = swap.science_htlc(offer)
@@ -167,13 +196,14 @@ def cmd_init(rpc, args):
     }
     if offer["token_amount"] <= 0 or offer["science_amount"] <= 0:
         raise SystemExit("an amount must be positive")
-    data = {"version": 1, "role": args.role, "key": key.get_bytes().hex(), "secret": secret.hex(), "offer": offer}
+    data = {"version": 1, "role": args.role, "key": key.get_bytes().hex(), "secret": secret.hex(),
+            "offer": offer, "signatures": {}}
     save(args.file, data)
-    print(json.dumps(offer, indent=1, sort_keys=True))
+    print(envelope(offer, {}))
 
 
 def cmd_accept(rpc, args):
-    draft = load(args.offer)
+    draft = load(args.offer)["offer"]
     initiator_role = "science" if draft["science_is_initiator"] else "token"
     if args.role == initiator_role:
         raise SystemExit("the two sides cannot both be %s" % args.role)
@@ -182,17 +212,22 @@ def cmd_accept(rpc, args):
         raise SystemExit("the draft already has the %s side's key" % args.role)
     key = ECKey()
     key.generate()
-    offer = dict(draft)
-    offer[field] = xonly(key).hex()
-    data = {"version": 1, "role": args.role, "key": key.get_bytes().hex(), "offer": offer}
+    offer_dict = dict(draft)
+    offer_dict[field] = xonly(key).hex()
+    offer = Offer.from_dict(offer_dict)
+    check_offer_now(rpc, offer)
+    # Agreeing to an offer is signing it: the signature is over every field.
+    signatures = {xonly(key).hex(): swap.sign_offer(offer, key.get_bytes()).hex()}
+    data = {"version": 1, "role": args.role, "key": key.get_bytes().hex(), "offer": offer_dict,
+            "signatures": signatures}
     save(args.file, data)
-    check_offer_now(rpc, complete_offer(data))
-    print(json.dumps(offer, indent=1, sort_keys=True))
+    print(envelope(offer_dict, signatures))
 
 
 def cmd_adopt(rpc, args):
     data = load(args.file)
-    accepted = load(args.offer)
+    accepted_envelope = load(args.offer)
+    accepted, their_signatures = accepted_envelope["offer"], accepted_envelope.get("signatures", {})
     mine = data["offer"]
     for field in Offer.FIELDS:
         if field in ("science_key", "claim_key"):
@@ -202,17 +237,40 @@ def cmd_adopt(rpc, args):
     my_field = "science_key" if data["role"] == "science" else "claim_key"
     if accepted.get(my_field) != mine.get(my_field):
         raise SystemExit("the accepted offer does not carry this party's key")
+    offer = Offer.from_dict(accepted)
+    verify_signatures(offer, their_signatures)
+    other_key = offer.claim_key if data["role"] == "science" else offer.science_key
+    if set(their_signatures) != {other_key.hex()}:
+        raise SystemExit("the accepted offer must carry the other side's signature, and only it")
+    check_offer_now(rpc, offer)
     data["offer"] = accepted
+    data["signatures"] = dict(their_signatures)
+    key = key_of(data)
+    data["signatures"][xonly(key).hex()] = swap.sign_offer(offer, key.get_bytes()).hex()
     save(args.file, data)
-    check_offer_now(rpc, require_offer(data))
-    print("adopted: %s" % json.dumps(accepted, sort_keys=True))
+    print(envelope(accepted, data["signatures"]))
+
+
+def cmd_finalize(rpc, args):
+    data = load(args.file)
+    final = load(args.offer)
+    if final["offer"] != data["offer"]:
+        raise SystemExit("the final offer is not the one this file accepted")
+    offer = Offer.from_dict(final["offer"])
+    verify_signatures(offer, final.get("signatures", {}))
+    if set(final.get("signatures", {})) != {offer.science_key.hex(), offer.claim_key.hex()}:
+        raise SystemExit("the offer is not signed by both sides")
+    check_offer_now(rpc, offer)
+    data["signatures"] = final["signatures"]
+    save(args.file, data)
+    print("final: both signatures verify")
 
 
 def cmd_lock(rpc, args):
     data = load(args.file)
     if data["role"] != "science":
         raise SystemExit("only the SCIENCE side funds the HTLC")
-    offer = require_offer(data)
+    offer = require_signed(data)
     if offer.science_key != xonly(key_of(data)):
         raise SystemExit("the offer's SCIENCE key is not this file's key")
     check_offer_now(rpc, offer)
@@ -290,7 +348,7 @@ def cmd_claim(rpc, args):
     data = load(args.file)
     if data["role"] != "token":
         raise SystemExit("only the token side holds the claim key")
-    offer = require_offer(data)
+    offer = require_signed(data)
     if offer.claim_key != xonly(key_of(data)):
         raise SystemExit("the offer's claim key is not this file's key")
     secret = bytes.fromhex(args.secret) if args.secret else None
@@ -309,7 +367,7 @@ def cmd_refund(rpc, args):
     data = load(args.file)
     if data["role"] != "science":
         raise SystemExit("only the SCIENCE side holds the refund key")
-    offer = require_offer(data)
+    offer = require_signed(data)
     if offer.science_key != xonly(key_of(data)):
         raise SystemExit("the offer's SCIENCE key is not this file's key")
     height = rpc("getblockcount")
@@ -326,7 +384,8 @@ def cmd_status(rpc, args):
     offer = complete_offer(data)
     height = rpc("getblockcount")
     now = int(time.time())
-    out = {"role": data["role"], "offer": data["offer"], "height": height, "time": now}
+    out = {"role": data["role"], "offer": data["offer"], "height": height, "time": now,
+           "signed": sorted(data.get("signatures", {}))}
     if offer is not None:
         out["margin"] = check_offer(offer, height, now)
     htlc_out = data.get("htlc")
@@ -364,10 +423,15 @@ def main():
     s.add_argument("--file", required=True, help="this party's swap file")
     s.set_defaults(fn=cmd_accept)
 
-    s = sub.add_parser("adopt", help="the initiator: take the accepted offer back")
+    s = sub.add_parser("adopt", help="the initiator: take the accepted offer back, and sign it")
     s.add_argument("--offer", required=True, help="the accepted offer, as JSON")
     s.add_argument("--file", required=True, help="this party's swap file")
     s.set_defaults(fn=cmd_adopt)
+
+    s = sub.add_parser("finalize", help="the other side: take the fully signed offer")
+    s.add_argument("--offer", required=True, help="the fully signed offer, as JSON")
+    s.add_argument("--file", required=True, help="this party's swap file")
+    s.set_defaults(fn=cmd_finalize)
 
     s = sub.add_parser("lock", help="the SCIENCE side: fund the HTLC")
     s.add_argument("--file", required=True)

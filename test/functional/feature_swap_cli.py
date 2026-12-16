@@ -77,16 +77,34 @@ class SwapCLITest(BitcoinTestFramework):
             "init", "--role", "science", "--file", alice, "--amount", "1",
             "--token", "11" * 20, "--evm-address", "aa" * 20, "--token-amount", "1000",
             "--science-timeout-blocks", "720", "--evm-timeout-secs", "21600"))
-        assert_equal(draft["science_key"] is not None, True)
-        assert_equal(draft["claim_key"], None)
-        assert_equal(draft["science_is_initiator"], True)
+        assert_equal(draft["offer"]["science_key"] is not None, True)
+        assert_equal(draft["offer"]["claim_key"], None)
+        assert_equal(draft["offer"]["science_is_initiator"], True)
+        assert_equal(draft["signatures"], {})
         offer_path = self.write_offer("draft.json", draft)
         accepted = json.loads(self.cli("accept", "--role", "token", "--offer", offer_path, "--file", bob))
-        assert_equal(accepted["claim_key"] is not None, True)
-        assert_equal(accepted["science_key"], draft["science_key"])
+        assert_equal(accepted["offer"]["claim_key"] is not None, True)
+        assert_equal(accepted["offer"]["science_key"], draft["offer"]["science_key"])
+        assert_equal(len(accepted["signatures"]), 1)
+        # One signature is not a swap: the lock and the spends need both.
+        self.cli_fails("claim", "--file", bob, "--to", node.getnewaddress(), "--secret", "00" * 32,
+                       match="not signed by both sides")
         accepted_path = self.write_offer("accepted.json", accepted)
-        self.cli("adopt", "--offer", accepted_path, "--file", alice)
-        assert_equal(json.load(open(alice))["offer"], accepted)
+
+        self.log.info("A tampered offer is refused")
+        tampered = {"offer": dict(accepted["offer"]), "signatures": accepted["signatures"]}
+        tampered["offer"]["science_amount"] += 1
+        self.cli_fails("adopt", "--offer", self.write_offer("tampered.json", tampered), "--file", alice,
+                       match="changed science_amount")
+        bad_sig = {"offer": accepted["offer"], "signatures": {k: "00" * 64 for k in accepted["signatures"]}}
+        self.cli_fails("adopt", "--offer", self.write_offer("bad-sig.json", bad_sig), "--file", alice,
+                       match="does not verify")
+
+        final = json.loads(self.cli("adopt", "--offer", accepted_path, "--file", alice))
+        assert_equal(len(final["signatures"]), 2)
+        final_path = self.write_offer("final.json", final)
+        self.cli("finalize", "--offer", final_path, "--file", bob)
+        assert_equal(json.load(open(alice))["offer"], accepted["offer"])
 
         self.log.info("The SCIENCE side locks the HTLC, and the token side claims it with the secret")
         self.cli("lock", "--file", alice)
@@ -112,11 +130,12 @@ class SwapCLITest(BitcoinTestFramework):
             "init", "--role", "token", "--file", bob2, "--amount", "1",
             "--token", "22" * 20, "--evm-address", "bb" * 20, "--token-amount", "500",
             "--science-timeout-blocks", "10", "--evm-timeout-secs", "24000"))
-        assert_equal(draft["science_is_initiator"], False)
+        assert_equal(draft["offer"]["science_is_initiator"], False)
         offer_path = self.write_offer("draft2.json", draft)
         accepted = json.loads(self.cli("accept", "--role", "science", "--offer", offer_path, "--file", alice2))
         accepted_path = self.write_offer("accepted2.json", accepted)
-        self.cli("adopt", "--offer", accepted_path, "--file", bob2)
+        final = json.loads(self.cli("adopt", "--offer", accepted_path, "--file", bob2))
+        self.cli("finalize", "--offer", self.write_offer("final2.json", final), "--file", alice2)
         self.cli("lock", "--file", alice2)
         node.generatetoaddress(1, address)
         destination2 = node.getnewaddress()

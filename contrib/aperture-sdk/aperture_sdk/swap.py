@@ -29,6 +29,8 @@ scheme here - the chain is the arbiter.
 import hashlib
 import json
 
+from test_framework.key import sign_schnorr, verify_schnorr
+
 #: The safety margin between the two timeouts, in seconds.
 MARGIN = 6 * 3600
 
@@ -196,3 +198,22 @@ def evm_refund_data():
 
 def sha256(secret):
     return hashlib.sha256(bytes(secret)).digest()
+
+
+#: The domain separator of an offer's signature: it signs an offer, nothing else.
+OFFER_TAG = b"aperture-swap-offer"
+
+
+def offer_digest(offer):
+    """The 32-byte message both sides sign: the offer's canonical encoding, tagged."""
+    return hashlib.sha256(OFFER_TAG + offer.encode()).digest()
+
+
+def sign_offer(offer, secret_key):
+    """A BIP340 signature over the offer, by one of the two HTLC keys."""
+    return sign_schnorr(bytes(secret_key), offer_digest(offer))
+
+
+def verify_offer(offer, public_key, signature):
+    """Whether signature is public_key's signature over the offer."""
+    return verify_schnorr(bytes(public_key), bytes(signature), offer_digest(offer))

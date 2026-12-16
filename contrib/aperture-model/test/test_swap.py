@@ -19,9 +19,21 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "aperture-sdk"))
 from aperture_sdk import htlc, swap  # noqa: E402
 
+from test_framework.key import ECKey  # noqa: E402
+
+
+def pubkey(secret):
+    """The x-only public key of a 32-byte secret."""
+    key = ECKey()
+    key.set(secret, True)
+    return key.get_pubkey().get_bytes()[1:]
+
+
 TOKEN = bytes(range(20))
-SCI_KEY = bytes(range(32))
-CLAIM_KEY = bytes(range(64, 96))
+SCI_SECRET = bytes(range(32))
+SCI_KEY = pubkey(SCI_SECRET)
+CLAIM_SECRET = bytes(range(64, 96))
+CLAIM_KEY = pubkey(CLAIM_SECRET)
 EVM_KEY = bytes(range(20))
 SECRET = bytes(range(32, 64))
 HEIGHT = 1000
@@ -86,6 +98,20 @@ class OfferTest(unittest.TestCase):
         self.assertEqual(recipient, CLAIM_KEY)
         self.assertEqual(sender, SCI_KEY)
         self.assertEqual(timeout, o.science_timeout)
+
+    def test_signatures_bind_the_offer(self):
+        o = offer()
+        sig = swap.sign_offer(o, SCI_SECRET)
+        self.assertIsNotNone(sig)
+        self.assertTrue(swap.verify_offer(o, SCI_KEY, sig))
+        # Another key does not verify it.
+        self.assertFalse(swap.verify_offer(o, CLAIM_KEY, sig))
+        # Neither does any change to the offer.
+        for changed in (offer(science_amount=50001), offer(science_timeout=2101),
+                        offer(claim_key=bytes(range(96, 128))), offer(token=bytes(range(1, 21)))):
+            self.assertFalse(swap.verify_offer(changed, SCI_KEY, sig))
+        # Both sides sign the same message.
+        self.assertEqual(swap.offer_digest(o), swap.offer_digest(offer()))
 
     def test_the_evm_encoding(self):
         o = offer()
