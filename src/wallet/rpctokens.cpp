@@ -4,6 +4,7 @@
 
 // Wallet RPCs for native tokens (doc/tokens.md).
 
+#include <consensus/tx_verify.h>
 #include <core_io.h>
 #include <key_io.h>
 #include <policy/policy.h>
@@ -104,7 +105,9 @@ RPCHelpMan tokengenesis()
     return RPCHelpMan{"tokengenesis",
         "\nCreate a new native token category and send its initial supply and/or NFT to an address.\n"
         "The category ID is the txid of the wallet outpoint (with index 0) spent by the genesis input.\n"
-        "If the wallet has no such outpoint, one is created first with a transaction to itself." +
+        "If the wallet has no such outpoint, one is created first with a transaction to itself.\n"
+        "When the chain carries a genesis toll (doc/token-tax.md), the wallet pays it to the treasury\n"
+        "in the same transaction." +
             HELP_REQUIRING_PASSPHRASE,
         {
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Recipient of the new tokens"},
@@ -186,6 +189,12 @@ RPCHelpMan tokengenesis()
     coin_control.Select(*genesis_outpoint);
     coin_control.fAllowOtherInputs = true;
     std::vector<CRecipient> recipients{TokenRecipient(w, td, recipient_script)};
+    // The genesis toll (doc/token-tax.md, A): the treasury is paid in the
+    // same transaction, out of the wallet's coins.
+    const Consensus::TokenToll toll = Consensus::GetTokenToll(w.chain().params().GetConsensus());
+    if (toll.amount > 0) {
+        recipients.push_back(CRecipient{CScript(toll.treasury.begin(), toll.treasury.end()), toll.amount, false});
+    }
     UniValue result{CreateAndCommit(w, recipients, coin_control)};
     result.pushKV("category", td.category.GetHex());
     return result;

@@ -12,7 +12,7 @@ coinbase restrictions.
 
 from decimal import Decimal
 
-from test_framework.blocktools import create_block, create_coinbase
+from test_framework.blocktools import TREASURY_REGTEST_SCRIPT, create_block, create_coinbase
 from test_framework.messages import CTransaction, CTxOut, FromHex, ToHex
 from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework
@@ -20,6 +20,8 @@ from test_framework.tokens import token_script
 from test_framework.util import assert_equal
 
 TOKEN_VALUE = Decimal("0.0001")
+#: The genesis toll the test turns on, in satoshis (doc/token-tax.md, A).
+TOKEN_TOLL = 5 * 10**8 // 100
 
 
 class TokenConsensusTest(BitcoinTestFramework):
@@ -159,6 +161,24 @@ class TokenConsensusTest(BitcoinTestFramework):
         block = create_block(int(tip, 16), coinbase, self.node.getblock(tip)["time"] + 1)
         block.solve()
         assert_equal(self.node.submitblock(block.serialize().hex()), "bad-txns-coinbase-token")
+
+        self.log.info("The genesis toll, when the chain asks for one, is paid to the treasury")
+        self.restart_node(0, extra_args=[f"-tokentoll={TOKEN_TOLL}"])
+        treasury = TREASURY_REGTEST_SCRIPT.hex()
+        toll = Decimal(TOKEN_TOLL) / 10**8
+        u0 = next(u for u in self.node.listunspent() if u["vout"] == 0 and u["amount"] > 1)
+        genesis_out = (token_script(u0["txid"], lock, amount=5), TOKEN_VALUE)
+        self.assert_rejected(self.build([(u0["txid"], 0)], [genesis_out]), "bad-txns-token-toll")
+        # A token output carrying the treasury's locking bytecode is not the
+        # toll, even when it carries the toll's value: the toll is plain SCIENCE.
+        self.assert_rejected(self.build([(u0["txid"], 0)],
+                                        [genesis_out, (token_script(u0["txid"], treasury, amount=5), toll)]),
+                             "bad-txns-token-toll")
+        self.assert_accepted(self.build([(u0["txid"], 0)], [genesis_out, (treasury, toll)]))
+        # The wallet pays it too.
+        result = self.node.tokengenesis(self.node.getnewaddress(), 1000)
+        tx = self.node.decoderawtransaction(self.node.gettransaction(result["txid"])["hex"])
+        assert_equal([o["value"] for o in tx["vout"] if o["scriptPubKey"]["hex"] == treasury], [toll])
 
 
 if __name__ == '__main__':

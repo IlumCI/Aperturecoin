@@ -6,6 +6,7 @@
 #define BITCOIN_CONSENSUS_TX_VERIFY_H
 
 #include <amount.h>
+#include <consensus/params.h>
 
 #include <stdint.h>
 #include <vector>
@@ -18,13 +19,32 @@ class TxValidationState;
 /** Transaction validation functions */
 
 namespace Consensus {
+
+/**
+ * The genesis toll (doc/token-tax.md, A): what a transaction that creates a
+ * token category pays the treasury. amount is per category; treasury is the
+ * script it must be paid to. amount 0 disables it.
+ */
+struct TokenToll {
+    CAmount amount{0};
+    std::vector<unsigned char> treasury;
+};
+
+/** The genesis toll a chain's parameters ask for (0 when it is disabled). */
+inline TokenToll GetTokenToll(const Consensus::Params& params)
+{
+    return {params.treasuryScript.empty() ? 0 : params.nTokenTollAmount, params.treasuryScript};
+}
+
 /**
  * Check whether all inputs of this transaction are valid (no double spends and amounts)
  * This does not modify the UTXO set. This does not check scripts and sigs.
  * @param[out] txfee Set to the transaction fee if successful.
+ * @param[in] toll The genesis toll the transaction is checked against.
  * Preconditions: tx.IsCoinBase() is false.
  */
-bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee);
+bool CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs,
+                   int nSpendHeight, CAmount& txfee, const TokenToll& toll);
 } // namespace Consensus
 
 /** Auxiliary functions for transaction validation (ideally should not be exposed) */

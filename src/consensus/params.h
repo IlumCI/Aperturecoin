@@ -207,6 +207,12 @@ struct Params {
      */
     int64_t nTreasuryFeeBasisPoints{0};
     std::vector<uint8_t> treasuryScript;
+    /**
+     * The genesis toll: each token category a transaction creates pays
+     * nTokenTollAmount satoshis to treasuryScript (doc/token-tax.md, A).
+     * 0, or an empty script, disables it.
+     */
+    int64_t nTokenTollAmount{0};
     /** The best chain should have at least this much work */
     uint256 nMinimumChainWork;
     /** By default assume that the signatures in ancestors of this block are valid */

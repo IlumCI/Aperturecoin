@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <consensus/tx_verify.h>
 #include <net.h>
 #include <signet.h>
 #include <validation.h>
@@ -93,6 +94,21 @@ BOOST_AUTO_TEST_CASE(treasury_fee_amount_test)
     params.treasuryScript = {0x51};
     params.nTreasuryFeeBasisPoints = 0;
     BOOST_CHECK_EQUAL(GetTreasuryFeeAmount(1000, params), 0);
+}
+
+BOOST_AUTO_TEST_CASE(token_toll_test)
+{
+    Consensus::Params params;
+    params.nTokenTollAmount = 5 * COIN / 100;
+    params.treasuryScript = {0x51};
+    BOOST_CHECK_EQUAL(Consensus::GetTokenToll(params).amount, 5 * COIN / 100);
+    BOOST_CHECK(Consensus::GetTokenToll(params).treasury == std::vector<unsigned char>{0x51});
+    // An empty script or a zero amount disables it.
+    params.treasuryScript.clear();
+    BOOST_CHECK_EQUAL(Consensus::GetTokenToll(params).amount, 0);
+    params.treasuryScript = {0x51};
+    params.nTokenTollAmount = 0;
+    BOOST_CHECK_EQUAL(Consensus::GetTokenToll(params).amount, 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

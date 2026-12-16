@@ -18,6 +18,7 @@
 
 class ArgsManager;
 class CBlock;
+class CChainParams;
 class CFeeRate;
 class CRPCCommand;
 class CScheduler;
@@ -84,6 +85,9 @@ class Chain
 {
 public:
     virtual ~Chain() {}
+
+    //! The chain's parameters: what the wallet needs to know of consensus.
+    virtual const CChainParams& params() = 0;
 
     //! Get current chain height, not including genesis block (returns 0 if
     //! chain only contains genesis block, nullopt if chain does not contain

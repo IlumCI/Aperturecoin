@@ -177,7 +177,7 @@ namespace {
  *   capability none/mutable; an immutable NFT passes through unchanged
  * Output token prefixes were checked by CheckTransaction.
  */
-bool CheckTokenConservation(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs)
+bool CheckTokenConservation(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, const Consensus::TokenToll& toll)
 {
     bool any_tokens{false};
     for (const CTxOut& out : tx.vout) any_tokens |= token::HasTokenPrefix(out.scriptPubKey);
@@ -219,9 +219,11 @@ bool CheckTokenConservation(const CTransaction& tx, TxValidationState& state, co
 
     std::map<uint256, int64_t> ft_out;
     std::vector<std::pair<uint256, token::NFT>> nft_out;
+    std::set<uint256> categories_out;
     for (const CTxOut& out : tx.vout) {
         token::TokenData td;
         if (token::Parse(out.scriptPubKey, td) != token::ParseResult::OK) continue;
+        categories_out.insert(td.category);
         if (!categories_in.count(td.category) && !genesis.count(td.category)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-token-category",
                                  strprintf("category %s has no input and no genesis", td.category.GetHex()));
@@ -275,12 +277,34 @@ bool CheckTokenConservation(const CTransaction& tx, TxValidationState& state, co
         }
         --slots;
     }
+
+    // The genesis toll (doc/token-tax.md, A): each category this transaction
+    // creates pays the treasury, in plain SCIENCE. A token output carrying the
+    // treasury's locking bytecode is not the toll: it is not plain.
+    if (toll.amount > 0) {
+        int64_t created{0};
+        for (const uint256& category : categories_out) {
+            if (genesis.count(category)) ++created;
+        }
+        if (created > 0) {
+            const CScript treasury(toll.treasury.begin(), toll.treasury.end());
+            CAmount paid{0};
+            for (const CTxOut& out : tx.vout) {
+                if (out.scriptPubKey == treasury) paid += out.nValue;
+            }
+            const CAmount required{toll.amount * created};
+            if (paid < required) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-token-toll",
+                                     strprintf("the treasury got %d, %d categories need %d", paid, created, required));
+            }
+        }
+    }
     return true;
 }
 
 } // namespace
 
-bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee)
+bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, const TokenToll& toll)
 {
     // are the actual inputs available?
     if (!inputs.HaveInputs(tx)) {
@@ -313,7 +337,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
             strprintf("value in (%s) < value out (%s)", FormatMoney(nValueIn), FormatMoney(value_out)));
     }
 
-    if (!CheckTokenConservation(tx, state, inputs)) {
+    if (!CheckTokenConservation(tx, state, inputs, toll)) {
         return false; // state filled in by CheckTokenConservation
     }
 

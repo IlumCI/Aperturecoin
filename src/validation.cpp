@@ -826,8 +826,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "non-BIP68-final");
 
     CAmount nFees = 0;
-    if (!Consensus::CheckTxInputs(tx, state, m_view, GetSpendHeight(m_view), nFees)) {
-        return false; // state filled in by CheckTxInputs
+    {
+        if (!Consensus::CheckTxInputs(tx, state, m_view, GetSpendHeight(m_view), nFees,
+                                      Consensus::GetTokenToll(args.m_chainparams.GetConsensus()))) {
+            return false; // state filled in by CheckTxInputs
+        }
     }
     // If fee_out is passed, return the fee to the caller
     if (args.m_fee_out) {
@@ -2557,6 +2560,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
 
     std::vector<int> prevheights;
     CAmount nFees = 0;
+    const Consensus::TokenToll token_toll{Consensus::GetTokenToll(chainparams.GetConsensus())};
     int nInputs = 0;
     int64_t nSigOpsCost = 0;
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
@@ -2570,7 +2574,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         {
             CAmount txfee = 0;
             TxValidationState tx_state;
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee)) {
+            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, token_toll)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                             tx_state.GetRejectReason(), tx_state.GetDebugMessage());

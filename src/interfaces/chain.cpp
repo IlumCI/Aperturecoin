@@ -145,6 +145,7 @@ class ChainImpl : public Chain
 {
 public:
     explicit ChainImpl(NodeContext& node) : m_node(node) {}
+    const CChainParams& params() override { return Params(); }
     Optional<int> getHeight() override
     {
         LOCK(::cs_main);

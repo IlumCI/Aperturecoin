@@ -72,6 +72,11 @@ The context-free checks are in `CheckTransaction`; the rest are in
    - An NFT that no input justifies is rejected
      (`bad-txns-token-nft-ex-nihilo`).
 
+6. **The genesis toll.** When the chain sets one (`nTokenTollAmount`,
+   doc/token-tax.md), a transaction that creates a category also pays it to the
+   treasury, in plain SCIENCE (`bad-txns-token-toll`). A token output carrying
+   the treasury's locking bytecode is not the toll.
+
 These rules are active from genesis on every network.
 
 The token layer is permissionless and stays that way. Anyone may create a

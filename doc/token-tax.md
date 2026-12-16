@@ -72,6 +72,14 @@ fungible sums and `genesis(c)` when an index-0 outpoint of `c` is spent.
   `feature_tokens.py` and `test_token.py` build raw ones.
 - **What it buys:** a launch costs something, once. It does not scale with the
   project's success, and it does not tax use.
+- **Status (2026-12-16): implemented.** `nTokenTollAmount` in
+  `Consensus::Params`, paid to `treasuryScript`, checked in
+  `CheckTokenConservation` (`bad-txns-token-toll`); the wallet's
+  `tokengenesis` pays it, and `feature_tokens.py` covers both the rejection
+  and the payment. Mainnet carries 0.05 SCIENCE and an empty treasury script,
+  so it is inactive until the script is set. The amount is flat rather than a
+  share of the subsidy: the wallet needs it without the subsidy schedule, and
+  a service price should not decay with the halvings.
 
 ### B. The issuance tax - the project's token, per category
 
@@ -219,9 +227,10 @@ The rate
 The chain's existing shares are the reference: research 250 bps, development
 fund 150 bps, a committee 1000 bps of a reward.
 
-- **The genesis toll** is best expressed against the subsidy, so it survives
-  halvings and price discovery. At 10 bps it is 0.05 SCIENCE at launch
-  (5,000,000 satoshis), and the range 5 to 50 bps is defensible.
+- **The genesis toll** is a flat 0.05 SCIENCE (5,000,000 satoshis) per
+  category - 10 bps of the launch subsidy - and it stays flat through the
+  halvings. The range 0.01 to 0.5 SCIENCE is defensible; above that, launching
+  experiments gets expensive.
 - **The issuance tax** at 250 bps matches the research share: a project that
   mints a million units gives the pool twenty-five thousand.
 
@@ -235,9 +244,9 @@ are still cheap to change.
 Recommendation
 --------------
 
-1. **A now:** the genesis toll, at 10 bps, to a treasury script, inactive
-   while the script parameter is empty. It is certain, it does not tax use, and
-   it is a contained consensus change with an end-to-end test.
+1. **A: the genesis toll, 0.05 SCIENCE, to a treasury script - implemented**
+   (inactive while the script parameter is empty). It is certain, it does not
+   tax use, and it is a contained consensus change with an end-to-end test.
 2. **D later:** the settlement tax, when project settlements exist. It is the
    tax that can matter, in the unit that matters.
 3. **B only if you want the stake**, and only with the understanding that the
