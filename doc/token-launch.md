@@ -113,7 +113,8 @@ What has to be built
    disk, which is the model store's problem again, multiplied by the number
    of projects.
 5. **The tax's accounting**: a share of each project settlement to the
-   chain's pool, checked by consensus like the research share is now.
+   chain's pool, checked by consensus like the research share is now (the
+   design, and the alternatives, are in doc/token-tax.md).
 
 Open questions, and the honest risks
 ------------------------------------
@@ -145,9 +146,11 @@ A phased path
    for the two steps they lack - minting from the minting NFT and batch
    distribution - with the prefix codec, unit tests and
    `test/functional/wallet_token_launch.py` end to end.
-2. **The treasury tax on token traffic** (if the token layer's transfer
-   accounting can carry it): a small share of every token output to the
-   chain's treasury - simple, and it funds the L1.
+2. **The treasury tax on tokens** - designed, not decided: `doc/token-tax.md`
+   finds that the token layer can carry it (`CheckTokenConservation` already
+   holds every category's in/out amounts), recommends a small genesis toll now
+   and the settlement tax later, and rejects the per-transfer tax. The
+   mechanism, rate and destination are the owner's call.
 3. **Project families in the registry**, with token-denominated pools and
    settlements - the market as a compute marketplace.
 4. **Sampled re-execution** for project models, once the model store exists -
