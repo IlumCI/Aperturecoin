@@ -122,6 +122,74 @@ fungible sums and `genesis(c)` when an index-0 outpoint of `c` is spent.
   it is paid, in SCIENCE.
 - It needs phase 3: project families, token pools and settlements.
 
+Gas: a tax on every transaction
+-------------------------------
+
+The owner's proposal: an ultra-low tax on transactions that acts as gas.
+
+The ordinary fee is already gas - a market fee, paid to the miner, voluntary
+only in name because block space enforces it. What a protocol gas tax adds is
+a split: a share of that fee, or a floor under it, that consensus routes to
+the L1 instead of the miner.
+
+**The arithmetic decides the intent.** The research share is 1.25 SCIENCE per
+block - 900 SCIENCE a day at 120 s blocks. A 1,000-satoshi toll on 10,000
+transactions a day is 0.1 SCIENCE a day, a ten-thousandth of that. Even a busy
+chain - 1,000 transactions a block - at 1,000 satoshis a transaction yields 7.2
+SCIENCE a day, under 1% of it. Matching the research share at that volume would
+take a 125,000-satoshi toll, 500 times the minimum relay fee of a typical
+transaction. So gas is a principle or a floor, never funding at a rate a user
+would not notice; there is no rate that is both ultra-low and material.
+
+Three shapes:
+
+### G1. The per-transaction floor
+
+> For each non-coinbase transaction, the coinbase pays `toll` to the treasury;
+> the miner's claimable reward is reduced by `toll` per transaction.
+
+- **Where:** the coinbase check (`validation.cpp`) and the block template
+  (`miner.cpp`) - the same place as the development fund output. No token-layer
+  rule. The mempool should mirror it, or miners include transactions that lose
+  them money.
+- **What it does:** a minimum fee. A miner includes a transaction iff its fee
+  covers the toll; at exactly the toll the miner is indifferent and the L1
+  takes it all. The treasury takes the floor.
+- **Cost:** one treasury UTXO per block (fine), and every micro-transaction
+  pays the floor forever - the token layer, built for many small outputs,
+  feels it most.
+
+### G2. The per-output state toll
+
+> Each output created pays `toll`.
+
+- **Justification:** an output is permanent UTXO-set growth, and the ordinary
+  fee does not price it - the one real externality gas could address. This is
+  the shape closest to EVM gas (pay for the state you take).
+- **Cost:** it charges exactly what this chain's token layer does: many
+  outputs, in airdrops, token dust and change. At an ultra-low rate that is a
+  rounding error; at a rate that matters it is a charge on the design.
+
+### G3. The fee share
+
+> `bps` of each block's fees is paid by the coinbase to the treasury; the
+> miner keeps the rest.
+
+- **Where:** the coinbase check only - `nFees` is already computed there, and
+  the reward cap (`blockReward`) already limits what the coinbase may pay.
+- **What it does:** the L1 takes a cut of every fee - as close to gas as
+  possible without changing what a user pays. No floor, no per-transaction
+  outputs, no UTXO bloat, no miner cost (they keep the rest), and it scales
+  with real use.
+- **Rate:** 1,000 bps (10%) matches the committee share; 250 bps matches the
+  research share.
+
+**Recommendation:** if gas is wanted, G3 at 1,000 bps, and after launch rather
+than in it - at launch the fees are negligible, and it touches the coinbase
+accounting the launch leans on. G1 only if a fee floor is the point, and then
+at a deliberate rate. G2 not while airdrops and token dust are the token
+layer's design.
+
 Where the money goes
 --------------------
 
@@ -169,6 +237,9 @@ Recommendation
 3. **B only if you want the stake**, and only with the understanding that the
    treasury becomes a holder in every project it taxes.
 4. **Not C.**
+5. **Gas, if wanted, as G3** - the fee share at 1,000 bps - and in the first
+   upgrade rather than before launch. It is the only shape that adds a
+   protocol take without adding a floor or state.
 
 If A is chosen: the change
 --------------------------
@@ -194,6 +265,8 @@ What the owner decides
 ----------------------
 
 - The mechanism: A alone, A and B, or D when it exists.
+- Gas: G3 in the first upgrade, at 1,000 or 250 bps - or none, since it is not
+  funding at any rate a user would not notice.
 - The destination: a treasury script (and its keys), or the research pool's
   balance (a bigger change).
 - The rate: 10 bps of the subsidy for A, 250 bps for B.
