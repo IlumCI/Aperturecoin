@@ -21,6 +21,7 @@ from aperture_sdk import htlc, swap  # noqa: E402
 
 TOKEN = bytes(range(20))
 SCI_KEY = bytes(range(32))
+CLAIM_KEY = bytes(range(64, 96))
 EVM_KEY = bytes(range(20))
 SECRET = bytes(range(32, 64))
 HEIGHT = 1000
@@ -30,8 +31,8 @@ NOW = 900000
 def offer(**kw):
     fields = dict(token=TOKEN, token_amount=1000, science_amount=50000,
                   secret_hash=swap.sha256(SECRET), science_timeout=2100, evm_timeout=1000000,
-                  science_key=SCI_KEY, token_key=EVM_KEY, science_is_initiator=True,
-                  expiry=2000000)
+                  science_key=SCI_KEY, claim_key=CLAIM_KEY, token_key=EVM_KEY,
+                  science_is_initiator=True, expiry=2000000)
     fields.update(kw)
     return swap.Offer(**fields)
 
@@ -73,15 +74,16 @@ class OfferTest(unittest.TestCase):
         self.assertIn("not positive", swap.check_offer(offer(token_amount=0), HEIGHT, NOW))
         self.assertIn("20 bytes", swap.check_offer(offer(token=bytes(19)), HEIGHT, NOW))
         self.assertIn("32 bytes", swap.check_offer(offer(secret_hash=bytes(31)), HEIGHT, NOW))
+        self.assertIn("claim key", swap.check_offer(offer(claim_key=bytes(31)), HEIGHT, NOW))
+        self.assertIn("same key", swap.check_offer(offer(claim_key=SCI_KEY), HEIGHT, NOW))
 
     def test_the_science_htlc_is_the_chain_htlc(self):
         o = offer()
-        script = swap.science_htlc(o, SCI_KEY, SCI_KEY)
-        parsed = htlc.parse_htlc(script)
+        parsed = htlc.parse_htlc(swap.science_htlc(o))
         self.assertIsNotNone(parsed)
         secret_hash, recipient, sender, timeout = parsed
         self.assertEqual(secret_hash, o.secret_hash)
-        self.assertEqual(recipient, SCI_KEY)
+        self.assertEqual(recipient, CLAIM_KEY)
         self.assertEqual(sender, SCI_KEY)
         self.assertEqual(timeout, o.science_timeout)
 

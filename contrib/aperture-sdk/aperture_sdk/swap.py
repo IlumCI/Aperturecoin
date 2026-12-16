@@ -28,7 +28,6 @@ scheme here - the chain is the arbiter.
 
 import hashlib
 import json
-import struct
 
 #: The safety margin between the two timeouts, in seconds.
 MARGIN = 6 * 3600
@@ -55,17 +54,18 @@ class Offer:
       secret_hash      sha256 of the secret, 32 bytes
       science_timeout  the SCIENCE HTLC's CLTV height
       evm_timeout      the EVM deposit's timeout, unix seconds
-      science_key      the SCIENCE side's x-only public key, 32 bytes
+      science_key      the SCIENCE side's x-only public key, 32 bytes (the refund key)
+      claim_key        the token side's x-only public key, 32 bytes (the claim key)
       token_key        the EVM side's address, 20 bytes
       science_is_initiator  True if the SCIENCE side locks first
       expiry           unix seconds after which the offer is void
     """
 
     FIELDS = ("token", "token_amount", "science_amount", "secret_hash", "science_timeout",
-              "evm_timeout", "science_key", "token_key", "science_is_initiator", "expiry")
+              "evm_timeout", "science_key", "claim_key", "token_key", "science_is_initiator", "expiry")
 
     def __init__(self, token, token_amount, science_amount, secret_hash, science_timeout,
-                 evm_timeout, science_key, token_key, science_is_initiator, expiry):
+                 evm_timeout, science_key, claim_key, token_key, science_is_initiator, expiry):
         self.token = bytes(token)
         self.token_amount = int(token_amount)
         self.science_amount = int(science_amount)
@@ -73,6 +73,7 @@ class Offer:
         self.science_timeout = int(science_timeout)
         self.evm_timeout = int(evm_timeout)
         self.science_key = bytes(science_key)
+        self.claim_key = bytes(claim_key)
         self.token_key = bytes(token_key)
         self.science_is_initiator = bool(science_is_initiator)
         self.expiry = int(expiry)
@@ -82,7 +83,8 @@ class Offer:
             "token": self.token.hex(), "token_amount": self.token_amount,
             "science_amount": self.science_amount, "secret_hash": self.secret_hash.hex(),
             "science_timeout": self.science_timeout, "evm_timeout": self.evm_timeout,
-            "science_key": self.science_key.hex(), "token_key": self.token_key.hex(),
+            "science_key": self.science_key.hex(), "claim_key": self.claim_key.hex(),
+            "token_key": self.token_key.hex(),
             "science_is_initiator": self.science_is_initiator, "expiry": self.expiry,
         }
 
@@ -90,8 +92,8 @@ class Offer:
     def from_dict(cls, d):
         return cls(bytes.fromhex(d["token"]), d["token_amount"], d["science_amount"],
                    bytes.fromhex(d["secret_hash"]), d["science_timeout"], d["evm_timeout"],
-                   bytes.fromhex(d["science_key"]), bytes.fromhex(d["token_key"]),
-                   d["science_is_initiator"], d["expiry"])
+                   bytes.fromhex(d["science_key"]), bytes.fromhex(d["claim_key"]),
+                   bytes.fromhex(d["token_key"]), d["science_is_initiator"], d["expiry"])
 
     def encode(self):
         """The canonical encoding: sorted keys, no spaces - what people exchange."""
@@ -130,6 +132,10 @@ def check_offer(offer, science_height, now, margin=MARGIN):
         return "the secret hash is not 32 bytes"
     if len(offer.science_key) != 32:
         return "the SCIENCE side's key is not 32 bytes"
+    if len(offer.claim_key) != 32:
+        return "the token side's claim key is not 32 bytes"
+    if offer.claim_key == offer.science_key:
+        return "the two HTLC keys are the same key"
     if offer.token_amount <= 0 or offer.science_amount <= 0:
         return "an amount is not positive"
     if now > offer.expiry:
@@ -149,18 +155,12 @@ def check_offer(offer, science_height, now, margin=MARGIN):
     return None
 
 
-def science_htlc(offer, science_owner_key, token_owner_key):
-    """The SCIENCE side's HTLC script and its keys.
-
-    science_owner_key: the refund key (32 bytes x-only).
-    token_owner_key:   the claim key (32 bytes x-only), the token side's.
-
-    Returns the (script, claim_key, refund_key) the witness builder takes.
-    """
+def science_htlc(offer):
+    """The SCIENCE side's HTLC script: claim with the secret and the token
+    side's key, refund with the SCIENCE side's key after the timeout."""
     from . import htlc
-    script = htlc.htlc_script(offer.secret_hash, token_owner_key, science_owner_key,
-                              offer.science_timeout)
-    return script
+    return htlc.htlc_script(offer.secret_hash, offer.claim_key, offer.science_key,
+                            offer.science_timeout)
 
 
 def evm_constructor_args(offer, token_amount, receiver):

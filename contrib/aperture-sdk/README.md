@@ -15,6 +15,7 @@ The modules
 | `aperture_sdk.round` | A round: its inputs' canonical encoding, the commit, the attestation the committee signs, and every marker (commit `APSC`, settlement `APSS`, slash `APSL`, dispute `APSD`, resolution `APSR`) with their parsers. Also the committee draw (`sample_committee`). |
 | `aperture_sdk.evaluator` | The bond's script (P2WSH over `OP_TRUE`) and the payout commitments. |
 | `aperture_sdk.htlc` | The hash time-locked contract a GLaDOS <-> SCIENCE swap settles with: the tapscript, its parser, and both witnesses. |
+| `aperture_sdk.swap` | The cross-chain swap's offer, its margin rule, the HTLC it settles with, and the token side's encoding (doc/swap.md). |
 | `aperture_sdk.tx` | A minimal transaction codec, so a tool can patch a marker into a wallet-funded transaction. |
 | `aperture_sdk.powv3` | The epoch's spec, the batch, the stage record and the panel - the proof of work's data, and the stage schedule the height walks. |
 | `aperture_sdk.market` | The compute market: jobs, credits, orders and settlement (doc/compute-market.md). |
@@ -82,6 +83,30 @@ aperture_token.py ... info --category <cat>
 
 The connection flags are the market CLI's (`--url`, `--user`, `--password`,
 `--cookie`). `test/functional/wallet_token_launch.py` runs this flow end to
+end.
+
+The swap command line
+---------------------
+
+`aperture_swap.py` is the SCIENCE half of a cross-chain swap (doc/swap.md): it
+writes and exchanges the offer, funds the HTLC from the wallet, and spends it
+by either path.
+
+```
+# the initiator writes the terms; the other side accepts; the initiator adopts
+aperture_swap.py --cookie <cookie> init --role science --file alice.json \
+    --amount 1 --token <erc20> --evm-address <addr> --token-amount 1000
+aperture_swap.py ... accept --role token --offer draft.json --file bob.json
+aperture_swap.py ... adopt --offer accepted.json --file alice.json
+
+# the HTLC: fund it, then claim it (with the secret) or refund it (after the timeout)
+aperture_swap.py ... lock --file alice.json
+aperture_swap.py ... claim --file bob.json --to <address> --secret <S> --outpoint <txid:vout>
+aperture_swap.py ... refund --file alice.json --to <address>
+```
+
+The swap file holds the offer, this party's key and (for the initiator) the
+secret: it is a key file. `test/functional/feature_swap_cli.py` runs it end to
 end.
 
 Installing

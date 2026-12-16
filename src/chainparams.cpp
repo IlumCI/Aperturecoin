@@ -157,10 +157,13 @@ public:
         // settled research rounds (doc/economics.md). -researchbps overrides
         // it for a test network.
         consensus.nResearchBasisPoints = 250;
-        // The treasury's share of fees (doc/token-tax.md, "Gas"): 10%, paid to
-        // treasuryScript - which is set before launch; an empty script leaves
-        // the rule inactive.
+        // The treasury's share of fees (doc/token-tax.md, "Gas"): 10%, and the
+        // genesis toll (A): 0.05 SCIENCE per category. Both pay
+        // treasuryScript, which is the development fund's 2-of-3 multisig for
+        // now (the owner's decision, 2026-12-16) - the research money and the
+        // development fund share one account until they are separated.
         consensus.nTreasuryFeeBasisPoints = 1000;
+        consensus.treasuryScript = consensus.devFundScript;
         // The genesis toll (doc/token-tax.md, A): 0.05 SCIENCE per category
         // created, to the same treasury.
         consensus.nTokenTollAmount = 5 * COIN / 100;

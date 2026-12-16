@@ -229,6 +229,7 @@ BASE_SCRIPTS = [
     'wallet_token_launch.py',
     'feature_covenants.py',
     'feature_htlc.py',
+    'feature_swap_cli.py',
     'feature_mandate.py',
     'feature_agent_payments.py',
     'feature_research_round.py',
