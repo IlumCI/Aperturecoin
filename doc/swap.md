@@ -4,8 +4,11 @@ The cross-chain swap
 Status: **implemented and tested on both sides** (2026-12-16). The SCIENCE
 side is the SDK (`aperture_sdk/swap.py`, `aperture_sdk/htlc.py`) and the CLI
 (`contrib/aperture-sdk/aperture_swap.py`); the token side is
-`contrib/evm/SwapERC20.sol`, tested under Foundry. The chain test is
-`test/functional/feature_swap_cli.py`; the exchange's protocol is
+`contrib/evm/SwapERC20.sol`, tested under Foundry. The chain tests are
+`test/functional/feature_swap_cli.py` (the offer and both spends of the
+HTLC) and `test/functional/feature_swap_exchange.py` - a complete exchange:
+anvil runs GLaDOS and the swap contract, the regtest node holds the HTLC,
+and one secret moves both. The protocol's cases are
 `contrib/aperture-model/test/test_swap.py`.
 
 What a swap is

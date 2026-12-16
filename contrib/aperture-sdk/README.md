@@ -107,7 +107,8 @@ aperture_swap.py ... refund --file alice.json --to <address>
 
 The swap file holds the offer, this party's key and (for the initiator) the
 secret: it is a key file. `test/functional/feature_swap_cli.py` runs it end to
-end.
+end, and `test/functional/feature_swap_exchange.py` runs a complete exchange
+against a local EVM node (needs Foundry).
 
 Installing
 ----------
