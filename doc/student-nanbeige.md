@@ -2,9 +2,13 @@ The student: Nanbeige4.3-3B against the profile
 ==============================================
 
 Status: **survey, 2026-12-14; the q/k norm gap is closed** (`a5f398e99`: the
-`qk_norm` flag, pinned in both implementations by a no-qk-norm fixture). The
-owner chose Nanbeige4.3-3B as the base of the student that Felixitas distills
-into. This records what it is and what the profile still needs.
+`qk_norm` flag, pinned in both implementations by a no-qk-norm fixture).
+**2026-12-16: the student is published.** `ApertureInstitute/RexZar` on
+Hugging Face is a Nanbeige-architecture GGUF, and the file's own metadata
+(checked with gguf-py) is the survey below exactly: see "The published
+artifact". The loop is the remaining architecture gap. The owner chose
+Nanbeige4.3-3B as the base of the student that Felixitas distills into. This
+records what it is and what the profile still needs.
 
 The model
 ---------
@@ -20,6 +24,24 @@ The model
   `NanbeigeLoopDecoderLayer` exposes each pass; `skip_loop_final_norm` says
   how the final norm sits between passes).
 - No `q_norm`/`k_norm`, no attention output gate, no MoE, no DeltaNet.
+
+The published artifact
+----------------------
+
+`ApertureInstitute/RexZar` (fetched 2026-12-16 to
+`/home/lummy/models/RexZar/rexzar-v2-q4km.gguf`), from its GGUF metadata:
+
+- two files, `rexzar-q4km.gguf` and `rexzar-v2-q4km.gguf`, 2,574,806,528 bytes
+  each (Q4_K_M), 4.17B parameters including the embedding and the untied head;
+- architecture `nanbeige`, 22 blocks, hidden 3072, FFN 10752, 48 attention
+  heads, 8 KV heads, head dim 128 (key and value), rope theta 1.2e8, RMSNorm
+  eps 1e-5, context 524,288;
+- `num_loops = 2`, `skip_loop_final_norm = false`;
+- vocabulary 166,144 in the embedding, the tokenizer 166,107 entries of
+  SentencePiece (`tokenizer.ggml.model = llama`), bos/eos `<|im_start|>` /
+  `<|im_end|>`;
+- no `q_norm`/`k_norm` tensors, no attention output gate, no MoE, no DeltaNet -
+  all 22 layers are plain GQA + SwiGLU.
 
 What the profile already expresses
 ---------------------------------
