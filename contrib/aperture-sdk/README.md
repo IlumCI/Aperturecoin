@@ -94,9 +94,10 @@ writes and exchanges the offer, funds the HTLC from the wallet, and spends it
 by either path.
 
 ```
-# the initiator writes the terms; the other side accepts; the initiator adopts
+# the initiator writes the terms; the other side accepts and signs;
+# the initiator adopts (signs too); the other side finalizes
 aperture_swap.py --cookie <cookie> init --role science --file alice.json \
-    --amount 1 --token <erc20> --evm-address <addr> --token-amount 1000
+    --amount 1 --token <erc20> --evm-address <addr> --receiver <addr> --token-amount 1000
 aperture_swap.py ... accept --role token --offer draft.json --file bob.json
 aperture_swap.py ... adopt --offer accepted.json --file alice.json
 aperture_swap.py ... finalize --offer final.json --file bob.json
@@ -105,10 +106,22 @@ aperture_swap.py ... finalize --offer final.json --file bob.json
 aperture_swap.py ... lock --file alice.json
 aperture_swap.py ... claim --file bob.json --to <address> --secret <S> --outpoint <txid:vout>
 aperture_swap.py ... refund --file alice.json --to <address>
+
+# the file can be encrypted with a passphrase
+aperture_swap.py ... encrypt --file alice.json --passphrase-file <path>
 ```
 
 The swap file holds the offer, this party's key and (for the initiator) the
-secret: it is a key file. `test/functional/feature_swap_cli.py` runs it end to
+secret: it is a key file. The token half is `aperture_evm.py`, over cast
+(Foundry):
+
+```
+aperture_evm.py --from <addr> deploy --artifact <SwapERC20.json> --offer final.json
+aperture_evm.py --from <addr> approve --token <erc20> --swap <swap> --amount 1000
+aperture_evm.py --from <addr> deposit --swap <swap>
+aperture_evm.py --from <addr> claim --swap <swap> --secret <S>
+aperture_evm.py --from <addr> refund --swap <swap>
+``` `test/functional/feature_swap_cli.py` runs it end to
 end, and `test/functional/feature_swap_exchange.py` runs a complete exchange
 against a local EVM node (needs Foundry).
 

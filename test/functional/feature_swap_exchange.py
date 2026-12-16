@@ -42,6 +42,7 @@ from test_framework.util import assert_equal, get_auth_cookie, rpc_port  # noqa:
 FOUNDRY_BIN = os.path.expanduser("~/.foundry/bin")
 EVM_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "evm")
 CLI = os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk", "aperture_swap.py")
+EVM_CLI = os.path.join(os.path.dirname(__file__), "..", "..", "contrib", "aperture-sdk", "aperture_evm.py")
 FEE = Decimal("0.001")
 
 
@@ -77,18 +78,21 @@ class SwapExchangeTest(BitcoinTestFramework):
             raise AssertionError("cast %s failed:\n%s" % (" ".join(argv), out.stderr))
         return out.stdout
 
-    def send(self, *argv):
-        """An EVM transaction from anvil's unlocked first account; returns the receipt."""
+    def evm(self, *argv):
+        """The token half's command line (aperture_evm.py); returns its output."""
+        out = subprocess.run([sys.executable, EVM_CLI, "--rpc-url", self.evm_url,
+                              "--from", self.evm_account] + list(argv),
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            raise AssertionError("the EVM CLI failed (%s):\n%s\n%s" % (" ".join(argv), out.stdout, out.stderr))
+        return out.stdout.strip()
+
+    def anvil_send(self, *argv):
+        """A raw anvil transaction: for what is the test's own, not the swap's."""
         receipt = json.loads(self.cast("send", "--unlocked", "--from", self.evm_account,
                                        "--rpc-url", self.evm_url, "--json", *argv))
         assert_equal(int(receipt["status"], 16), 1)
         return receipt
-
-    def call(self, *argv):
-        return int(self.cast("call", "--rpc-url", self.evm_url, *argv).split()[0])
-
-    def deploy(self, bytecode, args=b""):
-        return self.send("--create", bytecode + args.hex())["contractAddress"]
 
     def start_anvil(self):
         port = free_port()
@@ -117,10 +121,8 @@ class SwapExchangeTest(BitcoinTestFramework):
         if out.returncode != 0:
             raise AssertionError("forge build failed:\n%s\n%s" % (out.stdout, out.stderr))
 
-        def bytecode(name):
-            with open(os.path.join(EVM_DIR, "out", name), encoding="utf-8") as f:
-                return json.load(f)["bytecode"]["object"]
-        return bytecode("GLaDOS.sol/GLaDOS.json"), bytecode("SwapERC20.sol/SwapERC20.json")
+        return (os.path.join(EVM_DIR, "out", "GLaDOS.sol", "GLaDOS.json"),
+                os.path.join(EVM_DIR, "out", "SwapERC20.sol", "SwapERC20.json"))
 
     # --- the SCIENCE side ---
 
@@ -143,7 +145,7 @@ class SwapExchangeTest(BitcoinTestFramework):
         return self.path(name)
 
     def run_test(self):
-        glados_code, swap_code = self.artifacts()
+        glados_artifact, swap_artifact = self.artifacts()
         node = self.nodes[0]
         address = node.getnewaddress()
         node.generatetoaddress(110, address)
@@ -151,7 +153,7 @@ class SwapExchangeTest(BitcoinTestFramework):
         try:
             accounts = self.start_anvil()
             self.evm_account, receiver = accounts[0], accounts[1]
-            glados = self.deploy(glados_code)
+            glados = self.evm("deploy", "--artifact", glados_artifact)
 
             self.log.info("The two sides agree the offer (the SCIENCE side is the initiator)")
             draft = json.loads(self.cli(
@@ -174,16 +176,16 @@ class SwapExchangeTest(BitcoinTestFramework):
             assert_equal(swap.sha256(secret), offer.secret_hash)
 
             self.log.info("The token side deploys the swap, approves it, and deposits")
-            self.send(glados, "mint(address,uint256)", self.evm_account, "1000000")
-            swap_address = self.deploy(swap_code, swap.evm_constructor_args(offer))
-            self.send(glados, "approve(address,uint256)", swap_address, str(offer.token_amount))
-            self.send(swap_address, "--data", "0x01")
-            assert_equal(self.call(glados, "balanceOf(address)(uint256)", swap_address), offer.token_amount)
+            self.anvil_send(glados, "mint(address,uint256)", self.evm_account, "1000000")
+            swap_address = self.evm("deploy", "--artifact", swap_artifact, "--offer", final_path)
+            self.evm("approve", "--token", glados, "--swap", swap_address, "--amount", str(offer.token_amount))
+            self.evm("deposit", "--swap", swap_address)
+            assert_equal(int(self.evm("balance", "--token", glados, "--of", swap_address)), offer.token_amount)
 
             self.log.info("The SCIENCE side claims the GLaDOS with the secret, revealing it")
-            self.send(swap_address, "--data", "0x" + swap.evm_claim_data(secret).hex())
-            assert_equal(self.call(glados, "balanceOf(address)(uint256)", receiver), offer.token_amount)
-            assert_equal(self.call(glados, "balanceOf(address)(uint256)", swap_address), 0)
+            self.evm("claim", "--swap", swap_address, "--secret", secret.hex())
+            assert_equal(int(self.evm("balance", "--token", glados, "--of", receiver)), offer.token_amount)
+            assert_equal(int(self.evm("balance", "--token", glados, "--of", swap_address)), 0)
 
             self.log.info("The token side claims the SCIENCE HTLC with the revealed secret")
             htlc_out = json.load(open(alice))["htlc"]

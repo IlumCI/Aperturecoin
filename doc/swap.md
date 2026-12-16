@@ -130,6 +130,16 @@ aperture_swap.py ... refund --file alice.json --to <address>
 aperture_swap.py ... status --file alice.json
 ```
 
+The token half is `contrib/aperture-sdk/aperture_evm.py`, over cast:
+
+```
+aperture_evm.py --from <addr> deploy --artifact <SwapERC20.json> --offer final.json
+aperture_evm.py --from <addr> approve --token <erc20> --swap <swap> --amount 1000
+aperture_evm.py --from <addr> deposit --swap <swap>
+aperture_evm.py --from <addr> claim --swap <swap> --secret <S>
+aperture_evm.py --from <addr> refund --swap <swap>
+```
+
 The swap file holds the offer, this party's private key and (for the
 initiator) the secret: it is a key file, keep it like a wallet. It can be
 encrypted with a passphrase - `aperture_swap.py encrypt --file f
