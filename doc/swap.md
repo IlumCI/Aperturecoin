@@ -131,7 +131,12 @@ aperture_swap.py ... status --file alice.json
 ```
 
 The swap file holds the offer, this party's private key and (for the
-initiator) the secret: it is a key file, keep it like a wallet.
+initiator) the secret: it is a key file, keep it like a wallet. It can be
+encrypted with a passphrase - `aperture_swap.py encrypt --file f
+--passphrase-file p`, then every command takes `--passphrase-file`; the
+keystore is scrypt + HMAC-SHA256 (`aperture_sdk/keystore.py`), which protects
+a lost backup, not a lost machine: for real money the key belongs in a signer
+that never touches the disk.
 
 Limits, stated
 --------------
@@ -141,3 +146,6 @@ Limits, stated
 - `SwapERC20` is for ERC-20 tokens with a standard `transfer`/`transferFrom`;
   a token that takes a fee on transfer breaks the exact amount.
 - The secret is only as private as the files and chat it travels through.
+- The CLI signs with a pure-Python BIP340 implementation (the test
+  framework's). That is slow and not constant-time: fine for regtest and
+  small amounts, but a production signer should be libsecp256k1 or hardware.

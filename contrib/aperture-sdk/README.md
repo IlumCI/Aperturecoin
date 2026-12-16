@@ -24,6 +24,7 @@ The modules
 | `aperture_sdk.x402` | The HTTP 402 payment flow. |
 | `aperture_sdk.mandate` | Agent mandates: a bounded spending budget (doc/agent-mandates.md). |
 | `aperture_sdk.token` | Native tokens: the prefix codec (a second implementation of `src/primitives/token.cpp`), and the launch flow - genesis, minting from the minting NFT, batch distribution (doc/token-launch.md). |
+| `aperture_sdk.keystore` | A passphrase keystore for the SDK's key files: scrypt, a SHA-256 keystream and an HMAC tag. |
 | `aperture_sdk.scriptnum` | The script number encoding (CScriptNum). |
 
 Every encoding here is fixed width or length-prefixed, so it has exactly one

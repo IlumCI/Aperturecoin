@@ -147,6 +147,23 @@ class SwapCLITest(BitcoinTestFramework):
         node.generatetoaddress(1, address)
         assert_equal(node.getreceivedbyaddress(destination2), Decimal("0.999"))
 
+        self.log.info("The swap file can be encrypted with a passphrase")
+        passphrase = self.path("passphrase.txt")
+        with open(passphrase, "w", encoding="utf-8") as f:
+            f.write("correct horse battery staple\n")
+        wrong = self.path("wrong.txt")
+        with open(wrong, "w", encoding="utf-8") as f:
+            f.write("not it\n")
+        self.cli("encrypt", "--file", alice, "--passphrase-file", passphrase)
+        assert_equal("keystore" in json.load(open(alice)), True)
+        assert_equal("key" in json.load(open(alice)), False)
+        self.cli_fails("status", "--file", alice, match="is encrypted")
+        self.cli_fails("status", "--file", alice, "--passphrase-file", wrong, match="passphrase is wrong")
+        status = json.loads(self.cli("status", "--file", alice, "--passphrase-file", passphrase))
+        assert_equal(status["role"], "science")
+        self.cli("decrypt", "--file", alice, "--passphrase-file", passphrase)
+        assert_equal("keystore" in json.load(open(alice)), False)
+
         self.log.info("An offer whose timeouts break the margin rule is refused")
         draft = json.loads(self.cli(
             "init", "--role", "science", "--file", self.path("bad.json"),

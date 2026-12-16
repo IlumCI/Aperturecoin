@@ -39,7 +39,7 @@ from decimal import Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from aperture_sdk import htlc, swap  # noqa: E402
+from aperture_sdk import htlc, keystore, swap  # noqa: E402
 from aperture_sdk.swap import Offer, check_offer, sha256  # noqa: E402
 
 # aperture_sdk put test/functional on sys.path: the SDK reuses its primitives.
@@ -84,16 +84,42 @@ class Rpc:
         return answer["result"]
 
 
-def load(path):
+def read_passphrase(args):
+    """The passphrase, from --passphrase-file, or None."""
+    path = getattr(args, "passphrase_file", None)
+    if not path:
+        return None
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        return f.read().strip()
 
 
-def save(path, data):
+def load(path, passphrase=None):
+    """A JSON file; a keystore envelope is decrypted with the passphrase."""
+    with open(path, encoding="utf-8") as f:
+        value = json.load(f)
+    if isinstance(value, dict) and keystore.is_envelope(value.get("keystore")):
+        if passphrase is None:
+            raise SystemExit("%s is encrypted: --passphrase-file" % path)
+        try:
+            value = json.loads(keystore.decrypt(value["keystore"], passphrase))
+        except ValueError as e:
+            raise SystemExit("%s: %s" % (path, e))
+    return value
+
+
+def save(path, data, passphrase=None):
+    text = json.dumps(data, indent=1, sort_keys=True) + "\n"
+    if passphrase is not None:
+        text = json.dumps({"keystore": keystore.encrypt(text.encode(), passphrase)},
+                          indent=1, sort_keys=True) + "\n"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
     with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-        f.write("\n")
+        f.write(text)
+
+
+def file_arg(parser, help_text="this party's swap file"):
+    parser.add_argument("--file", required=True, help=help_text)
+    parser.add_argument("--passphrase-file", help="a file holding the passphrase, if the swap file is encrypted")
 
 
 def sats(amount):
@@ -199,7 +225,7 @@ def cmd_init(rpc, args):
         raise SystemExit("an amount must be positive")
     data = {"version": 1, "role": args.role, "key": key.get_bytes().hex(), "secret": secret.hex(),
             "offer": offer, "signatures": {}}
-    save(args.file, data)
+    save(args.file, data, read_passphrase(args))
     print(envelope(offer, {}))
 
 
@@ -221,12 +247,13 @@ def cmd_accept(rpc, args):
     signatures = {xonly(key).hex(): swap.sign_offer(offer, key.get_bytes()).hex()}
     data = {"version": 1, "role": args.role, "key": key.get_bytes().hex(), "offer": offer_dict,
             "signatures": signatures}
-    save(args.file, data)
+    save(args.file, data, read_passphrase(args))
     print(envelope(offer_dict, signatures))
 
 
 def cmd_adopt(rpc, args):
-    data = load(args.file)
+    passphrase = read_passphrase(args)
+    data = load(args.file, passphrase)
     accepted_envelope = load(args.offer)
     accepted, their_signatures = accepted_envelope["offer"], accepted_envelope.get("signatures", {})
     mine = data["offer"]
@@ -248,12 +275,27 @@ def cmd_adopt(rpc, args):
     data["signatures"] = dict(their_signatures)
     key = key_of(data)
     data["signatures"][xonly(key).hex()] = swap.sign_offer(offer, key.get_bytes()).hex()
-    save(args.file, data)
+    save(args.file, data, passphrase)
     print(envelope(accepted, data["signatures"]))
 
 
+def cmd_encrypt(rpc, args):
+    passphrase = read_passphrase(args)
+    if passphrase is None:
+        raise SystemExit("--passphrase-file is needed")
+    save(args.file, load(args.file), passphrase)
+    print("encrypted %s" % args.file)
+
+
+def cmd_decrypt(rpc, args):
+    data = load(args.file, read_passphrase(args))
+    save(args.file, data)
+    print("decrypted %s" % args.file)
+
+
 def cmd_finalize(rpc, args):
-    data = load(args.file)
+    passphrase = read_passphrase(args)
+    data = load(args.file, passphrase)
     final = load(args.offer)
     if final["offer"] != data["offer"]:
         raise SystemExit("the final offer is not the one this file accepted")
@@ -263,12 +305,13 @@ def cmd_finalize(rpc, args):
         raise SystemExit("the offer is not signed by both sides")
     check_offer_now(rpc, offer)
     data["signatures"] = final["signatures"]
-    save(args.file, data)
+    save(args.file, data, passphrase)
     print("final: both signatures verify")
 
 
 def cmd_lock(rpc, args):
-    data = load(args.file)
+    passphrase = read_passphrase(args)
+    data = load(args.file, passphrase)
     if data["role"] != "science":
         raise SystemExit("only the SCIENCE side funds the HTLC")
     offer = require_signed(data)
@@ -288,7 +331,7 @@ def cmd_lock(rpc, args):
     data["htlc"] = {"txid": txid, "vout": vout, "value": offer.science_amount,
                     "script": bytes(script).hex(), "control": control.hex(),
                     "script_pub_key": bytes(script_pub_key).hex()}
-    save(args.file, data)
+    save(args.file, data, passphrase)
     print("locked %d satoshis in %s:%d" % (offer.science_amount, txid, vout))
 
 
@@ -346,7 +389,7 @@ def _htlc_spend(rpc, args, data, script_witness):
 
 
 def cmd_claim(rpc, args):
-    data = load(args.file)
+    data = load(args.file, read_passphrase(args))
     if data["role"] != "token":
         raise SystemExit("only the token side holds the claim key")
     offer = require_signed(data)
@@ -365,7 +408,7 @@ def cmd_claim(rpc, args):
 
 
 def cmd_refund(rpc, args):
-    data = load(args.file)
+    data = load(args.file, read_passphrase(args))
     if data["role"] != "science":
         raise SystemExit("only the SCIENCE side holds the refund key")
     offer = require_signed(data)
@@ -381,7 +424,7 @@ def cmd_refund(rpc, args):
 
 
 def cmd_status(rpc, args):
-    data = load(args.file)
+    data = load(args.file, read_passphrase(args))
     offer = complete_offer(data)
     height = rpc("getblockcount")
     now = int(time.time())
@@ -408,7 +451,7 @@ def main():
 
     s = sub.add_parser("init", help="the initiator: choose the secret and the terms")
     s.add_argument("--role", required=True, choices=("science", "token"), help="this party's side")
-    s.add_argument("--file", required=True, help="this party's swap file")
+    file_arg(s)
     s.add_argument("--token", required=True, help="the ERC-20's address, 20 bytes hex")
     s.add_argument("--evm-address", required=True, help="the EVM side's address, 20 bytes hex")
     s.add_argument("--receiver", required=True, help="the SCIENCE side's EVM address, 20 bytes hex")
@@ -422,17 +465,17 @@ def main():
     s = sub.add_parser("accept", help="the other side: read the offer and add this party's key")
     s.add_argument("--role", required=True, choices=("science", "token"), help="this party's side")
     s.add_argument("--offer", required=True, help="the draft offer, as JSON")
-    s.add_argument("--file", required=True, help="this party's swap file")
+    file_arg(s)
     s.set_defaults(fn=cmd_accept)
 
     s = sub.add_parser("adopt", help="the initiator: take the accepted offer back, and sign it")
     s.add_argument("--offer", required=True, help="the accepted offer, as JSON")
-    s.add_argument("--file", required=True, help="this party's swap file")
+    file_arg(s)
     s.set_defaults(fn=cmd_adopt)
 
     s = sub.add_parser("finalize", help="the other side: take the fully signed offer")
     s.add_argument("--offer", required=True, help="the fully signed offer, as JSON")
-    s.add_argument("--file", required=True, help="this party's swap file")
+    file_arg(s)
     s.set_defaults(fn=cmd_finalize)
 
     s = sub.add_parser("lock", help="the SCIENCE side: fund the HTLC")
@@ -452,8 +495,16 @@ def main():
         s.set_defaults(fn=fn)
 
     s = sub.add_parser("status", help="the offer and the HTLC's state")
-    s.add_argument("--file", required=True)
+    file_arg(s)
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("encrypt", help="encrypt the swap file with a passphrase")
+    file_arg(s)
+    s.set_defaults(fn=cmd_encrypt)
+
+    s = sub.add_parser("decrypt", help="remove the passphrase from the swap file")
+    file_arg(s)
+    s.set_defaults(fn=cmd_decrypt)
 
     args = ap.parse_args()
     if args.cmd not in ("init", "accept", "adopt", "status"):
