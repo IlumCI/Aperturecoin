@@ -58,16 +58,18 @@ class Offer:
       evm_timeout      the EVM deposit's timeout, unix seconds
       science_key      the SCIENCE side's x-only public key, 32 bytes (the refund key)
       claim_key        the token side's x-only public key, 32 bytes (the claim key)
-      token_key        the EVM side's address, 20 bytes
+      token_key        the EVM side's address, 20 bytes (the depositor)
+      receiver         the SCIENCE side's EVM address, 20 bytes (where GLaDOS goes)
       science_is_initiator  True if the SCIENCE side locks first
       expiry           unix seconds after which the offer is void
     """
 
     FIELDS = ("token", "token_amount", "science_amount", "secret_hash", "science_timeout",
-              "evm_timeout", "science_key", "claim_key", "token_key", "science_is_initiator", "expiry")
+              "evm_timeout", "science_key", "claim_key", "token_key", "receiver",
+              "science_is_initiator", "expiry")
 
     def __init__(self, token, token_amount, science_amount, secret_hash, science_timeout,
-                 evm_timeout, science_key, claim_key, token_key, science_is_initiator, expiry):
+                 evm_timeout, science_key, claim_key, token_key, receiver, science_is_initiator, expiry):
         self.token = bytes(token)
         self.token_amount = int(token_amount)
         self.science_amount = int(science_amount)
@@ -77,6 +79,7 @@ class Offer:
         self.science_key = bytes(science_key)
         self.claim_key = bytes(claim_key)
         self.token_key = bytes(token_key)
+        self.receiver = bytes(receiver)
         self.science_is_initiator = bool(science_is_initiator)
         self.expiry = int(expiry)
 
@@ -86,7 +89,7 @@ class Offer:
             "science_amount": self.science_amount, "secret_hash": self.secret_hash.hex(),
             "science_timeout": self.science_timeout, "evm_timeout": self.evm_timeout,
             "science_key": self.science_key.hex(), "claim_key": self.claim_key.hex(),
-            "token_key": self.token_key.hex(),
+            "token_key": self.token_key.hex(), "receiver": self.receiver.hex(),
             "science_is_initiator": self.science_is_initiator, "expiry": self.expiry,
         }
 
@@ -95,7 +98,8 @@ class Offer:
         return cls(bytes.fromhex(d["token"]), d["token_amount"], d["science_amount"],
                    bytes.fromhex(d["secret_hash"]), d["science_timeout"], d["evm_timeout"],
                    bytes.fromhex(d["science_key"]), bytes.fromhex(d["claim_key"]),
-                   bytes.fromhex(d["token_key"]), d["science_is_initiator"], d["expiry"])
+                   bytes.fromhex(d["token_key"]), bytes.fromhex(d["receiver"]),
+                   d["science_is_initiator"], d["expiry"])
 
     def encode(self):
         """The canonical encoding: sorted keys, no spaces - what people exchange."""
@@ -130,6 +134,8 @@ def check_offer(offer, science_height, now, margin=MARGIN):
         return "the token address is not 20 bytes"
     if len(offer.token_key) != 20:
         return "the token side's address is not 20 bytes"
+    if len(offer.receiver) != 20:
+        return "the receiver is not 20 bytes"
     if len(offer.secret_hash) != 32:
         return "the secret hash is not 32 bytes"
     if len(offer.science_key) != 32:
@@ -165,17 +171,18 @@ def science_htlc(offer):
                             offer.science_timeout)
 
 
-def evm_constructor_args(offer, token_amount, receiver):
+def evm_constructor_args(offer):
     """The constructor's arguments for the token side's deposit.
 
     The contract is deployed per swap: SwapERC20(token, receiver, amount,
     timeout, secretHash), so the deposit is the deployment and these five
-    words are appended to the creation bytecode.
+    words are appended to the creation bytecode. Every one of them is a
+    signed term of the offer.
     """
     out = bytearray()
     out += b"\x00" * 12 + offer.token
-    out += b"\x00" * 12 + receiver
-    out += token_amount.to_bytes(32, "big")
+    out += b"\x00" * 12 + offer.receiver
+    out += offer.token_amount.to_bytes(32, "big")
     out += offer.evm_timeout.to_bytes(32, "big")
     out += offer.secret_hash
     return bytes(out)

@@ -191,6 +191,7 @@ def cmd_init(rpc, args):
         "science_key": xonly(key).hex() if args.role == "science" else None,
         "claim_key": xonly(key).hex() if args.role == "token" else None,
         "token_key": clean_hex(args.evm_address, 20, "the EVM address"),
+        "receiver": clean_hex(args.receiver, 20, "the receiver"),
         "science_is_initiator": args.role == "science",
         "expiry": now + args.expiry_secs,
     }
@@ -410,6 +411,7 @@ def main():
     s.add_argument("--file", required=True, help="this party's swap file")
     s.add_argument("--token", required=True, help="the ERC-20's address, 20 bytes hex")
     s.add_argument("--evm-address", required=True, help="the EVM side's address, 20 bytes hex")
+    s.add_argument("--receiver", required=True, help="the SCIENCE side's EVM address, 20 bytes hex")
     s.add_argument("--token-amount", type=int, required=True)
     s.add_argument("--amount", required=True, help="the SCIENCE amount")
     s.add_argument("--science-timeout-blocks", type=int, default=720)

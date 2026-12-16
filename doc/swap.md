@@ -46,7 +46,8 @@ The offer
 | `evm_timeout` | the token side's timeout, unix seconds |
 | `science_key` | the SCIENCE side's x-only key: the refund path |
 | `claim_key` | the token side's x-only key: the claim path |
-| `token_key` | the EVM side's address, 20 bytes |
+| `token_key` | the EVM side's address, 20 bytes (the depositor) |
+| `receiver` | the SCIENCE side's EVM address, 20 bytes (where the token goes) |
 | `science_is_initiator` | which side locks first |
 | `expiry` | when the offer is void |
 
@@ -85,8 +86,9 @@ With the SCIENCE side as the initiator (it holds S and locks first):
    are unchanged, verifies the signature, and signs too. Send the result back.
 4. The token side runs `finalize` with the fully signed offer.
 5. The SCIENCE side runs `lock` - the wallet funds the HTLC.
-6. The token side deploys `SwapERC20` with the SCIENCE side's EVM address as
-   the receiver, approves it, and deposits (`0x01`).
+6. The token side deploys `SwapERC20` from the offer's terms - the token, the
+   receiver, the amount, the timeout, the secret hash (`evm_constructor_args`)
+   - approves it, and deposits (`0x01`).
 7. The SCIENCE side claims the token side with S (`0x02 || S`), revealing S.
 8. The token side runs `claim`, with S, spending the SCIENCE HTLC.
 
@@ -134,9 +136,6 @@ initiator) the secret: it is a key file, keep it like a wallet.
 Limits, stated
 --------------
 
-- The EVM side's receiver address is agreed when the contract is deployed;
-  it is not in the offer. Both parties must check it before depositing or
-  claiming.
 - The token side of the CLI is the EVM contract, driven by `cast` or any EVM
   tooling; `aperture_swap.py` only does the SCIENCE half.
 - `SwapERC20` is for ERC-20 tokens with a standard `transfer`/`transferFrom`;

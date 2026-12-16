@@ -35,6 +35,7 @@ SCI_KEY = pubkey(SCI_SECRET)
 CLAIM_SECRET = bytes(range(64, 96))
 CLAIM_KEY = pubkey(CLAIM_SECRET)
 EVM_KEY = bytes(range(20))
+RECV_KEY = bytes(range(40, 60))
 SECRET = bytes(range(32, 64))
 HEIGHT = 1000
 NOW = 900000
@@ -44,7 +45,7 @@ def offer(**kw):
     fields = dict(token=TOKEN, token_amount=1000, science_amount=50000,
                   secret_hash=swap.sha256(SECRET), science_timeout=2100, evm_timeout=1000000,
                   science_key=SCI_KEY, claim_key=CLAIM_KEY, token_key=EVM_KEY,
-                  science_is_initiator=True, expiry=2000000)
+                  receiver=RECV_KEY, science_is_initiator=True, expiry=2000000)
     fields.update(kw)
     return swap.Offer(**fields)
 
@@ -85,6 +86,7 @@ class OfferTest(unittest.TestCase):
         self.assertIn("already passed", swap.check_offer(offer(science_timeout=HEIGHT), HEIGHT, NOW))
         self.assertIn("not positive", swap.check_offer(offer(token_amount=0), HEIGHT, NOW))
         self.assertIn("20 bytes", swap.check_offer(offer(token=bytes(19)), HEIGHT, NOW))
+        self.assertIn("receiver", swap.check_offer(offer(receiver=bytes(19)), HEIGHT, NOW))
         self.assertIn("32 bytes", swap.check_offer(offer(secret_hash=bytes(31)), HEIGHT, NOW))
         self.assertIn("claim key", swap.check_offer(offer(claim_key=bytes(31)), HEIGHT, NOW))
         self.assertIn("same key", swap.check_offer(offer(claim_key=SCI_KEY), HEIGHT, NOW))
@@ -115,12 +117,11 @@ class OfferTest(unittest.TestCase):
 
     def test_the_evm_encoding(self):
         o = offer()
-        receiver = bytes(range(20, 40))
-        args = swap.evm_constructor_args(o, o.token_amount, receiver)
+        args = swap.evm_constructor_args(o)
         # SwapERC20(token, receiver, amount, timeout, secretHash), five words.
         self.assertEqual(len(args), 160)
         self.assertEqual(args[0:32], b"\x00" * 12 + o.token)
-        self.assertEqual(args[32:64], b"\x00" * 12 + receiver)
+        self.assertEqual(args[32:64], b"\x00" * 12 + o.receiver)
         self.assertEqual(int.from_bytes(args[64:96], "big"), o.token_amount)
         self.assertEqual(int.from_bytes(args[96:128], "big"), o.evm_timeout)
         self.assertEqual(args[128:160], o.secret_hash)

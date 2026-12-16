@@ -75,7 +75,8 @@ class SwapCLITest(BitcoinTestFramework):
         self.log.info("The initiator writes the offer, the other side accepts it, the initiator adopts it")
         draft = json.loads(self.cli(
             "init", "--role", "science", "--file", alice, "--amount", "1",
-            "--token", "11" * 20, "--evm-address", "aa" * 20, "--token-amount", "1000",
+            "--token", "11" * 20, "--evm-address", "aa" * 20, "--receiver", "dd" * 20,
+            "--token-amount", "1000",
             "--science-timeout-blocks", "720", "--evm-timeout-secs", "21600"))
         assert_equal(draft["offer"]["science_key"] is not None, True)
         assert_equal(draft["offer"]["claim_key"], None)
@@ -128,7 +129,8 @@ class SwapCLITest(BitcoinTestFramework):
         alice2, bob2 = self.path("alice2.json"), self.path("bob2.json")
         draft = json.loads(self.cli(
             "init", "--role", "token", "--file", bob2, "--amount", "1",
-            "--token", "22" * 20, "--evm-address", "bb" * 20, "--token-amount", "500",
+            "--token", "22" * 20, "--evm-address", "bb" * 20, "--receiver", "ee" * 20,
+            "--token-amount", "500",
             "--science-timeout-blocks", "10", "--evm-timeout-secs", "24000"))
         assert_equal(draft["offer"]["science_is_initiator"], False)
         offer_path = self.write_offer("draft2.json", draft)
@@ -148,7 +150,8 @@ class SwapCLITest(BitcoinTestFramework):
         self.log.info("An offer whose timeouts break the margin rule is refused")
         draft = json.loads(self.cli(
             "init", "--role", "science", "--file", self.path("bad.json"),
-            "--amount", "1", "--token", "33" * 20, "--evm-address", "cc" * 20, "--token-amount", "1",
+            "--amount", "1", "--token", "33" * 20, "--evm-address", "cc" * 20, "--receiver", "ff" * 20,
+            "--token-amount", "1",
             "--science-timeout-blocks", "10", "--evm-timeout-secs", "21600"))
         offer_path = self.write_offer("bad-draft.json", draft)
         self.cli_fails("accept", "--role", "token", "--offer", offer_path, "--file", self.path("bad2.json"),

@@ -156,7 +156,8 @@ class SwapExchangeTest(BitcoinTestFramework):
             self.log.info("The two sides agree the offer (the SCIENCE side is the initiator)")
             draft = json.loads(self.cli(
                 "init", "--role", "science", "--file", alice, "--amount", "1",
-                "--token", glados[2:], "--evm-address", self.evm_account[2:], "--token-amount", "500",
+                "--token", glados[2:], "--evm-address", self.evm_account[2:], "--receiver", receiver[2:],
+                "--token-amount", "500",
                 "--science-timeout-blocks", "720", "--evm-timeout-secs", "21600"))
             offer_path = self.write_offer("draft.json", draft)
             accepted = json.loads(self.cli("accept", "--role", "token", "--offer", offer_path, "--file", bob))
@@ -174,8 +175,7 @@ class SwapExchangeTest(BitcoinTestFramework):
 
             self.log.info("The token side deploys the swap, approves it, and deposits")
             self.send(glados, "mint(address,uint256)", self.evm_account, "1000000")
-            swap_address = self.deploy(swap_code, swap.evm_constructor_args(
-                offer, offer.token_amount, bytes.fromhex(receiver[2:])))
+            swap_address = self.deploy(swap_code, swap.evm_constructor_args(offer))
             self.send(glados, "approve(address,uint256)", swap_address, str(offer.token_amount))
             self.send(swap_address, "--data", "0x01")
             assert_equal(self.call(glados, "balanceOf(address)(uint256)", swap_address), offer.token_amount)
