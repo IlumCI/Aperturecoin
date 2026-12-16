@@ -24,16 +24,18 @@ The constructor is `SwapERC20(token, receiver, amount, timeout, secretHash)`;
 Build and test
 --------------
 
-Foundry is not installed on this machine, and the contract here has not been
-compiled or run. With network access:
+Foundry is installed on this machine (`~/.foundry/bin`, `foundryup`), and
+`forge test` passes all five tests of `test/SwapERC20.t.sol`:
 
 ```
-curl -L https://foundry.paradigm.xyz | bash
-foundryup
+export PATH="$PATH:$HOME/.foundry/bin"
 cd contrib/evm
-forge init --no-git --force .        # adds lib/forge-std; keep these files
+git clone --depth 1 https://github.com/foundry-rs/forge-std lib/forge-std   # once
 forge test -vv
 ```
+
+`lib/`, `out/` and `cache/` are gitignored: the toolchain is a local
+dependency, not part of the tree.
 
 `foundry.toml` sets the source directory to this one, so `SwapERC20.sol` is
 where it is.
@@ -43,5 +45,6 @@ What has been checked
 
 - The SDK's offer format, the margin rule in both directions, the HTLC
   script and the calldata encodings: `contrib/aperture-model/test/test_swap.py`.
-- The contract's logic: by reading only, so far. Its first run is the step
-  above.
+- The contract's logic: `forge test` - 5 of 5 (deposit, wrong secret, the
+  claim paying the fixed receiver once, the refund waiting for the timeout,
+  and a claimed swap not refunding).
