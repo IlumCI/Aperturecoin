@@ -225,6 +225,7 @@ BASE_SCRIPTS = [
     'feature_sv2.py',
     'feature_tokens.py',
     'wallet_tokens.py',
+    'wallet_token_launch.py',
     'feature_covenants.py',
     'feature_htlc.py',
     'feature_mandate.py',

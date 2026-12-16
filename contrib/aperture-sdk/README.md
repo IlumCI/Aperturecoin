@@ -1,10 +1,11 @@
 aperture-sdk
 ============
 
-The Python interface to ApertureCoin's market: the primitives the chain's
-rules are written against, and the command line that drives them. The C++ is
-normative (`src/research`, `src/model`); everything here is a second
-implementation, so the two disagree if either is wrong.
+The Python interface to ApertureCoin's market and tokens: the primitives the
+chain's rules are written against, and the command lines that drive them. The
+C++ is normative (`src/research`, `src/model`, `src/primitives/token.cpp`);
+everything here is a second implementation, so the two disagree if either is
+wrong.
 
 The modules
 -----------
@@ -21,6 +22,7 @@ The modules
 | `aperture_sdk.payments` | Refundable escrow and atomic pay-for-result (doc/agent-payments.md). |
 | `aperture_sdk.x402` | The HTTP 402 payment flow. |
 | `aperture_sdk.mandate` | Agent mandates: a bounded spending budget (doc/agent-mandates.md). |
+| `aperture_sdk.token` | Native tokens: the prefix codec (a second implementation of `src/primitives/token.cpp`), and the launch flow - genesis, minting from the minting NFT, batch distribution (doc/token-launch.md). |
 | `aperture_sdk.scriptnum` | The script number encoding (CScriptNum). |
 
 Every encoding here is fixed width or length-prefixed, so it has exactly one
@@ -55,6 +57,32 @@ aperture_market.py resolve --round 7 --result <hex> --score <q16> --heldout <hex
 Each command builds the marker transaction, has the wallet fund and sign it,
 and broadcasts it. The signatures are the committee's, made off line: the tool
 never holds an evaluator's key.
+
+The token launch command line
+-----------------------------
+
+`aperture_token.py` runs a token's launch against a node's RPC
+(doc/token-launch.md): the wallet's `tokengenesis` for a category, then the two
+steps no wallet RPC has - minting new supply from the minting NFT, and paying
+many recipients in one transaction.
+
+```
+# a category with a minting NFT
+aperture_token.py --cookie <cookie> genesis --address <addr> --nft-capability minting
+
+# supply from the minting NFT (it returns to the change address: mint again)
+aperture_token.py ... mint --category <cat> --address <addr> --amount 1000000
+
+# the holders: repeated --to, or an airdrop file ("address amount [nft commitment]" per line)
+aperture_token.py ... distribute --category <cat> --to <addr>:1000 --to <addr>:2000 --file airdrop.txt
+
+# balances and outputs
+aperture_token.py ... info --category <cat>
+```
+
+The connection flags are the market CLI's (`--url`, `--user`, `--password`,
+`--cookie`). `test/functional/wallet_token_launch.py` runs this flow end to
+end.
 
 Installing
 ----------

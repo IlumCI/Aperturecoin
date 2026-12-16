@@ -1,8 +1,11 @@
 Launching a token, and making it worth it
 =========================================
 
-Status: **design, 2026-12-16.** What the chain already has is named from the
-code; what does not exist is marked. Nothing here is implemented.
+Status: **design, 2026-12-16.** Phase 1 of the path below is implemented - the
+launch flow in `aperture_sdk.token` and `aperture_token.py`, tested end to end
+by `test/functional/wallet_token_launch.py`; the compute-backed design is not.
+What the chain already has is named from the code; what does not exist is
+marked.
 
 What the chain has
 ------------------
@@ -33,6 +36,42 @@ Launching a token today
 That is a colored coin, and nothing about it is specific to this chain. The
 differentiator has to come from what this chain uniquely does: proves
 compute.
+
+The launch flow
+---------------
+
+The wallet RPCs are `tokengenesis`, `sendtoken` and `listtokens`; the SDK
+(`contrib/aperture-sdk/aperture_sdk/token.py`, driven by `aperture_token.py`)
+adds the two steps they lack - minting new supply from the minting NFT, and
+paying many recipients in one transaction - and the prefix codec. Against a
+node with a wallet:
+
+```
+# 1. The category and its minting NFT (the NFT that can create more).
+aperture_token.py --cookie <cookie> genesis --address <addr> --nft-capability minting
+
+# 2. The supply. The minting NFT is the input and returns to the change
+#    address unchanged, so this can run again; the amount can be any
+#    fungible amount, and an NFT can be minted the same way.
+aperture_token.py ... mint --category <cat> --address <addr> --amount 1000000
+
+# 3. The holders. One transaction per batch: --to repeated, or --file with
+#    "address amount [nft commitment]" per line (an airdrop list).
+aperture_token.py ... distribute --category <cat> --to <addr>:1000 --file airdrop.txt
+
+# 4. What the wallet holds.
+aperture_token.py ... info --category <cat>
+```
+
+Whoever holds a minting NFT controls the supply: `sendtoken` hands it on,
+minting can create more supply and more NFTs (even another minting NFT), and
+spending it without returning it - or burning it - ends its line. The token
+layer enforces that without any issuer contract: the NFT's capability is the
+authority, and the category is the genesis outpoint's txid.
+
+`test/functional/wallet_token_launch.py` runs this flow on a node: genesis,
+two mints, a mixed fungible/NFT distribution, a multi-batch airdrop, the
+refusals, and the same launch through the CLI.
 
 The compute-backed token
 ------------------------
@@ -101,8 +140,11 @@ Open questions, and the honest risks
 A phased path
 --------------
 
-1. **Token creation that is easy and standard**: a documented genesis,
-   minting-NFT and distribution flow, with an SDK helper and functional test.
+1. **Token creation that is easy and standard** - done: the wallet's token
+   RPCs and the SDK's launch flow (`aperture_sdk.token`, `aperture_token.py`)
+   for the two steps they lack - minting from the minting NFT and batch
+   distribution - with the prefix codec, unit tests and
+   `test/functional/wallet_token_launch.py` end to end.
 2. **The treasury tax on token traffic** (if the token layer's transfer
    accounting can carry it): a small share of every token output to the
    chain's treasury - simple, and it funds the L1.

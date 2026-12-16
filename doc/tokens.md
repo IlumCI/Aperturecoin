@@ -97,6 +97,10 @@ The wallet never uses token outputs for ordinary payments. Spending them would
 burn the tokens, so coin selection only takes a token output when it has been
 explicitly selected.
 
+Launching a token - genesis, minting from the minting NFT, and batch
+distribution - is `contrib/aperture-sdk/aperture_token.py` over
+`aperture_sdk.token`; the flow is doc/token-launch.md.
+
 Test coverage
 -------------
 
@@ -105,3 +109,4 @@ Test coverage
 | `src/test/token_tests.cpp` | Encoding round trips, a byte-exact vector, malformed prefixes, and prefix stripping in `Solver`/`VerifyScript`. |
 | `test/functional/feature_tokens.py` | Each consensus rule above, including rejection reasons and the coinbase restriction. |
 | `test/functional/wallet_tokens.py` | The RPCs, NFT transfer, and the guarantee that ordinary payments never touch token outputs. |
+| `test/functional/wallet_token_launch.py` | The launch flow (`aperture_token.py`): genesis, minting from the minting NFT, batch distribution - through the SDK and the CLI. |
