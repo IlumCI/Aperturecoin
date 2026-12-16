@@ -23,6 +23,17 @@ with `skip_loop_final_norm` moving that norm to after the last loop only
 the KV cache is per (loop, layer), which matters for inference but not for
 training.
 
+Verified against `modeling_nanbeige.py` (2026-12-16, fetched from the
+Nanbeige repository): the norm runs at the end of every loop when the flag is
+false, and once after the last when it is true; the head then reads the last
+loop's output with no further norm.
+
+The profile mapping: the profile's decoder head normalizes the hidden state
+before `lm_head` (`IntModel::Logits`), which is that final norm. So the
+forward normalizes **between passes only, and only when
+`skip_loop_final_norm` is false** - the head supplies the last one. For
+`num_loops == 1` this is exactly today's model, norm included.
+
 The profile field
 -----------------
 
