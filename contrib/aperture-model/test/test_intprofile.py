@@ -154,6 +154,13 @@ def ids_of(text):
     return list(text.encode()) + [256]
 
 
+def trace_hash(trace):
+    """A hash of a training trace: each op's index, shape, and quantized input."""
+    data = b"".join(("%04x%08x%08x" % (op, rows, d_in)).encode() + np.asarray(q, dtype=np.int8).tobytes()
+                    for op, rows, d_in, q in trace)
+    return apm.blake3_hex(data)
+
+
 def head_logits(model, x):
     """The decoder head's logits for the last token of the hidden state x."""
     last = I.rmsnorm(x[-1:], model.t["norm"])
@@ -189,6 +196,9 @@ class LoopTest(unittest.TestCase):
         model = IntModel(self.path("looped-trace.apm"))
         trace = model.training_trace(ids_of("ApertureCoin"))
         self.assertEqual([op for op, _, _, _ in trace], list(range(len(model.op_d_ins()))))
+        # The values too: the last pass's activations, not the first's. The C++
+        # test pins the same hash (modelprofile_tests.cpp, LOOPED_TRACE).
+        self.assertEqual(trace_hash(trace), "f093fe8f7c0f9bf8cd1d4f22222335a8d8fc9efd067c26d2fe27a4e2e013eaf0")
 
     def test_a_boundary_inside_the_loop_is_refused(self):
         tiny_decoder_model(self.path("looped-boundary.apm"), seed=1, num_loops=2)

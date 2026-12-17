@@ -213,6 +213,16 @@ const char* const LOOPED_MODEL_ID = "81f6d0702b649fa44450c4f063581cbd0817f748aeb
 const char* const LOOPED_LOGITS = "3ef029b17388504ef19551240cd6554f51c0565e0cbf87fb3900df7f76754a6d";
 const uint32_t LOOPED_DECODED = 78U;
 
+std::string TraceHash(const std::vector<intmodel::OpTrace>& trace)
+{
+    std::string data;
+    for (const auto& t : trace) {
+        data += strprintf("%04x%08x%08x", t.op, t.rows, t.d_in);
+        data.append(reinterpret_cast<const char*>(t.q.data()), t.q.size());
+    }
+    return apm::Blake3Hex(reinterpret_cast<const unsigned char*>(data.data()), data.size());
+}
+
 BOOST_AUTO_TEST_CASE(looped_decoder)
 {
     auto apm_model = std::make_unique<apm::Model>();
@@ -237,6 +247,9 @@ BOOST_AUTO_TEST_CASE(looped_decoder)
     BOOST_REQUIRE_MESSAGE(model->TrainingTrace(ids, trace, error), error);
     BOOST_REQUIRE_EQUAL(trace.size(), model->Ops().size());
     for (size_t i = 0; i < trace.size(); ++i) BOOST_CHECK_EQUAL(trace[i].op, i);
+    // The values: the last pass's activations. The Python reference pins the
+    // same hash (test_intprofile.py, trace_hash).
+    BOOST_CHECK_EQUAL(TraceHash(trace), "f093fe8f7c0f9bf8cd1d4f22222335a8d8fc9efd067c26d2fe27a4e2e013eaf0");
 
     // A looped model runs as one stage: a boundary inside the stack happens
     // once per pass. The whole stack as one stage still runs.

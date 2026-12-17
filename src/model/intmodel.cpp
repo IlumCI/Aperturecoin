@@ -1797,22 +1797,27 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
  * implementations of the forward would be two things that could drift.
  */
 bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCache>& caches,
-                  std::vector<OpTrace>* trace)
+                  std::vector<OpTrace>* trace, bool keep_caches)
 {
     const apm::Config& cfg = ctx.model->GetConfig();
     const size_t H = cfg.hidden_size, QD = cfg.num_attention_heads * cfg.head_dim,
                  FF = cfg.intermediate_size;
-    // One cache per layer per pass: the loop shares the weights, not the state.
-    caches.assign(size_t{cfg.num_loops} * cfg.num_hidden_layers, LayerCache{});
+    // One cache per layer per pass, when the caller needs them (the backward's
+    // caller, or the boundary blocks). A trace-only pass reuses one scratch
+    // cache: the stack's caches are several GB on a real model, and each
+    // layer's trace is cut immediately after it.
+    if (keep_caches) caches.assign(size_t{cfg.num_loops} * cfg.num_hidden_layers, LayerCache{});
     const size_t trace_start = trace ? trace->size() : 0;
     for (uint32_t loop = 0; loop < cfg.num_loops; ++loop) {
         // The trace keeps the last pass's activation per op (doc/loops.md):
         // the second pass is computed from the first's output, so it proves it.
         if (trace) trace->resize(trace_start);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-        LayerFwd(ctx, l, x, P, caches[size_t{loop} * cfg.num_hidden_layers + l]);
+        LayerCache scratch;
+        LayerCache& cache = keep_caches ? caches[size_t{loop} * cfg.num_hidden_layers + l] : scratch;
+        LayerFwd(ctx, l, x, P, cache);
         if (!trace) continue;
-        const LayerCache& c = caches[l];
+        const LayerCache& c = cache;
         const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
         const unsigned int rows = static_cast<unsigned int>(P);
         // The quantized inputs, in forward order: the trace's op is the
@@ -1915,7 +1920,7 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
 
     Mat x = Tokens(ids_f);
     std::vector<LayerCache> caches;
-    TrainForward(ctx, x, P, caches, &trace);
+    TrainForward(ctx, x, P, caches, &trace, /*keep_caches=*/false);
     return true;
 }
 
@@ -1966,7 +1971,7 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
 
     Mat x = Tokens(ids_f);
     std::vector<LayerCache> caches;
-    TrainForward(ctx, x, P, caches, &trace);
+    TrainForward(ctx, x, P, caches, &trace, /*keep_caches=*/true);
     // The state entering layer b is the layer cache's input, and the state
     // after the last layer is the forward's own x. Both are the same numbers
     // the trace was cut from, so a boundary and a panel cannot disagree.
