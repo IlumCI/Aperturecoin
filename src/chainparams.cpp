@@ -119,7 +119,12 @@ public:
         consensus.nPowV3Rank = 32;
         consensus.powV3CorpusRoot = "";
         consensus.powV3CorpusLen = 0;
-        consensus.powV3WeightsRoot = "";
+        // The student, RexZar final (ApertureInstitute/RexZar), converted to
+        // the profile: the .apm is 4,213,310,464 bytes, model id
+        // 4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638.
+        // The corpus is the other half; until it exists the node refuses to
+        // start (init.cpp).
+        consensus.powV3WeightsRoot = "43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe";
         consensus.powV3BatchSize = 8;
         consensus.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
         consensus.powV3LrQ16 = 4096;
@@ -256,7 +261,12 @@ public:
         consensus.nPowV3Rank = 32;
         consensus.powV3CorpusRoot = "";
         consensus.powV3CorpusLen = 0;
-        consensus.powV3WeightsRoot = "";
+        // The student, RexZar final (ApertureInstitute/RexZar), converted to
+        // the profile: the .apm is 4,213,310,464 bytes, model id
+        // 4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638.
+        // The corpus is the other half; until it exists the node refuses to
+        // start (init.cpp).
+        consensus.powV3WeightsRoot = "43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe";
         consensus.powV3BatchSize = 8;
         consensus.powV3Seed = "57f3f98af76c8e18d5d35234a80e50aa4577e9c7ee07de8beabf20b2d2c811ee";
         consensus.powV3LrQ16 = 4096;

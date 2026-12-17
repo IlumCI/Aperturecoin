@@ -77,9 +77,11 @@ What it does not
    `num_loops`/`skip_loop_final_norm`, and handles a model without the q/k
    norm. `test_convert.py` proves the GGUF source converts to exactly the
    same `.apm` as a safetensors checkpoint of the same weights.
-   The full conversion of the release is the remaining step; the .apm is
-   ~4.2 GB and building it wants ~6 GB of RAM, which the machine gives it
-   when the owner's own work is not holding it.
+   **The release is converted** (2026-12-17): 4,213,310,464 bytes, weights
+   root `43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe`,
+   model id `4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638`,
+   at `/home/lummy/models/RexZar/rexzar-final-q4km.apm`, and the chain's
+   `powV3WeightsRoot` is set to it.
 
 What is needed to make the student the chain's model
 ----------------------------------------------------
