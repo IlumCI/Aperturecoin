@@ -1,154 +1,149 @@
 Launch checklist
 ================
 
-Status: **the code is ready to run a v3 chain; the chain's own parameters
-are not set.** This is the list of what has to be true before a public
-launch, grounded in what the node actually checks (`src/init.cpp`,
-`src/chainparams.cpp`). The launch window is 2026-12-26 to 12-30 (the owner's
-decision of 2026-12-17: the holiday dates are an operational risk if
-something goes wrong); nothing here is dated by the code, so the list can be
-worked in any order except where it says otherwise.
+Status: **the chain's parameters are set; what remains is operational.**
+This is the record of what has to be true before a public launch, and of the
+failure modes reviewed for it, grounded in what the node actually checks
+(`src/init.cpp`, `src/chainparams.cpp`, `src/pow.cpp`). The launch window is
+2026-12-26 to 12-30 (the owner's decision of 2026-12-17: the holiday dates are
+an operational risk if something goes wrong).
 
 What a node needs to start on mainnet
 ------------------------------------
 
 `CMainParams` activates ApertureMatMul v3 at height 1 (`nPowV3Height = 1`),
-and the node refuses to start until all of these exist:
+and all of these now exist:
 
-1. **The epoch's corpus root and length** (`powV3CorpusRoot`,
-   `powV3CorpusLen`) and **the student's weights root** (`powV3WeightsRoot`).
-   Both are set (2026-12-17). The weights root:
-   `43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe` (RexZar
-   final converted to the profile, 4,213,310,464 bytes, model id
-   `4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638`). The
-   corpus root and length:
-   `e1297269540d8d960e5eaef87dbaa9f245f292c235d42001b8286fe9b9c98b0b`, 36
-   sequences - the teacher's outputs on the agency prompt set, tokenized with
-   the student's tokenizer. A mainnet node starts with both files.
-2. **The model file** (`-powv3model=<file.apm>`), whose root must be the
-   chain's `powV3WeightsRoot`. The node checks it and refuses a different
-   one. The converted student is `/home/lummy/models/RexZar/rexzar-final-q4km.apm`.
-3. **The corpus file** (`-powv3corpus=<file>`), whose Merkle root must be the
-   chain's `powV3CorpusRoot`.
-4. **The development fund script** - done on mainnet: the 2-of-3 P2WSH
-   multisig in `doc/devfund.md`. (Testnet still carries the placeholder.)
-5. The genesis parameters: the timestamp and the mined nonce, with the pinned
-   `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`) - done,
-   re-mined 2026-12-17 for the launch window.
+1. **The epoch's corpus root and length** and **the student's weights root.**
+   Weights root `43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe`
+   (RexZar final converted to the profile, 4,213,310,464 bytes, model id
+   `4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638`).
+   Corpus root `e1297269540d8d960e5eaef87dbaa9f245f292c235d42001b8286fe9b9c98b0b`,
+   length 36 - the teacher's outputs on the agency prompt set, tokenized with
+   the student's tokenizer.
+2. **The model file** (`-powv3model=<file.apm>`): `/home/lummy/models/RexZar/rexzar-final-q4km.apm`.
+   The node checks it against the weights root and refuses a different one.
+3. **The corpus file** (`-powv3corpus=<file>`): `/home/lummy/models/RexZar/corpus.bin`.
+   The node checks its Merkle root against the corpus root.
+4. **The development fund script**: the 2-of-3 P2WSH multisig (`doc/devfund.md`).
+   The treasury is the same script (the owner's decision, 2026-12-16), so the
+   coinbase's fee share and token toll go there too.
+5. **The genesis**: mainnet `nTime 1798156800` (2026-12-25 00:00 UTC), nonce
+   2426, genesis `15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074`;
+   testnet one second later. Mined with `contrib/genesis/mine_genesis.py`.
 
-The development fund script is a chain parameter, not part of the genesis
-block, so the ceremony and the genesis re-mine are independent - both just
-have to be done before launch. (An earlier version of this note said the
-script was in the genesis coinbase; it is not.)
+A mainnet node starts with the two files and reaches height 0
+(`UpdateTip: new best=15c311... height=0`).
 
 The genesis timestamp
 ---------------------
 
 It is `nTime` in `CreateGenesisBlock(...)` in `CMainParams`. It has to be in
-the past when the first block is mined (the first block's time must exceed
-it, through the median time past), so it is a birthday, not a deadline.
-Testnet uses one second later by convention.
+the past when the first block is mined (the first block's time must exceed it,
+through the median time past), so it is a birthday, not a deadline. Testnet
+uses one second later by convention.
 
-**Set (2026-12-17):** mainnet `1798156800` (2026-12-25 00:00:00 UTC, nonce
-2426, genesis
-`15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074`),
-testnet `1798156801` (nonce 12491, genesis
-`3599131113ab9a3b78b21e9abb1b47fe11ced745f96f04dc1e8f1ac37a5323dd`), mined
-with `contrib/genesis/mine_genesis.py`. It was re-mined from New Year's when
-the launch moved into December: a first block cannot precede the genesis, so
-the birthday has to be before the earliest launch date. The genesis coinbase
-message is shared with regtest, so it was left unchanged. It can be re-mined
-again if the date changes: a birthday, not a commitment.
+It was re-mined from New Year's when the launch moved into December: a first
+block cannot precede the genesis. Block 1 is mined at the minimum difficulty
+and anchors ASERT (`src/pow.cpp`), so the timestamp does not affect
+difficulty - only whether a block is possible yet.
 
-Consensus work still open
--------------------------
+Consensus work after launch
+---------------------------
 
-These are the plan's critical path (`doc/pouw-v3.md`, section 3 of the
-collective-training plan), and they gate whether the chain's model advances
-and whether a big model's work is verifiable:
+Not blockers, and each is a first-upgrade candidate:
 
-1. **The epoch's activation rule.** The chain has no record of accepted
-   rounds that moves the epoch forward: the student is checked against the
-   round named in the parameters at the activation height
-   (`CheckEpochStudent`), and nothing advances from there. The epoch's spec
-   is a static chain parameter. This is the piece that makes mining actually
-   train the flagship.
-2. **Sampled verification and the re-pointed fraud proof.** Needs the sample
-   rate, the slashing rule and the dispute window's unit (blocks or a
-   duration under elastic time).
-3. **The model store.** The root pinning and the local check exist
-   (`-powv3model`, `roundmodel`); fetching the weights by root from peers is
-   the missing half. For a launch where every miner is handed the file, it is
-   not a blocker.
-4. **The elastic block interval's ceiling** and whether idle means no
-   blocks.
+1. **The epoch's activation rule** (`doc/epoch.md`): the student is checked
+   against the parameters at the activation height and nothing advances the
+   epoch. The launch runs one epoch; advancing it is the first upgrade.
+2. **Sampled verification and the fraud proof**: the sample rate, the
+   slashing rule, the dispute window's unit.
+3. **The model store**: fetching the weights by root from peers (a launch
+   hands every miner the file).
+4. **The elastic block interval**: not implemented; the launch runs the
+   120 s target with ASERT.
 
-Where the code stands (2026-12-14)
-----------------------------------
+Risks at launch, and what is done about each
+-------------------------------------------
 
-Done and in the tree: the proof of work with pipeline stages, the research
-market, the Gated DeltaNet layer (both implementations, forward and backward,
-with device kernels), the `qk_norm` flag, and the security sweep's fixes
-(`doc/security-audit.md`). Open: the epoch's advance (the first upgrade,
-`doc/epoch.md`), the student's loops and tokenizer
-(`doc/student-nanbeige.md`), the elastic interval, and the decisions listed
-below.
+Reviewed 2026-12-17. Each line says whether it is handled, mitigated, or
+still open.
 
-The first epoch
----------------
+**The block rate.**
+- *Block 1's difficulty.* Handled: it is the proof-of-work limit and anchors
+  ASERT, so the genesis time cannot make the first block impossible.
+- *The first block's time.* Handled: it must exceed the genesis, which is now
+  Dec 25; the window is after it.
+- *The forward pass per block.* **Open, unmeasured.** Every block attempt runs
+  the epoch model over the batch on every miner and node, and the GPU miner
+  accelerates only the weight matmuls. If one forward takes longer than 120 s
+  on a launch machine, the interval is bounded by it - ASERT can lower the
+  difficulty but not the forward's cost. Measure it before launch (it needs a
+  connected node: `getblocktemplate` refuses without a peer on mainnet).
+- *Early-chain reorgs.* Inherent: block 1 is at the minimum difficulty, so
+  early blocks are cheap to replace. A checkpoint later, or waiting, is the
+  mitigation; the model forward is the real cost of an attempt.
 
-Decided (recorded here because the plan it came from is outside the repo):
+**Reaching the network.**
+- *Seeds.* **Open:** `vSeeds` is empty, so a miner needs `-addnode` until the
+  DNS seeds exist. The launch needs at least one reachable seed node.
+- *Clock skew.* The node rejects blocks more than two hours ahead; NTP on the
+  launch machines. Handled by operations.
+- *The artifacts' distribution.* Every miner needs the 4.2 GB model and the
+  corpus; a mismatch refuses to start, which is the right failure.
 
-- **One model: Felixitas.** It is the flagship, the teacher and the student's
-  lineage - no other model is used at launch. The student is the chain's
-  model in the integer profile, distilled from the teacher, so this is
-  self-distillation: the teacher is the student's own lineage.
-- **The corpus is Felixitas's own outputs** on the project's agency and
-  terminal prompt set, which is licence-clean by construction, at a scale
-  that matches the fleet's throughput.
-- The teacher is reached through its OpenAI-compatible gateway
-  (`contrib/aperture-model/distill.py corpus --teacher-url`).
+**Money and keys.**
+- *The coinbase outputs.* Handled: the development fund and the treasury are
+  checked; when they share one script the coinbase must pay their **sum**
+  (`bad-cb-treasury`), which was a real double-count until 2026-12-17.
+- *Coinbase maturity.* The first spendable reward is 100 blocks after launch
+  (~3 hours at 120 s).
+- *The dev fund's keys.* The 2-of-3 holders must be reachable at launch.
 
-What does not exist yet are the **artifacts**: the corpus file (and so its
-Merkle root) and the student `.apm` (and so its weights root). The chain
-parameters stay empty until they are produced, which is why a mainnet node
-refuses to start today. Producing them is the teacher run plus the
-conversion to the profile - not a decision.
+**The epoch's artifacts.**
+- *The corpus's token space.* Handled: it was generated with the student's
+  tokenizer (the published `tokenizer.json` matches the GGUF's vocabulary
+  exactly through its 166,107 shared ids).
+- *Quality of the conversion.* The .apm is the Q4_K_M weights re-quantized to
+  int8 with power-of-two scales: lossy twice. Not measured on RexZar (the
+  converter's bits-per-byte report was skipped for its size). Open.
+- *The .apm's tokenizer field* says `bytes` although the student is
+  SentencePiece. Cosmetic: nothing reads the field. Fixed with the next
+  model build.
+
+**The market.**
+- *No evaluators at launch.* The research pool accrues and pays nothing until
+  evaluators register and rounds settle. Intended.
+- *Settlements with no rounds.* Refused by the registry. Handled.
 
 What to decide before the date
------------------------------
+------------------------------
 
-- The roots of the first epoch's corpus and student, once the artifacts
-  exist.
-- The development fund's key holders and the ceremony date.
-- The treasury script for the fee share (10% of transaction fees,
-  doc/token-tax.md): the share is inactive while the script is empty.
-- The elastic ceiling and the dispute window's unit.
-
-Decided (2026-12-13):
-
-- **The Jan 1 launch is without the epoch's automatic advance.** It is the
-  first upgrade after launch, and the release notes must say so.
-- **An epoch is a fixed number of steps**, and at its boundary the chain
-  adopts the latest settled model if there is one, otherwise it keeps
-  training the same one.
-- **Families compete; any family's model result can win.** The rules are in
-  `doc/research-market.md`, "Which family's result becomes the model":
-  eligible only if the result is a model, measured by each family's own
-  relative improvement, margin first, the chain's held-out gate last.
-- **The epoch's corpus is the adopted round's corpus**, which the settlement
-  must carry.
+- **Open:** the seed nodes and DNS names, and who runs them.
+- **Open:** the release binaries' platforms, and the join docs.
+- **Open:** the block-rate benchmark above, and whether it changes the
+  launch machines.
+- Decided: the epoch's roots (set), the treasury script (the development
+  fund's), the genesis (re-mined for the window), the launch without the
+  epoch's automatic advance (the first upgrade, and the release notes must
+  say so).
+- An epoch is a fixed number of steps; at its boundary the chain adopts the
+  latest settled model if there is one, otherwise it keeps training the same
+  one (`doc/epoch.md`). Families compete; any family's model result can win
+  (`doc/research-market.md`). The epoch's corpus is the adopted round's
+  corpus, which the settlement must carry.
 
 Operational checklist
 ---------------------
 
-- Seed nodes and DNS names, with the mainnet P2P port.
-- Signed release binaries for the platforms miners use, and the docs to join
-  (build, `-powv3model`, `-powv3corpus`, mining).
-- The explorer re-pointed at the new genesis (`https://explorer.aperture.institute`
-  is deployed).
-- The Pi services (`aperture-explorer`, `aperture-cloudflared`) restarted only
-  if they are `aperture-*`, never the owner's other units.
-- A regtest rehearsal of the whole flow with the launch parameters, and the
-  full test suite green (`modelprofile_tests`, the functional tests, the
-  Python model tests, the GPU check).
+- [ ] Seed nodes and DNS names, with the mainnet P2P port.
+- [ ] Signed release binaries for the platforms miners use, and the docs to
+      join (build, `-powv3model`, `-powv3corpus`, mining).
+- [ ] The explorer re-pointed at the new genesis
+      (`https://explorer.aperture.institute` is deployed; the Pi services
+      `aperture-explorer` and `aperture-cloudflared` are restarted only if
+      they are `aperture-*`, never the owner's other units).
+- [ ] The block-rate benchmark.
+- [ ] A regtest rehearsal of the whole flow with the launch parameters, and
+      the full test suite green (`modelprofile_tests`, the functional tests,
+      the Python model tests, the GPU check).

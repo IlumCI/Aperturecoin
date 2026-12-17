@@ -14,8 +14,10 @@ The share is a chain parameter (regtest: -treasuryfee, default 0):
 """
 
 from test_framework.blocktools import (
+    DEVFUND_REGTEST_SCRIPT,
     NORMAL_GBT_REQUEST_PARAMS,
     TREASURY_REGTEST_SCRIPT,
+    devfund_amount,
     add_witness_commitment,
     create_block,
     create_coinbase,
@@ -40,7 +42,7 @@ class TreasuryFeeTest(BitcoinTestFramework):
     def fee_sats(self, txid):
         return int(-self.nodes[0].gettransaction(txid)["fee"] * 10**8)
 
-    def block_with(self, treasury_value):
+    def block_with(self, treasury_value, script=TREASURY_REGTEST_SCRIPT):
         """A block from the template, with its transactions and a coinbase that
         pays the treasury treasury_value (None: no treasury output)."""
         node = self.nodes[0]
@@ -50,7 +52,7 @@ class TreasuryFeeTest(BitcoinTestFramework):
         coinbase = create_coinbase(height, fees=fees)
         if treasury_value is not None:
             coinbase.vout[0].nValue -= treasury_value
-            coinbase.vout.append(CTxOut(treasury_value, TREASURY_REGTEST_SCRIPT))
+            coinbase.vout.append(CTxOut(treasury_value, script))
             coinbase.rehash()
         block = create_block(tmpl=tmpl, coinbase=coinbase, txlist=[tx["data"] for tx in tmpl["transactions"]])
         add_witness_commitment(block)
@@ -92,6 +94,20 @@ class TreasuryFeeTest(BitcoinTestFramework):
         block = self.block_with(expected)
         assert_equal(node.submitblock(block.serialize().hex()), None)
         assert_equal(node.getbestblockhash(), block.hash)
+
+        self.log.info("When the treasury is the development fund's script, one output cannot pay both")
+        self.restart_node(0, extra_args=[f"-treasuryfee={TREASURY_FEE_BPS}", "-devfundendheight=1000000",
+                                        "-treasuryscript=%s" % DEVFUND_REGTEST_SCRIPT.hex(),
+                                        "-fallbackfee=0.0001"])
+        node.sendtoaddress(node.getnewaddress(), 1)
+        tmpl = node.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)
+        share = tmpl["treasuryfee"]["amount"]
+        dev = devfund_amount(tmpl["height"])
+        # The development fund's amount alone satisfies each check on its own.
+        assert_equal(node.submitblock(self.block_with(dev, DEVFUND_REGTEST_SCRIPT).serialize().hex()),
+                     "bad-cb-treasury")
+        block = self.block_with(dev + share, DEVFUND_REGTEST_SCRIPT)
+        assert_equal(node.submitblock(block.serialize().hex()), None)
 
         self.log.info("With -treasuryfee=0 there is no treasury output")
         self.restart_node(0, extra_args=["-treasuryfee=0", "-fallbackfee=0.0001"])

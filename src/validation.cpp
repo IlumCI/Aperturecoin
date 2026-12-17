@@ -2649,20 +2649,25 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     // The treasury's share of the fees (doc/token-tax.md, "Gas"): inside the
     // cap above, a coinbase output to the treasury's script. One output per
     // block, so a low rate costs the UTXO set nothing per transaction.
+    //
+    // When the treasury is the development fund's script (as it is on
+    // mainnet), the coinbase owes their SUM to that one script: checking each
+    // requirement against "an output" separately would let a single output of
+    // the development fund's amount satisfy both, and keep the fee share.
     const CAmount nTreasuryFee = GetTreasuryFeeAmount(nFees, chainparams.GetConsensus());
-    if (nTreasuryFee > 0) {
+    const bool shared_account = chainparams.GetConsensus().treasuryScript == chainparams.GetConsensus().devFundScript;
+    const CAmount nTreasuryRequired = nTreasuryFee +
+        (shared_account ? GetDevFundAmount(pindex->nHeight, chainparams.GetConsensus()) : 0);
+    if (nTreasuryRequired > 0) {
         const std::vector<uint8_t>& treasury = chainparams.GetConsensus().treasuryScript;
         const CScript treasuryScript(treasury.begin(), treasury.end());
-        bool paid = false;
+        CAmount paid{0};
         for (const CTxOut& out : block.vtx[0]->vout) {
-            if (out.scriptPubKey == treasuryScript && out.nValue >= nTreasuryFee) {
-                paid = true;
-                break;
-            }
+            if (out.scriptPubKey == treasuryScript) paid += out.nValue;
         }
-        if (!paid) {
+        if (paid < nTreasuryRequired) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-treasury",
-                                 "coinbase does not pay the treasury its share of the fees");
+                                 "coinbase does not pay the treasury what it is owed");
         }
     }
 
