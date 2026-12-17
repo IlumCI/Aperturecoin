@@ -16,12 +16,14 @@ and the node refuses to start until all of these exist:
 
 1. **The epoch's corpus root and length** (`powV3CorpusRoot`,
    `powV3CorpusLen`) and **the student's weights root** (`powV3WeightsRoot`).
-   The weights root is set (2026-12-17): RexZar final converted to the
-   profile, `43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe`
-   (the .apm is 4,213,310,464 bytes, model id
+   Both are set (2026-12-17). The weights root:
+   `43eab56ca71b4309ae6d89c8bafa3296df88daad8dfb590d7cbb4b5f21e4ebbe` (RexZar
+   final converted to the profile, 4,213,310,464 bytes, model id
    `4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638`). The
-   corpus root and length are still empty, and `init.cpp` keeps stopping
-   with "the epoch is not announced" until they are set.
+   corpus root and length:
+   `e1297269540d8d960e5eaef87dbaa9f245f292c235d42001b8286fe9b9c98b0b`, 36
+   sequences - the teacher's outputs on the agency prompt set, tokenized with
+   the student's tokenizer. A mainnet node starts with both files.
 2. **The model file** (`-powv3model=<file.apm>`), whose root must be the
    chain's `powV3WeightsRoot`. The node checks it and refuses a different
    one. The converted student is `/home/lummy/models/RexZar/rexzar-final-q4km.apm`.

@@ -117,8 +117,12 @@ public:
         // because it cannot compute an epoch it does not have.
         consensus.nPowV3Height = 1;
         consensus.nPowV3Rank = 32;
-        consensus.powV3CorpusRoot = "";
-        consensus.powV3CorpusLen = 0;
+        // The epoch's corpus: the teacher's outputs on the agency prompt set
+        // (contrib/aperture-model/prompts/agency.txt), tokenized with the
+        // student's tokenizer - 36 sequences, 274-302 tokens. The file is
+        // /home/lummy/models/RexZar/corpus.bin.
+        consensus.powV3CorpusRoot = "e1297269540d8d960e5eaef87dbaa9f245f292c235d42001b8286fe9b9c98b0b";
+        consensus.powV3CorpusLen = 36;
         // The student, RexZar final (ApertureInstitute/RexZar), converted to
         // the profile: the .apm is 4,213,310,464 bytes, model id
         // 4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638.
@@ -259,8 +263,12 @@ public:
         // because it cannot compute an epoch it does not have.
         consensus.nPowV3Height = 1;
         consensus.nPowV3Rank = 32;
-        consensus.powV3CorpusRoot = "";
-        consensus.powV3CorpusLen = 0;
+        // The epoch's corpus: the teacher's outputs on the agency prompt set
+        // (contrib/aperture-model/prompts/agency.txt), tokenized with the
+        // student's tokenizer - 36 sequences, 274-302 tokens. The file is
+        // /home/lummy/models/RexZar/corpus.bin.
+        consensus.powV3CorpusRoot = "e1297269540d8d960e5eaef87dbaa9f245f292c235d42001b8286fe9b9c98b0b";
+        consensus.powV3CorpusLen = 36;
         // The student, RexZar final (ApertureInstitute/RexZar), converted to
         // the profile: the .apm is 4,213,310,464 bytes, model id
         // 4a5fe0ce90fd8aa49d1ab5029142095002aa84a8662847511dd8d1afbc11e638.
