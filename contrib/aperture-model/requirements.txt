@@ -1,3 +1,4 @@
 numpy>=1.26
 tokenizers>=0.19
 blake3>=0.4
+gguf>=0.10       # reading a .gguf source in convert.py (optional for safetensors)

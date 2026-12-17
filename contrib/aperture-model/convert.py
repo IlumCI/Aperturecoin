@@ -13,8 +13,12 @@ result is written as one canonical .apm file.
 What the profile needs, and what the source has to provide:
 
 - a decoder-only transformer with Qwen-style names (q/k/v/o, gate/up/down,
-  q_norm/k_norm, input/post attention norms, a final norm, an embedding table
-  and a decoder head);
+  optional q_norm/k_norm, input/post attention norms, a final norm, an
+  embedding table and a decoder head);
+- the source is a directory of safetensors, or one .gguf file (llama.cpp's
+  format, dequantized tensor by tensor - the student is published as GGUF).
+  A GGUF's names are mapped to the HF ones, and its loop fields
+  (num_loops, skip_loop_final_norm) are carried into the profile;
 - hidden_size, intermediate_size and the vocabulary divisible by the
   profile's GROUP (256), because the ticket geometry is built on groups;
 - a dense MLP. A mixture-of-experts checkpoint is refused with a message
@@ -79,8 +83,105 @@ def read_safetensors(path):
     return out
 
 
+class GgufTensors:
+    """A GGUF file's tensors, by their Hugging Face names.
+
+    The GGUF's stored dimensions are llama.cpp's (reversed from numpy's), and
+    the reader hands them back in numpy order - which is the HF checkpoint's
+    own [out, in] for a matrix - so nothing is transposed here; the padding
+    dimensions are dropped. The file is memory-mapped and each tensor is
+    dequantized when it is asked for, so the whole model is never in memory
+    at once.
+    """
+
+    NORMS = {  # HF suffix -> GGUF suffix
+        "input_layernorm.weight": "attn_norm.weight",
+        "post_attention_layernorm.weight": "ffn_norm.weight",
+    }
+    MATRICES = {
+        "self_attn.q_proj.weight": "attn_q.weight",
+        "self_attn.k_proj.weight": "attn_k.weight",
+        "self_attn.v_proj.weight": "attn_v.weight",
+        "self_attn.o_proj.weight": "attn_output.weight",
+        "mlp.gate_proj.weight": "ffn_gate.weight",
+        "mlp.up_proj.weight": "ffn_up.weight",
+        "mlp.down_proj.weight": "ffn_down.weight",
+    }
+
+    def __init__(self, path):
+        try:
+            import gguf
+        except ImportError:
+            raise SystemExit("a .gguf source needs the gguf package (llama.cpp's gguf-py)")
+        self.reader = gguf.GGUFReader(path)
+        self.tensors = {t.name: t for t in self.reader.tensors}
+
+    def _name(self, name):
+        if name == "model.embed_tokens.weight":
+            return "token_embd.weight"
+        if name == "model.norm.weight":
+            return "output_norm.weight"
+        if name == "lm_head.weight":
+            return "output.weight"
+        if name.startswith("model.layers."):
+            index, _, suffix = name[len("model.layers."):].partition(".")
+            return "blk.%s.%s" % (index, self.NORMS.get(suffix) or self.MATRICES.get(suffix) or "")
+        return None
+
+    def __contains__(self, name):
+        mapped = self._name(name)
+        return mapped is not None and mapped in self.tensors
+
+    def __iter__(self):
+        """The HF names a GGUF of this shape provides: for the feature checks."""
+        yield "model.embed_tokens.weight"
+        for l in range(int(self.reader.fields["nanbeige.block_count"].contents())):
+            for suffix in list(self.NORMS) + list(self.MATRICES):
+                yield "model.layers.%d.%s" % (l, suffix)
+        yield "model.norm.weight"
+        yield "lm_head.weight"
+
+    def __getitem__(self, name):
+        from gguf import quants
+        tensor = self.tensors[self._name(name)]
+        return np.squeeze(quants.dequantize(tensor.data, tensor.tensor_type))
+
+
+def read_gguf(path):
+    """A GGUF file's config, in the shape convert() reads, and its tensors."""
+    tensors = GgufTensors(path)
+    fields = tensors.reader.fields
+
+    def value(name, default=None):
+        field = fields.get(name)
+        return field.contents() if field is not None else default
+
+    config = {
+        "hidden_size": int(value("nanbeige.embedding_length")),
+        "num_hidden_layers": int(value("nanbeige.block_count")),
+        "num_attention_heads": int(value("nanbeige.attention.head_count")),
+        "num_key_value_heads": int(value("nanbeige.attention.head_count_kv")),
+        "head_dim": int(value("nanbeige.attention.key_length")),
+        "intermediate_size": int(value("nanbeige.feed_forward_length")),
+        "vocab_size": int(value("nanbeige.vocab_size")),
+        "rope_theta": float(value("nanbeige.rope.freq_base", 10000.0)),
+        # The published context is huge and the rope tables are quadratic in
+        # it: the profile's is capped unless --max-positions says otherwise.
+        "max_position_embeddings": min(int(value("nanbeige.context_length", 4096)), 32768),
+        "eos_token_id": int(value("tokenizer.ggml.eos_token_id", 0)),
+    }
+    loops = int(value("nanbeige.num_loops", 1) or 1)
+    if loops != 1:
+        config["num_loops"] = loops
+    if bool(value("nanbeige.skip_loop_final_norm", False)):
+        config["skip_loop_final_norm"] = True
+    return config, tensors
+
+
 def read_checkpoint(src):
-    """All the shards of a checkpoint directory, and its config."""
+    """All the shards of a checkpoint directory (or one GGUF file), and its config."""
+    if src.endswith(".gguf"):
+        return read_gguf(src)
     with open(os.path.join(src, "config.json"), encoding="utf-8") as f:
         config = json.load(f)
     tensors = {}
@@ -117,19 +218,27 @@ def quantize_matrix(w):
     return q, exps
 
 
-def quantize_embedding(w):
+def quantize_embedding(w, chunk=4096):
     """The embedding table: int8 values and an activation scale per token.
 
     The profile's scale for the table is an activation scale in Q16, and the
     embedding's value is q * scale / 2^14 (intmodel.cpp, the WS_SHIFT - FRAC
     shift), so the stored scale is max|x| / 127 * 2^14.
+
+    Rows are processed in chunks: every operation is per row, so the result
+    is the same, and a 166,144-row table never becomes a float64 array.
     """
-    w = np.asarray(w, dtype=np.float64)
-    m = np.max(np.abs(w), axis=1, keepdims=True)
-    # One scale per token, flat: the profile reads embed.s[token].
-    scales = np.rint(m / 127 * (1 << 14)).astype(np.int64).reshape(-1)
-    safe = np.where(m == 0, 1.0, m)
-    q = np.clip(np.rint(w * 127 / safe), -127, 127).astype(np.int8)
+    w = np.asarray(w)
+    rows, cols = w.shape
+    q = np.empty((rows, cols), dtype=np.int8)
+    scales = np.empty(rows, dtype=np.int64)
+    for start in range(0, rows, chunk):
+        block = np.asarray(w[start:start + chunk], dtype=np.float64)
+        m = np.max(np.abs(block), axis=1, keepdims=True)
+        # One scale per token, flat: the profile reads embed.s[token].
+        scales[start:start + chunk] = np.rint(m.reshape(-1) / 127 * (1 << 14)).astype(np.int64)
+        safe = np.where(m == 0, 1.0, m)
+        q[start:start + chunk] = np.clip(np.rint(block * 127 / safe), -127, 127).astype(np.int8)
     return q, scales
 
 
@@ -172,6 +281,8 @@ def convert(src, out, max_positions=None, experts=None):
     V = config["vocab_size"]
     theta = config.get("rope_theta", 10000.0)
     eos = config.get("eos_token_id", V - 1)
+    # A model without the per-head q/k norm (Nanbeige, Llama-shaped) writes 0.
+    qk_norm = "model.layers.0.self_attn.q_norm.weight" in tensors
     if max_positions is None:
         max_positions = config.get("max_position_embeddings", 4096)
     # A mixture of experts: the routed experts replace the dense MLP, and the
@@ -212,8 +323,9 @@ def convert(src, out, max_positions=None, experts=None):
         q = "layers.%d." % l
         norm(q + "input_norm", get(p + "input_layernorm.weight"))
         norm(q + "post_norm", get(p + "post_attention_layernorm.weight"))
-        norm(q + "q_norm", get(p + "self_attn.q_norm.weight"))
-        norm(q + "k_norm", get(p + "self_attn.k_norm.weight"))
+        if qk_norm:
+            norm(q + "q_norm", get(p + "self_attn.q_norm.weight"))
+            norm(q + "k_norm", get(p + "self_attn.k_norm.weight"))
         for proj in PROJ[:4]:
             matrix(q + proj, get(p + "self_attn.%s.weight" % proj))
         if not moe:
@@ -263,6 +375,13 @@ def convert(src, out, max_positions=None, experts=None):
         "tokenizer_blake3": apm.blake3_hex(b"bytes"),
         "vocab_size": int(V),
     }
+    if not qk_norm:
+        apm_config["qk_norm"] = 0
+    # The loop: the stack repeated over the same weights (doc/loops.md).
+    if config.get("num_loops", 1) != 1:
+        apm_config["num_loops"] = int(config["num_loops"])
+    if config.get("skip_loop_final_norm"):
+        apm_config["skip_loop_final_norm"] = 1
     if moe:
         apm_config["num_experts"] = int(len(select_experts(get("model.layers.0.mlp.gate.weight"), experts)))
         apm_config["num_experts_per_tok"] = int(config.get("num_experts_per_tok", 1))

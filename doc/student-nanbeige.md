@@ -71,10 +71,15 @@ What it does not
 3. **The tokenizer.** 166144 entries of BPE; the chain's is bytes. The same
    gap the Felixitas conversion has, and the same decision: a byte tokenizer
    is free but the model was not trained on it.
-4. **A converter for Nanbeige's tensor names** (`model.layers.N.self_attn.*`,
-   `model.embed_tokens`, `model.norm`, `lm_head`) - `convert.py` is
-   Qwen-shaped and would need the mapping, and it already handles this kind
-   of dense stack otherwise.
+4. **A converter for Nanbeige's tensor names - done** (2026-12-17):
+   `convert.py` reads a `.gguf` source directly (dequantized tensor by
+   tensor, memory-mapped), maps llama.cpp's names to the HF ones, carries
+   `num_loops`/`skip_loop_final_norm`, and handles a model without the q/k
+   norm. `test_convert.py` proves the GGUF source converts to exactly the
+   same `.apm` as a safetensors checkpoint of the same weights.
+   The full conversion of the release is the remaining step; the .apm is
+   ~4.2 GB and building it wants ~6 GB of RAM, which the machine gives it
+   when the owner's own work is not holding it.
 
 What is needed to make the student the chain's model
 ----------------------------------------------------
