@@ -16,7 +16,10 @@ whole file; model_id is BLAKE3("ApertureModel/v0" || weights_root).
 """
 
 import json
+import os
+import shutil
 import struct
+import tempfile
 
 import numpy as np
 
@@ -82,6 +85,45 @@ def write(path, config, tensors):
 
 def model_id(weights_root_hex):
     return blake3_hex(b"ApertureModel/v0" + bytes.fromhex(weights_root_hex))
+
+
+class StreamWriter:
+    """An .apm written tensor by tensor: one tensor in memory at a time.
+
+    The header needs every tensor's metadata before the first byte of data, so
+    the data goes to a temporary file and is copied behind the header at the
+    end. The file is exactly what write() produces for the same tensors in the
+    same order - it exists because a 3B model's int8 weights do not fit in a
+    small machine's memory all at once.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.table = []
+        self.offset = 0
+        # Beside the output, not in /tmp: /tmp is a tmpfs on many machines,
+        # so the model's data would be held in RAM rather than on disk.
+        self.data = tempfile.TemporaryFile(dir=os.path.dirname(os.path.abspath(path)) or ".")
+
+    def add(self, name, arr):
+        arr = np.ascontiguousarray(arr)
+        dt = str(arr.dtype)
+        assert dt in DTYPES, (name, dt)
+        self.table.append([name, dt, list(arr.shape), self.offset, arr.nbytes])
+        self.offset += arr.nbytes + _pad(arr.nbytes)
+        self.data.write(arr.astype(arr.dtype.newbyteorder("<"), copy=False).tobytes())
+        self.data.write(b"\0" * _pad(arr.nbytes))
+
+    def close(self, config):
+        header = _canonical({"config": config, "tensors": self.table})
+        prefix = MAGIC + struct.pack("<I", len(header)) + header
+        with open(self.path, "wb") as f:
+            f.write(prefix + b"\0" * _pad(len(prefix)))
+            self.data.seek(0)
+            shutil.copyfileobj(self.data, f)
+        self.data.close()
+        root = blake3_file(self.path)
+        return root, model_id(root)
 
 
 def read(path):

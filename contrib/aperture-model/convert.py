@@ -270,7 +270,7 @@ def select_experts(router, keep):
     return [int(e) for e in chosen]
 
 
-def convert(src, out, max_positions=None, experts=None):
+def convert(src, out, max_positions=None, experts=None, progress=False):
     config, tensors = read_checkpoint(src)
     H = config["hidden_size"]
     L = config["num_hidden_layers"]
@@ -304,19 +304,23 @@ def convert(src, out, max_positions=None, experts=None):
             raise SystemExit("the checkpoint has no %s" % name)
         return tensors[name]
 
-    out_tensors = []
+    # Tensor by tensor: a 3B model's int8 weights do not fit in memory whole.
+    writer = apm.StreamWriter(out)
 
     def matrix(name, w):
         q, exps = quantize_matrix(w)
-        out_tensors.append((name + ".q", q))
-        out_tensors.append((name + ".s", exps))
+        writer.add(name + ".q", q)
+        writer.add(name + ".s", exps)
+        if progress:
+            print("converted %s" % name, file=sys.stderr, flush=True)
 
     def norm(name, w):
-        out_tensors.append((name, np.rint(np.asarray(w, dtype=np.float64) * ONE).astype(np.int64)))
+        writer.add(name, np.rint(np.asarray(w, dtype=np.float64) * ONE).astype(np.int64))
 
     q_embed, s_embed = quantize_embedding(get("model.embed_tokens.weight"))
-    out_tensors.append(("embed.q", q_embed))
-    out_tensors.append(("embed.s", s_embed))
+    writer.add("embed.q", q_embed)
+    writer.add("embed.s", s_embed)
+    del q_embed, s_embed
 
     for l in range(L):
         p = "model.layers.%d." % l
@@ -351,11 +355,12 @@ def convert(src, out, max_positions=None, experts=None):
     # The head is named differently from the layers: the profile reads
     # lm_head.weight and lm_head.scale (intmodel.cpp, Init).
     q_head, e_head = quantize_matrix(get("lm_head.weight"))
-    out_tensors.append(("lm_head.weight", q_head))
-    out_tensors.append(("lm_head.scale", e_head))
+    writer.add("lm_head.weight", q_head)
+    writer.add("lm_head.scale", e_head)
+    del q_head, e_head
     cos, sin = rope_tables(D, theta, max_positions)
-    out_tensors.append(("rope.cos", cos))
-    out_tensors.append(("rope.sin", sin))
+    writer.add("rope.cos", cos)
+    writer.add("rope.sin", sin)
 
     apm_config = {
         "arch": "qwen3-decoder",
@@ -389,7 +394,7 @@ def convert(src, out, max_positions=None, experts=None):
         if "model.layers.0.mlp.shared_expert.gate_proj.weight" in tensors:
             apm_config["shared_expert_intermediate_size"] = int(tensors["model.layers.0.mlp.shared_expert.gate_proj.weight"].shape[0])
             apm_config["shared_expert_gate"] = 1 if "model.layers.0.mlp.shared_expert_gate.weight" in tensors else 0
-    root, mid = apm.write(out, apm_config, out_tensors)
+    root, mid = writer.close(apm_config)
     print("weights root %s" % root)
     print("model id     %s" % mid)
     return root, mid
@@ -419,8 +424,9 @@ def main():
     ap.add_argument("--sample", default=None, help="report the model's bits per byte on this text")
     ap.add_argument("--experts", type=int, default=None,
                     help="keep this many experts (the largest router norm); default: all")
+    ap.add_argument("--progress", action="store_true", help="print each converted tensor to stderr")
     args = ap.parse_args()
-    convert(args.source, args.out, args.max_positions, args.experts)
+    convert(args.source, args.out, args.max_positions, args.experts, args.progress)
     print("written to %s" % args.out)
     if args.sample:
         report(args.out, args.sample)
