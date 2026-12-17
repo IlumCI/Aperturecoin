@@ -35,6 +35,29 @@ and all of these now exist:
 A mainnet node starts with the two files and reaches height 0
 (`UpdateTip: new best=15c311... height=0`).
 
+Producing the epoch's artifacts
+------------------------------
+
+The two files a node needs, and the parameters that pin them:
+
+1. **The tokenizer.** The student's `tokenizer.json` (from its HF repository).
+   The published Nanbeige one matches the GGUF's vocabulary exactly through
+   its 166,107 shared ids; the final GGUF adds 37 specials.
+2. **The corpus.** The teacher serves an OpenAI-compatible endpoint
+   (`llama-server -m <teacher.gguf> --port 8080 --jinja`), then
+   `contrib/aperture-model/distill.py corpus --teacher-url http://127.0.0.1:8080/v1
+   --teacher-model <name> --prompts <prompts.txt> --tokenizer-json <tokenizer.json>
+   --out corpus.bin --max-new 256`.
+   The printed root is `powV3CorpusRoot`; the sequence count is `powV3CorpusLen`.
+   The teacher's reasoning trace is part of the text.
+3. **The student.** `contrib/aperture-model/convert.py --source <student.gguf>
+   --out <student.apm>` (streams, so a 3B model fits in a few GB of RAM). The
+   printed root is `powV3WeightsRoot`.
+4. **The parameters.** `distill.py epoch --corpus corpus.bin --student student.apm
+   --batch-size 8 --seed <hex>` prints the `CMainParams` lines.
+5. **The node.** `-powv3model=<student.apm> -powv3corpus=<corpus.bin>`; it
+   checks both against the parameters and refuses anything else.
+
 The genesis timestamp
 ---------------------
 
@@ -74,12 +97,22 @@ still open.
   ASERT, so the genesis time cannot make the first block impossible.
 - *The first block's time.* Handled: it must exceed the genesis, which is now
   Dec 25; the window is after it.
-- *The forward pass per block.* **Open, unmeasured.** Every block attempt runs
-  the epoch model over the batch on every miner and node, and the GPU miner
-  accelerates only the weight matmuls. If one forward takes longer than 120 s
-  on a launch machine, the interval is bounded by it - ASERT can lower the
-  difficulty but not the forward's cost. Measure it before launch (it needs a
-  connected node: `getblocktemplate` refuses without a peer on mainnet).
+- *The forward pass per block.* **Open, and now half measured.** Every block
+  attempt runs the epoch model over the batch on every miner and node, and
+  the GPU miner accelerates only the weight matmuls. If one forward takes
+  longer than 120 s on a launch machine, the interval is bounded by it -
+  ASERT can lower the difficulty but not the forward's cost.
+  *The memory* (measured 2026-12-17, `contrib/bench/epoch_forward.py`): the
+  forward keeps a full `LayerCache` per layer per pass - the int64
+  activations, q/k/v, the attention probabilities, the FFN intermediates -
+  so on the epoch model it climbed until the 15.7 GB machine was 90% full
+  with the run still going, and it was stopped. A miner wants 16 GB or more,
+  and a 32 GB box is comfortable. A trace-only forward (the PoW needs the
+  quantized inputs, not the backward's caches) would cut most of it, and is
+  the shape of a fix if the fleet is small-memory.
+  *The time* is still unmeasured: it was not allowed to finish. Run the
+  harness on a machine with headroom (it needs a connected node:
+  `getblocktemplate` refuses without a peer on mainnet).
 - *Early-chain reorgs.* Inherent: block 1 is at the minimum difficulty, so
   early blocks are cheap to replace. A checkpoint later, or waiting, is the
   mitigation; the model forward is the real cost of an attempt.
