@@ -191,9 +191,9 @@ public:
         m_assumed_blockchain_size = 1;
         m_assumed_chain_state_size = 1;
 
-        genesis = CreateGenesisBlock(1798761600, 7804, 0x1f0fffff, 1, 50 * COIN);
+        genesis = CreateGenesisBlock(1798156800, 2426, 0x1f0fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x267dc5c886b8ee86bb563c6f20e4ffabfbfe1d86499d88c50b413278b0cc9fb9"));
+        assert(consensus.hashGenesisBlock == uint256S("0x15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074"));
         assert(genesis.hashMerkleRoot == uint256S("0x96d0d20442ee84e71f6b072b9c141f93503ded31e9249ae020cc8c497d8ec718"));
 
         // DNS seeds are operated by the community (doc/seeder-runbook.md) and
@@ -313,9 +313,9 @@ public:
         m_assumed_blockchain_size = 1;
         m_assumed_chain_state_size = 1;
 
-        genesis = CreateGenesisBlock(1798761601, 474, 0x1f0fffff, 1, 50 * COIN);
+        genesis = CreateGenesisBlock(1798156801, 12491, 0x1f0fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x9cf7fd5d9702d5f036156751aea5d7f167f3da4c4f52862644fdce9733646e72"));
+        assert(consensus.hashGenesisBlock == uint256S("0x3599131113ab9a3b78b21e9abb1b47fe11ced745f96f04dc1e8f1ac37a5323dd"));
         assert(genesis.hashMerkleRoot == uint256S("0x96d0d20442ee84e71f6b072b9c141f93503ded31e9249ae020cc8c497d8ec718"));
 
         vSeeds.clear();

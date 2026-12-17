@@ -313,7 +313,7 @@ if __name__ == '__main__':
     if 'netmagic' not in settings:
         settings['netmagic'] = 'a9c3e1d7'
     if 'genesis' not in settings:
-        settings['genesis'] = '267dc5c886b8ee86bb563c6f20e4ffabfbfe1d86499d88c50b413278b0cc9fb9'
+        settings['genesis'] = '15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074'
     if 'input' not in settings:
         settings['input'] = 'input'
     if 'hashlist' not in settings:

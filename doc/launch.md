@@ -4,9 +4,10 @@ Launch checklist
 Status: **the code is ready to run a v3 chain; the chain's own parameters
 are not set.** This is the list of what has to be true before a public
 launch, grounded in what the node actually checks (`src/init.cpp`,
-`src/chainparams.cpp`). The target is 2027-01-01; nothing here is dated by
-the code, so the list can be worked in any order except where it says
-otherwise.
+`src/chainparams.cpp`). The launch window is 2026-12-26 to 12-30 (the owner's
+decision of 2026-12-17: the holiday dates are an operational risk if
+something goes wrong); nothing here is dated by the code, so the list can be
+worked in any order except where it says otherwise.
 
 What a node needs to start on mainnet
 ------------------------------------
@@ -33,7 +34,7 @@ and the node refuses to start until all of these exist:
    multisig in `doc/devfund.md`. (Testnet still carries the placeholder.)
 5. The genesis parameters: the timestamp and the mined nonce, with the pinned
    `hashGenesisBlock` asserts updated (`contrib/genesis/README.md`) - done,
-   2026-12-16, for the New Year's timestamp.
+   re-mined 2026-12-17 for the launch window.
 
 The development fund script is a chain parameter, not part of the genesis
 block, so the ceremony and the genesis re-mine are independent - both just
@@ -43,19 +44,21 @@ script was in the genesis coinbase; it is not.)
 The genesis timestamp
 ---------------------
 
-It is `nTime` in `CreateGenesisBlock(...)` in `CMainParams`. For a New
-Year's launch the natural value is **2027-01-01 00:00:00 UTC, 1798761600**.
-It has to be in the past when the first block is mined (the first block's
-time must exceed it), so it is a birthday, not a deadline. Testnet uses one
-second later by convention.
+It is `nTime` in `CreateGenesisBlock(...)` in `CMainParams`. It has to be in
+the past when the first block is mined (the first block's time must exceed
+it, through the median time past), so it is a birthday, not a deadline.
+Testnet uses one second later by convention.
 
-**Set (2026-12-16):** mainnet `1798761600` (nonce 7804, genesis
-`267dc5c886b8ee86bb563c6f20e4ffabfbfe1d86499d88c50b413278b0cc9fb9`), testnet
-`1798761601` (nonce 474, genesis
-`9cf7fd5d9702d5f036156751aea5d7f167f3da4c4f52862644fdce9733646e72`), mined
-with `contrib/genesis/mine_genesis.py`. The genesis coinbase message is
-shared with regtest, so it was left unchanged. It can be re-mined if the
-date changes: a birthday, not a commitment.
+**Set (2026-12-17):** mainnet `1798156800` (2026-12-25 00:00:00 UTC, nonce
+2426, genesis
+`15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074`),
+testnet `1798156801` (nonce 12491, genesis
+`3599131113ab9a3b78b21e9abb1b47fe11ced745f96f04dc1e8f1ac37a5323dd`), mined
+with `contrib/genesis/mine_genesis.py`. It was re-mined from New Year's when
+the launch moved into December: a first block cannot precede the genesis, so
+the birthday has to be before the earliest launch date. The genesis coinbase
+message is shared with regtest, so it was left unchanged. It can be re-mined
+again if the date changes: a birthday, not a commitment.
 
 Consensus work still open
 -------------------------
