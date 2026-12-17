@@ -28,18 +28,22 @@ The model
 The published artifact
 ----------------------
 
-`ApertureInstitute/RexZar` (fetched 2026-12-16 to
-`/home/lummy/models/RexZar/rexzar-v2-q4km.gguf`), from its GGUF metadata:
+`ApertureInstitute/RexZar` (v2 fetched 2026-12-16, the final fetched
+2026-12-17 to `/home/lummy/models/RexZar/rexzar-final-q4km.gguf`), from its
+GGUF metadata:
 
-- two files, `rexzar-q4km.gguf` and `rexzar-v2-q4km.gguf`, 2,574,806,528 bytes
-  each (Q4_K_M), 4.17B parameters including the embedding and the untied head;
+- the release is `rexzar-final-q4km.gguf`, 2,574,810,944 bytes (Q4_K_M),
+  4.17B parameters including the embedding and the untied head; earlier
+  files are `rexzar-q4km.gguf`, `rexzar-v2-q4km.gguf` and `rexzar-v3-q4km.gguf`.
+  The final differs from v2 only in its tokenizer (below) and in writing the
+  tensor shapes padded to 4-D;
 - architecture `nanbeige`, 22 blocks, hidden 3072, FFN 10752, 48 attention
   heads, 8 KV heads, head dim 128 (key and value), rope theta 1.2e8, RMSNorm
   eps 1e-5, context 524,288;
 - `num_loops = 2`, `skip_loop_final_norm = false`;
-- vocabulary 166,144 in the embedding, the tokenizer 166,107 entries of
-  SentencePiece (`tokenizer.ggml.model = llama`), bos/eos `<|im_start|>` /
-  `<|im_end|>`;
+- vocabulary 166,144 in the embedding; the final's tokenizer has all 166,144
+  entries (v2 had 166,107), SentencePiece (`tokenizer.ggml.model = llama`),
+  bos/eos `<|im_start|>` / `<|im_end|>`;
 - no `q_norm`/`k_norm` tensors, no attention output gate, no MoE, no DeltaNet -
   all 22 layers are plain GQA + SwiGLU.
 
