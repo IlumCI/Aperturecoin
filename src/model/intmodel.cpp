@@ -908,12 +908,26 @@ std::vector<int64_t> IntModel::Logits(std::vector<int64_t> x, size_t T) const
     return out;
 }
 
+void IntModel::RunStack(std::vector<int64_t>& x, size_t rows) const
+{
+    const apm::Config& c = Config();
+    for (uint32_t loop = 0; loop < c.num_loops; ++loop) {
+        for (uint32_t l = 0; l < c.num_hidden_layers; ++l) Layer(l, x, rows);
+        // The final norm between passes; the head's norm is the last one, so
+        // the last pass leaves it to the head (doc/loops.md).
+        if (loop + 1 < c.num_loops && !c.skip_loop_final_norm) {
+            const apm::Tensor& gain = *m_model->Get("norm");
+            for (size_t t = 0; t < rows; ++t) RmsNormRow(&x[t * c.hidden_size], c.hidden_size, gain);
+        }
+    }
+}
+
 uint32_t IntModel::Decode(const std::vector<uint32_t>& ids) const
 {
     const apm::Config& c = Config();
     std::vector<int64_t> x = Tokens(ids);
     const size_t T = x.size() / c.hidden_size;
-    for (uint32_t l = 0; l < c.num_hidden_layers; ++l) Layer(l, x, T);
+    RunStack(x, T);
     const std::vector<int64_t> logits = Logits(std::move(x), T);
     uint32_t best = 0;
     for (size_t v = 1; v < logits.size(); ++v) {
@@ -1788,9 +1802,15 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
     const apm::Config& cfg = ctx.model->GetConfig();
     const size_t H = cfg.hidden_size, QD = cfg.num_attention_heads * cfg.head_dim,
                  FF = cfg.intermediate_size;
-    caches.assign(cfg.num_hidden_layers, LayerCache{});
-    for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-        LayerFwd(ctx, l, x, P, caches[l]);
+    // One cache per layer per pass: the loop shares the weights, not the state.
+    caches.assign(size_t{cfg.num_loops} * cfg.num_hidden_layers, LayerCache{});
+    const size_t trace_start = trace ? trace->size() : 0;
+    for (uint32_t loop = 0; loop < cfg.num_loops; ++loop) {
+        // The trace keeps the last pass's activation per op (doc/loops.md):
+        // the second pass is computed from the first's output, so it proves it.
+        if (trace) trace->resize(trace_start);
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+        LayerFwd(ctx, l, x, P, caches[size_t{loop} * cfg.num_hidden_layers + l]);
         if (!trace) continue;
         const LayerCache& c = caches[l];
         const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
@@ -1818,6 +1838,12 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
         trace->push_back(OpTrace{static_cast<uint16_t>(ffn0 + 0), rows, static_cast<unsigned int>(H), c.g_q});
         trace->push_back(OpTrace{static_cast<uint16_t>(ffn0 + 1), rows, static_cast<unsigned int>(H), c.u_q});
         trace->push_back(OpTrace{static_cast<uint16_t>(ffn0 + 2), rows, static_cast<unsigned int>(FF), c.dn_q});
+        }
+        // The final norm between passes; the head's norm is the last one.
+        if (loop + 1 < cfg.num_loops && !cfg.skip_loop_final_norm) {
+            const apm::Tensor& gain = *ctx.model->Get("norm");
+            for (size_t t = 0; t < P; ++t) RmsNormRow(&x[t * H], H, gain);
+        }
     }
     return true;
 }
@@ -1919,6 +1945,13 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
             return false;
         }
     }
+    // A looped model visits a boundary inside the stack once per pass, so
+    // only the whole stack's ends are unambiguous (doc/loops.md).
+    if (c.num_loops > 1 && !boundaries.empty() &&
+        boundaries != std::vector<uint32_t>{0, c.num_hidden_layers}) {
+        error = "a looped model has no boundary inside the stack";
+        return false;
+    }
     const size_t P = T - 1;
     const std::vector<uint32_t> ids_f(ids.begin(), ids.begin() + P);
 
@@ -1980,10 +2013,23 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
     // profile defines.
     ctx.products = m_products;
 
-    // --- the layers, forward
+    // --- the layers, forward: one cache per layer per pass, and the state and
+    // rms of each inter-pass norm for its backward.
     Mat x = Tokens(ids_f);
-    std::vector<LayerCache> caches(c.num_hidden_layers);
-    for (uint32_t l = 0; l < c.num_hidden_layers; ++l) LayerFwd(ctx, l, x, P, caches[l]);
+    std::vector<LayerCache> caches(size_t{c.num_loops} * c.num_hidden_layers);
+    std::vector<Mat> mid_x;
+    std::vector<std::vector<int64_t>> mid_rms;
+    for (uint32_t loop = 0; loop < c.num_loops; ++loop) {
+        for (uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+            LayerFwd(ctx, l, x, P, caches[size_t{loop} * c.num_hidden_layers + l]);
+        }
+        if (loop + 1 < c.num_loops && !c.skip_loop_final_norm) {
+            mid_x.push_back(x);
+            std::vector<int64_t> rms(P);
+            for (size_t t = 0; t < P; ++t) RmsNormRowFwd(&x[t * H], H, *m_model->Get("norm"), rms[t]);
+            mid_rms.push_back(std::move(rms));
+        }
+    }
 
     // --- the head
     Mat hn = x;
@@ -2022,8 +2068,21 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
     for (size_t t = 0; t < P; ++t)
         RmsNormRowBwd(&dhn[t * H], &x[t * H], *m_model->Get("norm"), H, hn_rms[t], &dx[t * H]);
 
-    // --- the layers, backward
-    for (uint32_t l = c.num_hidden_layers; l-- > 0;) LayerBwd(ctx, l, dx, P, caches[l], raw);
+    // --- the layers, backward: the passes in reverse, and the inter-pass
+    // norm's backward between them
+    for (uint32_t loop = c.num_loops; loop-- > 0;) {
+        for (uint32_t l = c.num_hidden_layers; l-- > 0;) {
+            LayerBwd(ctx, l, dx, P, caches[size_t{loop} * c.num_hidden_layers + l], raw);
+        }
+        if (loop > 0 && !c.skip_loop_final_norm) {
+            Mat norm_dx(P * H);
+            for (size_t t = 0; t < P; ++t) {
+                RmsNormRowBwd(&dx[t * H], &mid_x[loop - 1][t * H], *m_model->Get("norm"), H,
+                              mid_rms[loop - 1][t], &norm_dx[t * H]);
+            }
+            dx = std::move(norm_dx);
+        }
+    }
 
     // --- the embedding's gradient
     // x = rdiv(eq * es, 2^14), so the gradient of eq is dx * es / 2^30.
@@ -2041,6 +2100,25 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
     raw.push_back(RawGrad{"embed", static_cast<uint32_t>(V), static_cast<uint32_t>(H), demb});
 
     // --- the quantization
+    // The loop shares the weights, so the passes' raw gradients add first -
+    // the same result as differentiating the summed loss, before the
+    // (linear) quantization.
+    if (c.num_loops > 1) {
+        std::map<std::string, size_t> seen;
+        std::vector<RawGrad> merged;
+        merged.reserve(raw.size());
+        for (RawGrad& r : raw) {
+            const auto it = seen.find(r.name);
+            if (it == seen.end()) {
+                seen.emplace(r.name, merged.size());
+                merged.push_back(std::move(r));
+            } else {
+                Mat& into = merged[it->second].v;
+                for (size_t k = 0; k < into.size(); ++k) into[k] += r.v[k];
+            }
+        }
+        raw = std::move(merged);
+    }
     grads.clear();
     for (const RawGrad& r : raw) {
         Gradient g;
@@ -2273,7 +2351,8 @@ TinyTensors BuildTinyTensors(Xof& xof, uint32_t linear_period, uint32_t qk_norm)
 }
 
 /** The .apm image: the header and the tensors. */
-std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t linear_period, uint32_t qk_norm)
+std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t linear_period, uint32_t qk_norm,
+                                        uint32_t num_loops = 1)
 {
     const TinyTensors t = BuildTinyTensors(xof, linear_period, qk_norm);
     const unsigned char bytes_tok[] = {'b', 'y', 't', 'e', 's'};
@@ -2289,6 +2368,8 @@ std::vector<unsigned char> BuildTinyImage(Xof& xof, uint32_t seed, uint32_t line
     }
     header += strprintf("\"max_positions\":%u,", t.MAXPOS);
     header += strprintf("\"num_attention_heads\":%u,\"num_hidden_layers\":%u,\"num_key_value_heads\":%u,", t.NH, t.L, t.KV);
+    // Only when not the default: the existing fixtures' ids must not change.
+    if (num_loops != 1) header += strprintf("\"num_loops\":%u,", num_loops);
     header += "\"pooling\":\"decoder\",\"profile\":\"aperture-int-v1\",";
     if (!qk_norm) header += "\"qk_norm\":0,";
     header += strprintf("\"qmax\":%d,\"source\":\"%s(seed=%u)\",\"tokenizer\":\"bytes\",", QMAX,
@@ -2432,7 +2513,7 @@ std::vector<unsigned char> BuildTinyMoEModel(uint32_t seed)
     return out;
 }
 
-std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm)
+std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm, uint32_t num_loops)
 {
     // The XOF seed matches the Python reference's
     // BLAKE3-XOF("ApertureTinyDecoder/v1" || seed as u32 LE).
@@ -2441,7 +2522,7 @@ std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm
     WriteLE32(sb, seed);
     xs.insert(xs.end(), sb, sb + 4);
     Xof xof(xs);
-    return BuildTinyImage(xof, seed, 0, qk_norm);
+    return BuildTinyImage(xof, seed, 0, qk_norm, num_loops);
 }
 
 std::vector<unsigned char> BuildTinyHybridModel(uint32_t seed)

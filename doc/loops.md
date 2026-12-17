@@ -1,11 +1,19 @@
 The student's loops
 ===================
 
-Status: **design, 2026-12-16.** Nanbeige4.3-3B runs its stack twice over the
-same weights (`num_loops: 2`), and the profile has no loop. This is the last
-architecture gap for the student besides its tokenizer. It is written down
-before it is built because it touches three things at once: the forward, the
-backward, and the proof of work's op trace.
+Status: **implemented, 2026-12-17.** `num_loops` and `skip_loop_final_norm`
+are `.apm` config fields; the forward (`IntModel::RunStack`), the trace (the
+last pass's activation per op), the backward (the shared weights' gradients
+summed), and the one-stage rule are in both implementations, with the looped
+decoder's logits, trace and gradient hashes pinned in
+`test_intprofile.py` and `src/test/modelprofile_tests.cpp`. The design below
+is kept as written, because it is why each rule is what it is.
+
+Nanbeige4.3-3B runs its stack twice over the same weights
+(`num_loops: 2`), and the profile had no loop. This was the last architecture
+gap for the student besides its tokenizer. It was written down before it was
+built because it touches three things at once: the forward, the backward, and
+the proof of work's op trace.
 
 The model's semantics, from `modeling_nanbeige.py`
 --------------------------------------------------

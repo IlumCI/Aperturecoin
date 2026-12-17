@@ -190,6 +190,9 @@ bool Model::Parse(std::string& error)
     m_config.attention_output_gate = num("attention_output_gate");
     // Absent means on: every model before this field had the q/k norm.
     m_config.qk_norm = cfg["qk_norm"].isNum() ? num("qk_norm") : 1;
+    // Absent means one pass: every model before this field ran once.
+    m_config.num_loops = cfg["num_loops"].isNum() ? num("num_loops") : 1;
+    m_config.skip_loop_final_norm = num("skip_loop_final_norm");
     m_config.num_hidden_layers = num("num_hidden_layers");
     m_config.num_attention_heads = num("num_attention_heads");
     m_config.num_key_value_heads = num("num_key_value_heads");

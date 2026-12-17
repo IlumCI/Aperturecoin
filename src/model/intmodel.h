@@ -134,6 +134,13 @@ public:
     /** The forward pass as single steps. x is T x hidden_size, Q16. */
     bool ValidInput(const std::vector<uint32_t>& ids) const;
     std::vector<int64_t> Tokens(const std::vector<uint32_t>& ids) const;
+    /**
+     * The stack over x: every layer, num_loops times, with the final norm
+     * between passes unless the model defers it (doc/loops.md). The decoder
+     * head's norm is the last one; this does not run the head.
+     */
+    void RunStack(std::vector<int64_t>& x, size_t rows) const;
+
     void Layer(uint32_t l, std::vector<int64_t>& x, size_t T, std::vector<OpTrace>* trace = nullptr,
                std::vector<std::vector<int64_t>>* op_inputs = nullptr) const;
 
@@ -344,7 +351,7 @@ private:
  * (doc/protocol-model-v3.md, regtest). The same shape as the v0 tiny model,
  * plus the decoder head, and the weight scales are powers of two.
  */
-std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm = 1);
+std::vector<unsigned char> BuildTinyDecoderModel(uint32_t seed, uint32_t qk_norm = 1, uint32_t num_loops = 1);
 
 /**
  * The tiny hybrid fixture: the same decoder, with the first layer linear

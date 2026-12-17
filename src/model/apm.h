@@ -59,6 +59,13 @@ struct Config {
      * a model without them (Nanbeige, Llama-shaped) writes 0.
      */
     uint32_t qk_norm{1};
+    /**
+     * The loop: the stack runs num_loops times over the same weights, with
+     * the final norm between passes unless skip_loop_final_norm defers it to
+     * the end (doc/loops.md).
+     */
+    uint32_t num_loops{1};
+    uint32_t skip_loop_final_norm{0};
     int qmax{0};
 
     /** Whether layer `l` is linear attention (doc/protocol-model-v3.md). */

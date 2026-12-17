@@ -62,11 +62,12 @@ What it does not
 
 1. **No per-head q/k norm - done.** The `qk_norm` flag switches them off, and
    a model without the tensors is pinned in both implementations.
-2. **The loop.** Either the profile grows a `num_loops` field (the whole
-   stack repeated, with the norm rule the model specifies), or the `.apm`
-   unrolls it into 44 layers with the weights written twice - which doubles
-   the file to ~6 GB and is only bit-exact if the loop is a plain repeat
-   with no norm between passes. The first is the honest one.
+2. **The loop - done** (`doc/loops.md`, 2026-12-17). The profile has
+   `num_loops` and `skip_loop_final_norm`; the forward, the op trace and the
+   backward run the stack repeatedly in both implementations, a looped model
+   runs as one stage, and the gradient of a shared weight is the sum of the
+   passes'. The unrolled alternative was rejected: it doubles the file and
+   is not bit-exact with the norm between passes.
 3. **The tokenizer.** 166144 entries of BPE; the chain's is bytes. The same
    gap the Felixitas conversion has, and the same decision: a byte tokenizer
    is free but the model was not trained on it.

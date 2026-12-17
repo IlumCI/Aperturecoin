@@ -128,8 +128,109 @@ BACKWARD_GOLDEN = {
 }
 
 
+# The looped backward (tiny_decoder_model(1, num_loops=2), "ApertureCoin"):
+# the shared weights' gradients are the sum of the two passes.
+LOOP_BACKWARD_GOLDEN = {
+    "embed": "4fd1064af8da104558854a7d1cdb51744938f2819aebedaa3005982980b5c904",
+    "layers.0.down_proj": "ce575b0ba317bb54a6fa632651d5acb64080894f5673af6fed61b93081830be1",
+    "layers.0.gate_proj": "7a09adad634a11b9070022649b6b24a3a7bcaa754c7c06da20df128307c60932",
+    "layers.0.k_proj": "7cc774b162267d7b48c64eb05d80e7a4b7141c67067f49480d687632299db13e",
+    "layers.0.o_proj": "f38dbe72404089557ac0afedcc9d1dc886e6c7e2e23ec91875f3225d6f74463e",
+    "layers.0.q_proj": "ec92aad721078d0e14b56a4a35a74bff200af5d0327366eb0d870bd241ec5763",
+    "layers.0.up_proj": "ea994872b2baec3a6d4b5a471cca15826b769d6e497c4c12b0f78c4219363b23",
+    "layers.0.v_proj": "d8a739b9992ffd84ba5e2da6d3bf0339babd0a89066719bd24d8582fa7deb419",
+    "layers.1.down_proj": "5c1653e3bf78a0f7b22f15dcc677da38f03887c91e04735a419e52f15e238cea",
+    "layers.1.gate_proj": "8b74e4cab302204e74a5a8f2ccfbc49ad2b8bdc9c03a0587e7335323892868e7",
+    "layers.1.k_proj": "08f026f785dfb2bc9d2b31ece77f16f6a91d4b21926b90171529f61484934650",
+    "layers.1.o_proj": "37e38be10b4ea065f500d70f49bac21e867d79c93224056120b1b9aecd286b45",
+    "layers.1.q_proj": "bacc205555017b263b3e2f0f5386c96199d6ab1c94112a5a9e75a760725628f3",
+    "layers.1.up_proj": "fed4b7eee723543b5b06aad446784a7e78f64e885dc83d521838b5ee10c27102",
+    "layers.1.v_proj": "a7ea6727fb6259b81647dc846ccb6321d58c4d095e542967c04a736537faf0fd",
+    "lm_head": "e837d941d8a17c31b95e7f54a5fdef00ba288cc7273a12ca7013277886199102",
+}
+
+
 def ids_of(text):
     return list(text.encode()) + [256]
+
+
+def head_logits(model, x):
+    """The decoder head's logits for the last token of the hidden state x."""
+    last = I.rmsnorm(x[-1:], model.t["norm"])
+    q, m = I.quantize_groups(last)
+    wq, ws = model.head_weights()
+    return I.weight_matmul(q, m, wq, ws)[0]
+
+
+class LoopTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+
+    def path(self, name):
+        return os.path.join(self.dir.name, name)
+
+    def test_the_loop_composes_the_stack(self):
+        # Two loops: the stack, the norm, the stack, and the head's norm.
+        tiny_decoder_model(self.path("looped.apm"), seed=1, num_loops=2)
+        model = IntModel(self.path("looped.apm"))
+        ids = ids_of("ApertureCoin")
+        T = len(ids)
+        mask = np.tril(np.ones((T, T), dtype=bool))
+        x = model._stack(model.tokens(ids), mask, T)
+        x = I.rmsnorm(x, model.t["norm"])
+        x = model._stack(x, mask, T)
+        self.assertTrue(np.array_equal(model.logits(ids), head_logits(model, x)))
+
+    def test_the_looped_trace_is_one_entry_per_op(self):
+        # The trace keeps the last pass's activation per op, so it is exactly
+        # one entry per op, in the model's op order.
+        tiny_decoder_model(self.path("looped-trace.apm"), seed=1, num_loops=2)
+        model = IntModel(self.path("looped-trace.apm"))
+        trace = model.training_trace(ids_of("ApertureCoin"))
+        self.assertEqual([op for op, _, _, _ in trace], list(range(len(model.op_d_ins()))))
+
+    def test_a_boundary_inside_the_loop_is_refused(self):
+        tiny_decoder_model(self.path("looped-boundary.apm"), seed=1, num_loops=2)
+        model = IntModel(self.path("looped-boundary.apm"))
+        with self.assertRaises(AssertionError):
+            model.training_trace(ids_of("ApertureCoin"), boundaries=[1])
+        # The whole stack's ends are unambiguous.
+        trace, blocks = model.training_trace(ids_of("ApertureCoin"), boundaries=[0, 2])
+        self.assertEqual(len(blocks), 2)
+
+    def test_the_looped_backward_golden(self):
+        tiny_decoder_model(self.path("looped-bwd.apm"), seed=1, num_loops=2)
+        model = IntModel(self.path("looped-bwd.apm"))
+        ids = ids_of("ApertureCoin")
+        # The target of each position is the token that follows it.
+        grads = model.backward(ids, ids[1:] + [0])
+        self.assertEqual(sorted(grads), sorted(LOOP_BACKWARD_GOLDEN))
+        for name, want in LOOP_BACKWARD_GOLDEN.items():
+            q, exps = grads[name]
+            self.assertEqual(hash_gradient(name, q.shape[0], q.shape[1], q, exps), want, name)
+
+    def test_the_loop_without_its_final_norm_is_the_unrolled_stack(self):
+        # skip_loop_final_norm: two passes over L layers are 2L layers with the
+        # weights repeated, one pass - the same computation, and a check that
+        # the loop repeats exactly the stack and nothing else.
+        tiny_decoder_model(self.path("skip.apm"), seed=1, num_loops=2, skip_loop_final_norm=True)
+        config, tensors = apm.read(self.path("skip.apm"))
+        L = config["num_hidden_layers"]
+        unrolled = dict(config)
+        unrolled["num_hidden_layers"] = 2 * L
+        del unrolled["num_loops"]
+        del unrolled["skip_loop_final_norm"]
+        repeated = []
+        for name, value in tensors.items():
+            repeated.append((name, value))
+            parts = name.split(".")
+            if parts[0] == "layers":
+                repeated.append(("layers.%d.%s" % (L + int(parts[1]), ".".join(parts[2:])), value))
+        apm.write(self.path("unrolled.apm"), unrolled, repeated)
+        ids = ids_of("ApertureCoin")
+        self.assertTrue(np.array_equal(IntModel(self.path("skip.apm")).logits(ids),
+                                       IntModel(self.path("unrolled.apm")).logits(ids)))
 
 
 class IntProfileTest(unittest.TestCase):

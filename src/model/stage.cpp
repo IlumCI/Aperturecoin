@@ -68,8 +68,20 @@ bool RunStage(const IntModel& model, const Stage& stage, std::vector<int64_t>& x
     result.rows = rows;
     result.cols = cols;
     result.input_root = HashBoundary(x, rows, cols);
-    for (uint32_t l = stage.first; l < stage.last; ++l)
-        model.Layer(l, x, rows);
+    if (c.num_loops > 1) {
+        // A looped model visits a layer range once per pass, so a boundary
+        // inside the stack would happen twice: it runs as one stage covering
+        // every layer, and the boundary is the embedding's and the final
+        // state's (doc/loops.md).
+        if (stage.first != 0 || stage.last != c.num_hidden_layers) {
+            error = "a looped model runs on one stage covering every layer";
+            return false;
+        }
+        model.RunStack(x, rows);
+    } else {
+        for (uint32_t l = stage.first; l < stage.last; ++l)
+            model.Layer(l, x, rows);
+    }
     result.output_root = HashBoundary(x, rows, cols);
     return true;
 }

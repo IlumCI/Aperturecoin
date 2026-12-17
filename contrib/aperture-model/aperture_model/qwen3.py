@@ -145,7 +145,7 @@ def tiny_moe_model(out_path, seed=1):
     return apm.write(out_path, cfg, tensors)
 
 
-def tiny_decoder_model(out_path, seed=1, qk_norm=True):
+def tiny_decoder_model(out_path, seed=1, qk_norm=True, num_loops=1, skip_loop_final_norm=False):
     """Deterministic random-weight decoder model, for regtest and test vectors.
 
     Same shape as tiny_model, under the v1 profile (doc/protocol-model-v3.md):
@@ -165,6 +165,12 @@ def tiny_decoder_model(out_path, seed=1, qk_norm=True):
     }
     if not qk_norm:
         config["qk_norm"] = 0
+    # Only written when not the default, so the existing fixtures' configs -
+    # and so their model ids - do not change.
+    if num_loops != 1:
+        config["num_loops"] = num_loops
+    if skip_loop_final_norm:
+        config["skip_loop_final_norm"] = 1
     tensors = []
 
     def weight(name, dout, din, qmax, exponent_scale=True):
@@ -512,14 +518,10 @@ class IntModel:
                 y[t, hh * DV:(hh + 1) * DV] = I.rdiv(row * I.silu(zp[t, hh * DV:(hh + 1) * DV]), I.ONE)
         return y
 
-    def logits(self, ids):
-        """The decoder head's logits for the last token, one per vocabulary entry."""
+    def _stack(self, x, mask, T):
+        """Every layer once: one pass of the loop (num_loops repeats it)."""
         c = self.c
-        T = len(ids)
-        assert 0 < T <= c["max_positions"]
         H, KV, D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
-        x = self.tokens(ids)
-        mask = np.tril(np.ones((T, T), dtype=bool))
         for i in range(c["num_hidden_layers"]):
             p = f"layers.{i}."
             h = I.rmsnorm(x, self.t[p + "input_norm"])
@@ -544,6 +546,22 @@ class IntModel:
                 x = x + self.linear(out.reshape(T, H * D), p + "o_proj")
             h = I.rmsnorm(x, self.t[p + "post_norm"])
             x = x + self.mlp(h, p)
+        return x
+
+    def logits(self, ids):
+        """The decoder head's logits for the last token, one per vocabulary entry."""
+        c = self.c
+        T = len(ids)
+        assert 0 < T <= c["max_positions"]
+        x = self.tokens(ids)
+        mask = np.tril(np.ones((T, T), dtype=bool))
+        n_loops = c.get("num_loops", 1)
+        for loop in range(n_loops):
+            x = self._stack(x, mask, T)
+            # The final norm sits at the end of every pass, except when the
+            # model defers it: the head then supplies the last one.
+            if loop + 1 < n_loops and not c.get("skip_loop_final_norm", 0):
+                x = I.rmsnorm(x, self.t["norm"])
         # The last token's hidden state, normalized, then the decoder head. There
         # is no pooling and no max-abs scaling under the decoder profile.
         last = I.rmsnorm(x[-1:], self.t["norm"])
@@ -623,6 +641,9 @@ class IntModel:
         if boundaries is not None:
             assert all(0 <= b <= c["num_hidden_layers"] for b in boundaries), "a boundary is outside the model"
             assert all(a < b for a, b in zip(boundaries, boundaries[1:])), "boundaries are not ascending"
+            # A looped model visits a boundary inside the stack once per pass.
+            assert c.get("num_loops", 1) == 1 or list(boundaries) in ([], [0, c["num_hidden_layers"]]), \
+                "a looped model has no boundary inside the stack"
         d_ins = self.op_d_ins()
         P = T - 1
         ids_f = np.asarray(ids)[:P]
@@ -632,33 +653,40 @@ class IntModel:
         blocks = {}
         if boundaries is not None and 0 in boundaries:
             blocks[0] = np.array(x, copy=True)
+        n_loops = c.get("num_loops", 1)
         trace = []
-        for i in range(c["num_hidden_layers"]):
-            base = self.layer_op_base(i)
-            if self.is_linear_layer(i):
-                x, cache = self._linear_attn_train(x, i)
-                for j, one in enumerate(cache["proj_q"]):
-                    trace.append((base + j, P, d_ins[base + j],
-                                  one.reshape(P, d_ins[base + j])))
-                x, cache = self._ffn_fwd(x, i, cache)
-                ffn_base = base + 7
-            else:
-                x, cache = self._layer_fwd(x, i)
-                _, q_q, _, k_q, _, v_q, _ = cache["qkv"]
-                _, o_q, _ = cache["o_proj"]
-                for j, one in enumerate((q_q, k_q, v_q, o_q)):
-                    trace.append((base + j, P, d_ins[base + j],
-                                  one.reshape(P, d_ins[base + j])))
-                ffn_base = base + 4
-            if boundaries is not None and (i + 1) in boundaries:
-                blocks[i + 1] = np.array(x, copy=True)
-            _, _, g_q, _, _, u_q, _ = cache["ffn"]
-            _, dn_q, _ = cache["down_proj"]
-            for j, one in enumerate((g_q, u_q, dn_q)):
-                # The quantization is (T, groups, GROUP); the activation is
-                # (T, d_in), row after row.
-                trace.append((ffn_base + j, P, d_ins[ffn_base + j],
-                              one.reshape(P, d_ins[ffn_base + j])))
+        for loop in range(n_loops):
+            # The trace keeps the last pass's activation per op (doc/loops.md).
+            if loop:
+                trace.clear()
+            for i in range(c["num_hidden_layers"]):
+                base = self.layer_op_base(i)
+                if self.is_linear_layer(i):
+                    x, cache = self._linear_attn_train(x, i)
+                    for j, one in enumerate(cache["proj_q"]):
+                        trace.append((base + j, P, d_ins[base + j],
+                                      one.reshape(P, d_ins[base + j])))
+                    x, cache = self._ffn_fwd(x, i, cache)
+                    ffn_base = base + 7
+                else:
+                    x, cache = self._layer_fwd(x, i)
+                    _, q_q, _, k_q, _, v_q, _ = cache["qkv"]
+                    _, o_q, _ = cache["o_proj"]
+                    for j, one in enumerate((q_q, k_q, v_q, o_q)):
+                        trace.append((base + j, P, d_ins[base + j],
+                                      one.reshape(P, d_ins[base + j])))
+                    ffn_base = base + 4
+                if boundaries is not None and (i + 1) in boundaries:
+                    blocks[i + 1] = np.array(x, copy=True)
+                _, _, g_q, _, _, u_q, _ = cache["ffn"]
+                _, dn_q, _ = cache["down_proj"]
+                for j, one in enumerate((g_q, u_q, dn_q)):
+                    # The quantization is (T, groups, GROUP); the activation is
+                    # (T, d_in), row after row.
+                    trace.append((ffn_base + j, P, d_ins[ffn_base + j],
+                                  one.reshape(P, d_ins[ffn_base + j])))
+            if loop + 1 < n_loops and not c.get("skip_loop_final_norm", 0):
+                x = I.rmsnorm(x, self.t["norm"])
         if boundaries is not None:
             return trace, [blocks[b] for b in boundaries]
         return trace
@@ -1031,15 +1059,23 @@ class IntModel:
         es = np.asarray(self.t["embed.s"][ids_f], dtype=np.int64)
         x = I.rdiv(eq * es[:, None], 1 << (I.WS_SHIFT - I.FRAC))
 
-        # --- the layers
+        # --- the layers: one cache per layer per pass, and the state and rms
+        # of each inter-pass norm for its backward
+        n_loops = c.get("num_loops", 1)
         caches = []
-        for i in range(c["num_hidden_layers"]):
-            if self.is_linear_layer(i):
-                x, cache = self._linear_attn_train(x, i)
-                x, cache = self._ffn_fwd(x, i, cache)
-            else:
-                x, cache = self._layer_fwd(x, i)
-            caches.append(cache)
+        mid = []
+        for loop in range(n_loops):
+            for i in range(c["num_hidden_layers"]):
+                if self.is_linear_layer(i):
+                    x, cache = self._linear_attn_train(x, i)
+                    x, cache = self._ffn_fwd(x, i, cache)
+                else:
+                    x, cache = self._layer_fwd(x, i)
+                caches.append(cache)
+            if loop + 1 < n_loops and not c.get("skip_loop_final_norm", 0):
+                before = np.array(x, copy=True)
+                x, rms = I.rmsnorm_fwd(x, self.t["norm"])
+                mid.append((before, rms))
 
         # --- the head
         hn, hn_rms = I.rmsnorm_fwd(x, self.t["norm"])
@@ -1054,11 +1090,18 @@ class IntModel:
         dhn, dhead = I.weight_matmul_bwd(dlogits, q, m, hn, wq, ws)
         dx = I.rmsnorm_bwd(dhn, x, self.t["norm"], hn_rms)
 
-        # --- the layers, backward
+        # --- the layers, backward: the passes in reverse, the norm between
+        # them too, and the shared weights' gradients summed
         raw = {"lm_head": dhead}
-        for i in reversed(range(c["num_hidden_layers"])):
-            dx, gr = self._layer_bwd(dx, i, caches[i])
-            raw.update(gr)
+        L = c["num_hidden_layers"]
+        for loop in reversed(range(n_loops)):
+            for i in reversed(range(L)):
+                dx, gr = self._layer_bwd(dx, i, caches[loop * L + i])
+                for name, value in gr.items():
+                    raw[name] = raw[name] + value if name in raw else value
+            if loop > 0 and not c.get("skip_loop_final_norm", 0):
+                before, rms = mid[loop - 1]
+                dx = I.rmsnorm_bwd(dx, before, self.t["norm"], rms)
 
         # --- the embedding's gradient
         # x = rdiv(eq * es, 2^14), so the gradient of eq is dx * es / 2^30.
