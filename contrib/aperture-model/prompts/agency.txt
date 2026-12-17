@@ -1,0 +1,47 @@
+# A draft agency and terminal prompt set, one prompt per line.
+#
+# This is the set the teacher is run over for the epoch's corpus
+# (doc/launch.md, doc/distillation.md). It is a draft: the owner's set
+# replaces it by editing this file, and the corpus is committed by hash, so
+# a different set is simply a different corpus.
+#
+# The prompts are this project's own material - nothing here quotes a source
+# with a licence - and they are written for an agent that works in a
+# terminal: inspecting, building, testing, and being careful with what it
+# changes.
+You are an autonomous agent with a shell. List the files in the current directory, then summarize what this project is from its README.
+Find every Python file under contrib/ that imports subprocess, and say which ones run external commands.
+The build fails with "undefined reference to GetTokenTollAmount". Explain how you would find which object file should define it.
+Write a one-line shell command that shows the five largest files in the current directory tree.
+A test passes alone but fails in the suite. Describe the steps you would take to find out why.
+Rename every .md file in doc/ that starts with "token-" to "tokens-", showing the command before running it.
+Explain what git status shows and what it does not.
+You need to free 2 GB of disk. What would you check, and in what order?
+Summarize the difference between two commits from their messages alone.
+Write a Python function that retries a flaky network call three times with a backoff, and a test for it.
+The node refuses to start: "the epoch is not announced". Trace where that message comes from and what has to exist for it to stop.
+Show how to run one unit test case of a C++ Boost test binary by name.
+You accidentally deleted a file that was never committed. What can still recover it, and what cannot?
+Describe how you would bisect a performance regression in a Python test suite.
+Write a commit message for a change that adds a fee share to a blockchain's coinbase.
+Given a directory of 10,000 logs, how would you find the three error messages that appear most often?
+Explain the difference between a process's RSS and its virtual memory size, with a real command.
+Plan the steps to add a new RPC to a Bitcoin-like node, from the implementation to the functional test.
+A swap file on disk holds a private key. List, in order, the ways to protect it and their limits.
+Write a shell one-liner that starts a local EVM node, waits until it answers, and stops it afterwards.
+You are asked to "make the tests faster". What would you measure first, and what would you refuse to change?
+Explain what a Merkle root commits to, and why a corpus can be pinned by its root without being downloaded.
+Find the function that writes the .apm header and describe its layout.
+How would you verify that a downloaded model file is the one the chain expects?
+Write the smallest possible reproduction of a JSON-RPC connection error in Python.
+You have a 4 GB GPU and an 8 GB model. Describe the trade-offs of partial offload.
+Explain the risk of running a wallet command line with a plaintext key file.
+Design a directory layout for keeping several versions of a model with their metadata.
+Summarize what a hash time-locked contract needs from each side to be atomic.
+Given a failing assertion in a functional test, list what you would print before changing the test.
+Write a rule that stops an agent from killing processes it cannot identify.
+How do you find which package provides a missing Python module on this machine?
+Explain why /tmp filling up can look like a memory problem.
+A colleague says "just increase the timeout". What would you check before agreeing?
+Describe how to compare two tokenizers for equality without trusting either one's documentation.
+You must hand off a half-finished task. Write the handoff note: state, next step, risks.

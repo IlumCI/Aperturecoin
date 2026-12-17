@@ -130,27 +130,45 @@ def http_chat(url, model, prompt, max_new, temperature, api_key=None):
         request.add_header("Authorization", "Bearer " + api_key)
     with urllib.request.urlopen(request, timeout=600) as response:
         answer = json.loads(response.read())
-    return answer["choices"][0]["message"]["content"]
+    message = answer["choices"][0]["message"]
+    # A reasoning teacher writes its trace before its answer: both are its
+    # output, so both are the corpus's text, in the order it produced them.
+    reasoning = message.get("reasoning_content") or ""
+    content = message.get("content") or ""
+    return (reasoning + "\n\n" if reasoning else "") + content
 
 
 def cmd_corpus(args):
     prompts = read_prompts(args.prompts)
     if not prompts:
         sys.exit("the prompt file has no prompts")
+    # The corpus's ids index the student's embedding, so they are the
+    # student's tokenizer's. Without one it is UTF-8 bytes, which is the
+    # byte-tokenizer model's space.
+    tokenizer = None
+    if args.tokenizer_json:
+        from tokenizers import Tokenizer
+        tokenizer = Tokenizer.from_file(args.tokenizer_json)
+
+    def ids_of(text):
+        if tokenizer is not None:
+            return tokenizer.encode(text).ids
+        return list(text.encode())
+
     sequences = []
     if args.teacher_url:
         # A served teacher: it only has to produce text, so it may be any
         # model behind an OpenAI-compatible endpoint.
         for prompt in prompts:
             text = http_chat(args.teacher_url, args.teacher_model, prompt, args.max_new, args.temperature, args.api_key)
-            seq = list(prompt.encode()) + list(text.encode())
+            seq = ids_of(prompt + text)
             if len(seq) >= 2:
                 sequences.append(seq)
     else:
         model = IntModel(args.teacher)
         rng = np.random.default_rng(args.seed)
         for prompt in prompts:
-            ids = list(prompt.encode())
+            ids = ids_of(prompt)
             if len(ids) >= model.c["max_positions"]:
                 print("skipping a prompt of %d tokens: it does not fit" % len(ids), file=sys.stderr)
                 continue
@@ -359,6 +377,7 @@ def main():
     c.add_argument("--teacher-model", default="felixitas", help="the served model's name")
     c.add_argument("--api-key", default="", help="the endpoint's bearer token, if it wants one")
     c.add_argument("--prompts", required=True, help="one prompt per line")
+    c.add_argument("--tokenizer-json", default="", help="the student's tokenizer.json (default: UTF-8 bytes)")
     c.add_argument("--out", required=True, help="the corpus file, in its canonical encoding")
     c.add_argument("--max-new", type=int, default=32, help="the most tokens to generate per prompt")
     c.add_argument("--temperature", type=int, default=0, help="Q16 sampling temperature (0 = greedy)")
