@@ -2,14 +2,16 @@
 
 ## Reporting a Vulnerability
 
-To report security issues send an email to contact@github.com/IlumCI/Aperturecoin (not for support).
+Report vulnerabilities privately through GitHub's security advisory form for
+this repository:
 
-The following keys may be used to communicate sensitive information to developers:
+    https://github.com/IlumCI/Aperturecoin/security/advisories/new
 
-| Name | Fingerprint |
-|------|-------------|
-| Charlie Lee | 1A2511E978239E491A096D0A828AC1F94EF26053 |
-| David Burkett | D35621D53A1CC6A3456758D03620E9D387E55666 |
-| Loshan T | C0921846FED0BF4CF28BE1D73B2A6315CD51A673 |
+Please do not open a public issue for a vulnerability. Include what you found,
+how to reproduce it, and the version or commit it affects.
 
-You can import a key by running the following command with that individual’s fingerprint: `gpg --recv-keys "<fingerprint>"` Ensure that you put quotes around fingerprints containing spaces.
+If you need an encrypted channel, say so in the report and a key will be
+arranged before any details are sent.
+
+The source is published so it can be read; a report that is handled before it
+is discussed is worth more than one that is not.
