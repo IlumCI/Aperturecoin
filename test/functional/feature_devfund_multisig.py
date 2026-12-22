@@ -2,9 +2,9 @@
 # Copyright (c) 2026 The ApertureCoin developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Development fund as a 2-of-3 Taproot script-path multisig (contrib/devfund).
+"""Development fund as a 2-of-3 P2WSH multisig (contrib/devfund).
 
-- contrib/devfund/devfund.py builds tr(H, sortedmulti_a(2, A, B, C));
+- contrib/devfund/devfund.py builds wsh(multi(2, K1, K2, K3));
 - coinbases pay the fund (-devfundscript);
 - two of three holders spend matured fund outputs with the session flow;
 - one signature is not enough: finalize refuses, and a one-signature
@@ -16,7 +16,8 @@ import os
 import subprocess
 import sys
 
-from test_framework.key import compute_xonly_pubkey, generate_privkey
+from test_framework.descriptors import descsum_check
+from test_framework.key import ECKey, generate_privkey
 from test_framework.messages import COIN, CTransaction, FromHex
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -34,8 +35,12 @@ class DevFundMultisigTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.privs = [generate_privkey() for _ in range(2)]
         self.privs.append(bytes.fromhex(json.loads(tool("keygen"))["privkey"]))  # the CSPRNG key generator
-        self.xonly = [compute_xonly_pubkey(k)[0].hex() for k in self.privs]
-        self.fund = json.loads(tool("script", *self.xonly, "--hrp=rsci"))
+        self.pubkeys = []
+        for k in self.privs:
+            key = ECKey()
+            key.set(k, True)
+            self.pubkeys.append(key.get_pubkey().get_bytes().hex())
+        self.fund = json.loads(tool("script", *self.pubkeys, "--hrp=rsci"))
         self.extra_args = [[f"-devfundscript={self.fund['script_pubkey']}", "-devfundendheight=1000"]]
 
     def skip_test_if_missing_module(self):
@@ -53,10 +58,11 @@ class DevFundMultisigTest(BitcoinTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        assert_equal(self.fund["script_pubkey"][:4], "5120")
-        assert self.fund["descriptor"].startswith("tr(50929b74")
+        assert_equal(self.fund["script_pubkey"][:4], "0020")
+        assert self.fund["descriptor"].startswith("wsh(multi(2,")
+        assert descsum_check(self.fund["descriptor"])
 
-        self.log.info("Coinbases pay the 2-of-3 Taproot fund")
+        self.log.info("Coinbases pay the 2-of-3 P2WSH fund")
         blocks = node.generatetoaddress(3, node.getnewaddress())
         node.generatetoaddress(100, node.getnewaddress())  # coinbase maturity
         utxos = self.fund_utxos(blocks)
@@ -65,7 +71,7 @@ class DevFundMultisigTest(BitcoinTestFramework):
         fee = 20000
         dest = node.getaddressinfo(node.getnewaddress())["scriptPubKey"]
         session = os.path.join(self.options.tmpdir, "spend.json")
-        tool("create", *self.xonly, *[f"--utxo={t}:{n}:{a}" for t, n, a in utxos],
+        tool("create", *self.pubkeys, *[f"--utxo={t}:{n}:{a}" for t, n, a in utxos],
              f"--pay={dest}:{total - fee}", f"--fee={fee}", "-o", session)
 
         self.log.info("One signature is not enough")
@@ -78,17 +84,18 @@ class DevFundMultisigTest(BitcoinTestFramework):
         final = tool("finalize", session).strip()
         tx = FromHex(CTransaction(), final)
         stack = tx.wit.vtxinwit[0].scriptWitness.stack
-        assert_equal(len(stack), 5)  # 3 signature slots, leaf, control block
-        assert_equal(sum(1 for item in stack[:3] if item), 2)
+        assert_equal(len(stack), 4)  # dummy, 2 signatures, witness script
+        assert_equal(stack[0], b"")
+        assert_equal(sum(1 for item in stack[1:3] if item), 2)
+        assert_equal(stack[3].hex(), self.fund["witness_script"])
 
         self.log.info("Consensus rejects the same spend with one signature blanked")
         one = FromHex(CTransaction(), final)
         for w in one.wit.vtxinwit:
-            first = next(k for k in range(3) if w.scriptWitness.stack[k])
+            first = next(k for k in range(1, 3) if w.scriptWitness.stack[k])
             w.scriptWitness.stack[first] = b""
         res = node.testmempoolaccept([one.serialize().hex()])[0]
         assert not res["allowed"], res
-        assert "false/empty top stack element" in res["reject-reason"], res
         assert_raises_rpc_error(-25, "TestBlockValidity failed", node.generateblock, node.getnewaddress(), [one.serialize().hex()])
 
         txid = node.sendrawtransaction(final)

@@ -16,10 +16,49 @@ model. What it adds on top of that lineage is the point of it: useful work,
 a research market that pays for it, native tokens, and the taxes that fund
 the L1.
 
-Status: **pre-launch.** The launch window is 2026-12-26 to 12-30
+Status: **pre-launch.** Mainnet genesis is 2026-12-25 00:00 UTC
+(`nTime 1798156800`, genesis
+`15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074`), and
+the launch window is 2026-12-26 to 12-30
 ([doc/launch.md](doc/launch.md)). The epoch's artifacts exist - the student
 model and its corpus, both pinned by root in `src/chainparams.cpp` - and a
 mainnet node starts with them.
+
+Joining mainnet
+---------------
+
+The epoch's two files are published ungated in the
+[ApertureInstitute/RexZar](https://huggingface.co/ApertureInstitute/RexZar)
+repository:
+
+- model: [`rexzar-final-q4km.apm`](https://huggingface.co/ApertureInstitute/RexZar/resolve/main/rexzar-final-q4km.apm)
+  (4,213,310,464 bytes)
+- corpus: [`corpus.bin`](https://huggingface.co/ApertureInstitute/RexZar/resolve/main/corpus.bin)
+  (41,193 bytes, SHA-256
+  `028d53c328c5048cd9ba7249f684634e93653d31a8420c7f80148f8e226db9ec`)
+
+Linux x86_64 binaries and `SHA256SUMS` / `SHA256SUMS.asc` are attached to the
+[`v1.0.0.0` release](https://github.com/IlumCI/Aperturecoin/releases/tag/v1.0.0.0).
+Verify the checksums against the release signing key in
+[`contrib/keys/aperture-release-signing-key.asc`](contrib/keys/aperture-release-signing-key.asc)
+(fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`), as described in
+[doc/release-signing.md](doc/release-signing.md), before running anything.
+
+Start a full node or miner with the seed bootstrap peer:
+
+```
+apertured -powv3model=/path/to/rexzar-final-q4km.apm \
+          -powv3corpus=/path/to/corpus.bin \
+          -addnode=seed.aperture.institute:20433
+aperture-cli getblockchaininfo
+```
+
+`seed.aperture.institute:20433` is the only bootstrap peer at launch. The
+seed itself runs `-powv3nopanel` (relay mode): it checks block structure, batch
+and corpus membership, window, stage and proof of work, but not the model
+panel, so miners and full nodes must validate normally. The explorer is at
+<https://explorer.aperture.institute/>. Default ports are P2P 9433 and RPC
+9432.
 
 The epoch
 ---------

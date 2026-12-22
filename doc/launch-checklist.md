@@ -20,9 +20,12 @@ running ahead of several gates on purpose:
   `-addnode=seed.aperture.institute:20433`.
 - **Binaries (section 4):** one signed Linux x86_64 build
   (`aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz` + `SHA256SUMS.asc`,
-  release key fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`) and a
-  separate unsigned bookworm arm64 build for the Pi. Not Guix, not two
-  independent builders, no signed arm64 tarball. No signed git tag.
+  release key fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`),
+  built from tag `v1.0.0.0` in Debian 12 with its loader and runtime
+  libraries bundled so it runs on stock distros, and a separate unsigned
+  bookworm arm64 build from the same tag for the Pi. The git tag `v1.0.0.0`
+  is signed; not Guix, not two independent builders, and no signed arm64
+  tarball.
 - **Testnet soak (section 0-1):** not done. The launch is one epoch
   (RexZar 3B) with full verification on miners, no public soak, and the
   Pi cannot validate the epoch model.

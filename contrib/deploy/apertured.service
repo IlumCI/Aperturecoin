@@ -2,6 +2,7 @@
 Description=ApertureCoin node
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -11,8 +12,8 @@ User=aperture
 ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh
 TimeoutStartSec=infinity
 ExecStart=/usr/local/bin/apertured -datadir=/var/lib/aperture -powv3model=/var/lib/aperture/epoch/student.apm -powv3corpus=/var/lib/aperture/epoch/corpus.bin
-Restart=on-failure
-RestartSec=10
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

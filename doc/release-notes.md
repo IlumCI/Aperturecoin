@@ -82,6 +82,60 @@ The ApertureMatMul ticket machinery it shared stays, because the proof of
 useful work is built on it. Agent mandates and the HTTP 402 payment flows are
 removed as well; their underlying primitives stay.
 
+Getting started on mainnet
+--------------------------
+
+Mainnet genesis is 2026-12-25 00:00 UTC (`nTime 1798156800`, genesis
+`15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074`). The
+launch window is 2026-12-26 to 12-30.
+
+The Linux x86_64 release tarball
+(`aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz`, SHA-256
+`c3ff4d1bd931bcfd2fe8cb42d9292215306fde3f166664e467fa63f0f93d3a1e`) is
+attached to this release with `SHA256SUMS` (covering the tarball and
+`BUILD-INFO.txt`), `SHA256SUMS.asc` and `BUILD-INFO.txt`. It was built from
+tag `v1.0.0.0` in a Debian 12 (bookworm) container and bundles its runtime
+libraries and loader, so it does not depend on the build host's Boost,
+OpenSSL, Berkeley DB or GLIBC versions. Verify the checksum and the signature
+with the release key
+(`D55B36EA18B58C0470B1134A9F6CFEB899DB391C`,
+`contrib/keys/aperture-release-signing-key.asc`) before running it:
+
+    gpg --import aperture-release-signing-key.asc
+    gpg --verify SHA256SUMS.asc SHA256SUMS
+    sha256sum -c SHA256SUMS
+
+The epoch's two files are in the ungated
+[ApertureInstitute/RexZar](https://huggingface.co/ApertureInstitute/RexZar)
+Hugging Face repository:
+
+- model: [`rexzar-final-q4km.apm`](https://huggingface.co/ApertureInstitute/RexZar/resolve/main/rexzar-final-q4km.apm)
+  (4,213,310,464 bytes)
+- corpus: [`corpus.bin`](https://huggingface.co/ApertureInstitute/RexZar/resolve/main/corpus.bin)
+  (41,193 bytes, SHA-256
+  `028d53c328c5048cd9ba7249f684634e93653d31a8420c7f80148f8e226db9ec`)
+
+Extract the tarball and run a full node or miner with the seed bootstrap
+peer:
+
+    bin/apertured -powv3model=/path/to/rexzar-final-q4km.apm \
+                  -powv3corpus=/path/to/corpus.bin \
+                  -addnode=seed.aperture.institute:20433
+    bin/aperture-cli getblockchaininfo
+
+`seed.aperture.institute:20433` is the only bootstrap peer at launch. The
+Pi behind it runs in relay mode (`-powv3nopanel`): it checks block structure,
+PoW, batch/corpus window and stage but not the model panel, and must not be
+presented as a validating node. Miners and full nodes validate normally. The
+explorer is at <https://explorer.aperture.institute/>; default ports are P2P
+9433 and RPC 9432.
+
+This is a single-builder signed build, not the Guix multi-builder release
+described in `doc/release-process.md`, and no ARM64 tarball is part of this
+release (the Pi seed runs its own bookworm arm64 build). There is one relay
+seed and no DNS seeder; the GPU miner and Stratum V2 pool remain source-tree
+components and are not certified release artifacts.
+
 Credits
 -------
 

@@ -2,6 +2,7 @@
 Description=ApertureCoin seed reachability tunnel
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -10,9 +11,9 @@ User=ilum
 # is a DNS-only CNAME to tools.moi, so peers connect to
 # seed.aperture.institute:20433. The relay is a third-party free TCP relay;
 # if it is down the seed is unreachable until ssh reconnects.
-ExecStart=/usr/bin/ssh -p 2222 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi
+ExecStart=/usr/bin/ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi
 Restart=always
-RestartSec=10
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

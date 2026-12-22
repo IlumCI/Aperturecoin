@@ -45,9 +45,13 @@ As a **relay/seed**, yes; as a **validating** node for the launch epoch, no:
   hours, and it would compete with everything else the machine runs. CI's
   `linux-arm64` job builds on a native arm64 runner, but its binary requires
   a newer glibc than bookworm's 2.36. The deployed binary is a bookworm
-  cross-build (`aperture-arm64-build` container, `aarch64-linux-gnu-g++`
-  GCC 12 against `/work/depends/aarch64-linux-gnu`), including the
-  `-powv3nopanel` change on top of `cecfd7cd6`.
+  cross-build of the signed `v1.0.0.0` tag (commit `90c10bff0`, including
+  `-powv3nopanel`) in the `aperture-arm64-build` container:
+  `aarch64-linux-gnu-g++` GCC 12 against `/work/depends/aarch64-linux-gnu`.
+  Installed at `/usr/local/bin/apertured` (SHA-256
+  `4a4be901362b78e9681d36ac02014ff7fea70a586da0b3b0a2351839b68f2b42`,
+  version `v1.0.0.0-g90c10bff058788371e6e288c04ae1b15a67efd63`); the prior
+  binary is kept as `apertured.pre-v1.0.0.0`.
 
 The one thing Cloudflare cannot do
 ---------------------------------
@@ -113,6 +117,8 @@ explorer (one Python file, no dependencies beyond the standard library), and
 [Unit]
 Description=ApertureCoin node
 After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -122,7 +128,8 @@ User=aperture
 ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh
 TimeoutStartSec=infinity
 ExecStart=/usr/local/bin/apertured -datadir=/var/lib/aperture -powv3model=/var/lib/aperture/epoch/student.apm -powv3corpus=/var/lib/aperture/epoch/corpus.bin
-Restart=on-failure
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -140,9 +147,22 @@ powv3nopanel=1
 ```bash
 #!/bin/bash
 GENESIS=1798156800   # 2026-12-25 00:00 UTC
-while [ "$(date +%s)" -lt "$GENESIS" ]; do
-    sleep 60
+echo "aperture-wait-genesis: now $(date -u +%FT%TZ) (epoch $(date +%s)); waiting for $GENESIS ($(date -u -d "@$GENESIS" +%FT%TZ))"
+while :; do
+    now=$(date +%s)
+    if [ "$now" -ge "$GENESIS" ]; then
+        break
+    fi
+    remaining=$((GENESIS - now))
+    if [ "$remaining" -gt 300 ]; then
+        sleep 60
+    elif [ "$remaining" -gt 60 ]; then
+        sleep 10
+    else
+        sleep 1
+    fi
 done
+echo "aperture-wait-genesis: genesis time reached at $(date -u +%FT%TZ); starting node"
 ```
 
 `/etc/systemd/system/aperture-seed-tunnel.service` (P2P reachability):
@@ -152,13 +172,14 @@ done
 Description=ApertureCoin seed reachability tunnel
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=ilum
-ExecStart=/usr/bin/ssh -p 2222 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi
+ExecStart=/usr/bin/ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi
 Restart=always
-RestartSec=10
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -169,28 +190,35 @@ WantedBy=multi-user.target
 ```
 [Unit]
 Description=ApertureCoin explorer
-After=apertured.service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
+Type=simple
 User=aperture
-ExecStart=/usr/local/bin/aperture-explorer.py --url http://127.0.0.1:9432 --cookie /var/lib/aperture/.cookie --host 127.0.0.1 --port 8402
-Restart=on-failure
+ExecStart=/usr/bin/python3 /usr/local/bin/aperture-explorer.py --url http://127.0.0.1:9432 --cookie /var/lib/aperture/.cookie --host 127.0.0.1 --port 8402
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`/etc/systemd/system/cloudflared.service`
+`/etc/systemd/system/aperture-cloudflared.service`
 
 ```
 [Unit]
-Description=Cloudflare tunnel
+Description=ApertureCoin Cloudflare tunnel
 After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-User=cloudflared
-ExecStart=/usr/bin/cloudflared tunnel --token-file /etc/cloudflared/aperture-pi.token run aperture-pi
-Restart=on-failure
+Type=simple
+ExecStart=/usr/bin/cloudflared --no-autoupdate --config /etc/cloudflared/config.yml tunnel run
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

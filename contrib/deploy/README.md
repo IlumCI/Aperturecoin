@@ -46,7 +46,31 @@ Mainnet genesis is 2026-12-25 00:00 UTC (1798156800). Started earlier, the
 node rejects it as "from the future" and exits. `apertured.service` runs
 `aperture-wait-genesis.sh` as `ExecStartPre` with
 `TimeoutStartSec=infinity`, so the unit stays `activating` until the
-timestamp and then starts; it does not restart-loop.
+timestamp and then starts; it does not restart-loop. The script logs its
+wait to the journal and polls every second during the last minute, so the
+node starts promptly at genesis.
+
+Unattended operation
+--------------------
+
+Checked on 2026-12-22 before the operator went offline:
+
+- all four units are enabled under `multi-user.target`;
+- every unit has `Restart=always`, `RestartSec=5` and
+  `StartLimitIntervalSec=0`, so a crash or a missing network at boot is
+  retried forever;
+- the tunnel uses `BatchMode=yes`, `ConnectTimeout=15`,
+  `ServerAliveInterval=30`, `ServerAliveCountMax=3`, `TCPKeepAlive=yes`
+  and `ExitOnForwardFailure=yes`; when `tools.moi` dropped the connection
+  earlier the same day, systemd reconnected automatically;
+- the Cloudflare tunnel and explorer were restarted and verified externally
+  (`https://explorer.aperture.institute/` returns 200);
+- the relay path was verified end to end: a temporary loopback listener on
+  the Pi's port 9433 was reachable from this machine through
+  `seed.aperture.institute:20433` (DNS -> `tools.moi` relay -> Pi reverse
+  SSH forward -> `127.0.0.1:9433`), then removed before genesis;
+- NTP is synchronized (`systemd-timesyncd`), the disk has 14 GB free, and
+  the epoch files under `/var/lib/aperture/epoch` are owned by `aperture`.
 
 The tunnel's credentials are not here and never are: they are in
 `/etc/cloudflared/<tunnel id>.json` on the machine, mode 600, copied from the

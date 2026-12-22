@@ -157,11 +157,12 @@ still open.
 | Piece | State |
 |---|---|
 | Host | Pi (Raspberry Pi 4B, Debian 12 bookworm arm64, 3.8 GB RAM, 4 cores), `raspberrypi.local` / 192.168.1.120 |
-| Binary | arm64 bookworm build of `cecfd7cd6` + `-powv3nopanel`, at `/usr/local/bin/apertured` (backup of the previous binary at `apertured.pre-nopanel`) |
+| Binary | arm64 bookworm cross-build of tag `v1.0.0.0` (commit `90c10bff0`), including `-powv3nopanel`, at `/usr/local/bin/apertured` (version `v1.0.0.0-g90c10bff...`; backup at `/usr/local/bin/apertured.pre-v1.0.0.0`) |
 | Model/corpus | `/var/lib/aperture/epoch/student.apm` (4,213,310,464 bytes), `/var/lib/aperture/epoch/corpus.bin` |
 | Mode | `powv3nopanel=1` in `/var/lib/aperture/aperture.conf`; service `apertured.service`, enabled |
-| Startup | `ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh` blocks until `date +%s >= 1798156800`; the unit is `activating` until then, and systemd does not consider the start a failure |
-| Reachability | `aperture-seed-tunnel.service` (enabled, active): `ssh -p 2222 -R 20433:127.0.0.1:9433 random@tools.moi` |
+| Startup | `ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh` blocks until `date +%s >= 1798156800`, logs its wait, and polls every second in the final minute; the unit is `activating` until then, and systemd does not consider the start a failure |
+| Reachability | `aperture-seed-tunnel.service` (enabled, active): `ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi`; verified end-to-end through `seed.aperture.institute:20433` on 2026-12-22 |
+| Unattended | all four units enabled under `multi-user.target` with `Restart=always`, `RestartSec=5`, `StartLimitIntervalSec=0`; cloudflared/explorer/tunnel restarted and verified externally; NTP synchronized; 14 GB free. No console or operator action is required before or after genesis. |
 | DNS | `seed.aperture.institute CNAME tools.moi`, Cloudflare **DNS only** (resolves to 190.2.144.16) |
 | Bootstrap string | `-addnode=seed.aperture.institute:20433` |
 | Relay trust caveat | It validates structure, PoW, batch/corpus window/stage, not the model panel. It trusts the miner majority for the model check and must not be presented as a validating node. |
@@ -209,15 +210,20 @@ What to decide before the date
   runs one relay seed.
 - **Decided:** the release binaries: a signed Linux x86_64 tarball
   (`aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz`, tag `v1.0.0.0`,
+  SHA-256
+  `c3ff4d1bd931bcfd2fe8cb42d9292215306fde3f166664e467fa63f0f93d3a1e`,
   `SHA256SUMS` + `SHA256SUMS.asc`, release key
   fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`;
   `doc/release-signing.md`). The tag is GPG-signed and the tarball was rebuilt
-  from it. This is a single signed build, not Guix or multi-builder, and it
-  is dynamically linked against this build host's Boost 1.92, OpenSSL 4 and
-  GLIBC 2.38, so it is not portable to stock Debian 12 or Ubuntu releases.
-  The arm64 binary for the Pi was built separately in a bookworm cross-build
-  container to match the Pi's GLIBC 2.36 and is not part of the signed
-  release tarball.
+  from it in a Debian 12 (bookworm) container. The tarball is self-contained:
+  relocatable launchers run the binaries through a bundled loader and runtime
+  libraries (glibc 2.36, libstdc++, Boost 1.74, Berkeley DB 5.3, libevent,
+  SQLite), so it runs on stock distros rather than depending on the build
+  host's Boost 1.92 / OpenSSL 4 / GLIBC 2.38. It was smoke-tested on Debian 12
+  slim, Ubuntu 22.04/24.04 and Fedora 40. This is a single signed build, not
+  Guix or multi-builder. The arm64 binary for the Pi was built separately from
+  the same tag in a bookworm cross-build container and is not part of the
+  signed release tarball.
 - **Open:** the block-rate benchmark on mining hardware; whether it changes
   the launch machines (miners; the Pi is a relay and does not validate).
 - **Decided:** the epoch's roots (set), the treasury script (the development
@@ -237,30 +243,39 @@ Operational checklist
       `tools.moi`, DNS only) -> Pi 9433 via reverse SSH on `tools.moi:20433`.
       One relay seed, not a DNS seeder and not three independent operators.
 - [x] A signed release binary for Linux x86_64 miners, built from the
-      signed `v1.0.0.0` tag, with `SHA256SUMS` + `SHA256SUMS.asc`.
-      Not portable to stock distros (host-linked Boost 1.92 / OpenSSL 4 /
-      GLIBC 2.38); Guix multi-builder and the arm64 release artifact are not
-      done.
+      signed `v1.0.0.0` tag, with `SHA256SUMS` + `SHA256SUMS.asc`. The
+      tarball bundles its loader and runtime libraries (bookworm glibc 2.36)
+      and was smoke-tested on Debian 12 slim, Ubuntu 22.04/24.04 and Fedora
+      40; SHA-256
+      `c3ff4d1bd931bcfd2fe8cb42d9292215306fde3f166664e467fa63f0f93d3a1e`.
+      Guix multi-builder and a signed arm64 release tarball are not done.
 - [ ] Publish the tag, source and release artifacts (GitHub release or
       equivalent) and push `master` + `v1.0.0.0` to origin; currently only
       local. The release announcement must carry the genesis hash/time,
       `-addnode=seed.aperture.institute:20433`, artifact checksums and
       download links.
-- [ ] Public downloads for the epoch's two files. The `.apm` is in the
-      `ApertureInstitute/RexZar` Hugging Face repo
-      (`rexzar-final-q4km.apm`, 4,213,310,464 bytes); `corpus.bin` (41,193
-      bytes, root `e1297269...`) is not published anywhere public yet.
-      README/join docs need the links and startup flags.
-- [ ] `doc/devfund-key-ceremony.md` and `contrib/devfund/devfund.py` describe
-      the old Taproot `tr(H, sortedmulti_a(2,...))` design, while
-      `CMainParams` and `doc/devfund.md` use the P2WSH
-      `wsh(multi(2,...))#2064jj6x` script (the script hash matches). Reconcile
-      the docs and confirm the 2-of-3 holders can sign a test spend.
-- [ ] The explorer re-pointed at the new genesis
-      (`https://explorer.aperture.institute` is deployed; the Pi services
-      `aperture-explorer` and `aperture-cloudflared` are restarted only if
-      they are `aperture-*`, never the owner's other units). It reads the RPC
-      cookie per request and is active; verify it after the node starts.
+- [x] Public downloads for the epoch's two files. The `ApertureInstitute/RexZar`
+      Hugging Face repo is now ungated (it was manual-approval gated, which
+      would have blocked every download while the owner was offline):
+      `rexzar-final-q4km.apm` (4,213,310,464 bytes) and `corpus.bin` (41,193
+      bytes, SHA-256
+      `028d53c328c5048cd9ba7249f684634e93653d31a8420c7f80148f8e226db9ec`,
+      corpus root `e1297269...`) both download anonymously. README has the
+      links and startup flags. Verified anonymously on 2026-12-22.
+- [x] `doc/devfund-key-ceremony.md` and `contrib/devfund/devfund.py` now
+      describe the mainnet P2WSH `wsh(multi(2,...))#2064jj6x` script that
+      `CMainParams` and `doc/devfund.md` use; `devfund.py script` with the
+      three mainnet public keys reproduces the chainparams scriptPubKey, and
+      `test/functional/feature_devfund_multisig.py` (updated to P2WSH) passes.
+- [x] The explorer runs on the Pi and is reachable at
+      `https://explorer.aperture.institute` (externally verified 200 on
+      2026-12-22). It reads the RPC cookie per request, is active, and will
+      show chain data once the node starts at genesis.
+- [x] Unattended Pi operation: all four units are enabled at boot with
+      `Restart=always`/`StartLimitIntervalSec=0`; the genesis wait script logs
+      and polls every second in the final minute; the seed relay path was
+      verified end-to-end through `seed.aperture.institute:20433`; NTP is
+      synchronized; no operator access is needed before or after genesis.
 - [ ] The block-rate benchmark on the mining machines (end-to-end block
       production on GPU, not just the ticket self-test).
 - [ ] A regtest rehearsal of the whole flow with the launch parameters, and

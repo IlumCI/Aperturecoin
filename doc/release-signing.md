@@ -68,7 +68,7 @@ Signing a release
 
 From the directory holding the artifacts:
 
-    sha256sum *.tar.gz > SHA256SUMS
+    sha256sum *.tar.gz BUILD-INFO.txt > SHA256SUMS
     gpg --detach-sign --armor SHA256SUMS
 
 This writes `SHA256SUMS.asc` beside the checksums. Publish the artifacts,
@@ -88,10 +88,22 @@ same download.
 What was built for the first mainnet release
 -------------------------------------------
 
-`release-artifacts/` holds the `aperturecoin-1.0.0.0-x86_64-linux-gnu`
-tarball, its `SHA256SUMS` and `SHA256SUMS.asc`, and a `BUILD-INFO.txt` with
-the commit and build host. It is a single-builder native Linux build, not the
-Guix reproducible build that `doc/release-process.md` describes: until at
-least two independent builders publish matching checksums in
-`IlumCI/aperture-guix.sigs`, this signature proves who built it, not that
-the binary matches the source.
+`release-artifacts/` holds `aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz`,
+its `SHA256SUMS` (covering the tarball and `BUILD-INFO.txt`) and
+`SHA256SUMS.asc`, plus `BUILD-INFO.txt` with the commit and build host. The
+tarball was built from tag `v1.0.0.0` (commit `90c10bff0`) in a Debian 12
+(bookworm) x86_64 container. `bin/*` are relocatable launchers; they invoke
+the stripped binaries in `libexec/*` through the bundled ELF loader and
+libraries in `lib/` (glibc 2.36, libstdc++, Boost 1.74, Berkeley DB 5.3,
+libevent 2.1, SQLite, NSS modules), so it does not depend on the host's
+Boost, OpenSSL or glibc versions. It was smoke-tested (including a regtest
+daemon start and RPC call) on Debian 12 slim, Ubuntu 22.04, Ubuntu 24.04 and
+Fedora 40.
+
+Tarball SHA-256:
+`c3ff4d1bd931bcfd2fe8cb42d9292215306fde3f166664e467fa63f0f93d3a1e`.
+
+It is a single-builder build, not the Guix reproducible build that
+`doc/release-process.md` describes: until at least two independent builders
+publish matching checksums in `IlumCI/aperture-guix.sigs`, this signature
+proves who built it, not that the binary matches the source.
