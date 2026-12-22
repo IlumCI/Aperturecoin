@@ -107,9 +107,9 @@ it into a chat or an issue.
 The Pi
 ------
 
-Install the arm64 build of `apertured` (from the release artifacts), the
-explorer (one Python file, no dependencies beyond the standard library), and
-`cloudflared`. Then:
+Install the arm64 bookworm build of `apertured` (built separately from the
+x86_64 release tarball), the explorer (one Python file, no dependencies beyond
+the standard library), and `cloudflared`. Then:
 
 `/etc/systemd/system/apertured.service`
 

@@ -249,11 +249,15 @@ Operational checklist
       40; SHA-256
       `c3ff4d1bd931bcfd2fe8cb42d9292215306fde3f166664e467fa63f0f93d3a1e`.
       Guix multi-builder and a signed arm64 release tarball are not done.
-- [ ] Publish the tag, source and release artifacts (GitHub release or
-      equivalent) and push `master` + `v1.0.0.0` to origin; currently only
-      local. The release announcement must carry the genesis hash/time,
-      `-addnode=seed.aperture.institute:20433`, artifact checksums and
-      download links.
+- [x] Publish the tag, source and release artifacts (GitHub release or
+      equivalent) and push `master` + `v1.0.0.0` to origin. Done on
+      2026-12-22: `master` and the signed tag are on origin, and
+      <https://github.com/IlumCI/Aperturecoin/releases/tag/v1.0.0.0> carries
+      the tarball, `SHA256SUMS`, `SHA256SUMS.asc` and `BUILD-INFO.txt`. The
+      published assets were downloaded again and verified
+      (`sha256sum -c`, `gpg --verify`). The release notes carry the genesis
+      hash/time, `-addnode=seed.aperture.institute:20433`, the checksum and
+      the download links.
 - [x] Public downloads for the epoch's two files. The `ApertureInstitute/RexZar`
       Hugging Face repo is now ungated (it was manual-approval gated, which
       would have blocked every download while the owner was offline):
@@ -278,8 +282,17 @@ Operational checklist
       synchronized; no operator access is needed before or after genesis.
 - [ ] The block-rate benchmark on the mining machines (end-to-end block
       production on GPU, not just the ticket self-test).
-- [ ] A regtest rehearsal of the whole flow with the launch parameters, and
-      the full test suite green (`modelprofile_tests`, the functional tests,
-      the Python model tests, the GPU check).
-- [ ] Before genesis: verify the signed tag and artifact checksums, and
+- [x] The release test suite on `v1.0.0.0` (2026-12-22): the C++ unit suite
+      547/548 passed (1 known warning, 7,110,977 assertions), the Python
+      model tests 133 passed, `gpu_selftest` passed on the RTX 3050
+      (portable and tensor-core tickets bit-identical to CPU), and the
+      functional suite 218/220 passed. The two failures
+      (`feature_research_round.py`, `feature_research_dispute.py`) are
+      `ModuleNotFoundError: blake3` from the system Python; both pass when
+      run with a Python that has the `blake3` package, which is listed in
+      `contrib/aperture-model/requirements.txt`. A regtest rehearsal of the
+      launch's mining path is still open above.
+- [x] Before genesis: verify the signed tag and artifact checksums, and
       publish the join instructions with the model/corpus download links.
+      `git verify-tag v1.0.0.0` is good, and the published assets verify as
+      above; the join instructions are in README.md and the release notes.

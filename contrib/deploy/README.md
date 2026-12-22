@@ -20,9 +20,11 @@ Installed on the Pi
 | `aperture.conf` | `/var/lib/aperture/aperture.conf` (owner `aperture`, mode 644) |
 | `tunnel-config.yml` | `/etc/cloudflared/config.yml` |
 
-The node binary is `/usr/local/bin/apertured` (arm64 bookworm build with
-`-powv3nopanel`). The previous binary is kept as
-`/usr/local/bin/apertured.pre-nopanel`.
+The node binary is `/usr/local/bin/apertured` (arm64 bookworm cross-build of
+tag `v1.0.0.0`, commit `90c10bff0`, with `-powv3nopanel`; SHA-256
+`4a4be901362b78e9681d36ac02014ff7fea70a586da0b3b0a2351839b68f2b42`). The
+previous binary is kept as `/usr/local/bin/apertured.pre-v1.0.0.0`; the
+matching `aperture-cli` is installed too.
 
 The seed's P2P reachability is separate from the Cloudflare tunnel: the Pi
 holds a reverse SSH forward `tools.moi:20433 -> 127.0.0.1:9433`, and

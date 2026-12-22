@@ -37,8 +37,11 @@ repository:
   (41,193 bytes, SHA-256
   `028d53c328c5048cd9ba7249f684634e93653d31a8420c7f80148f8e226db9ec`)
 
-Linux x86_64 binaries and `SHA256SUMS` / `SHA256SUMS.asc` are attached to the
+Linux x86_64 binaries, `SHA256SUMS` / `SHA256SUMS.asc` and `BUILD-INFO.txt`
+are attached to the
 [`v1.0.0.0` release](https://github.com/IlumCI/Aperturecoin/releases/tag/v1.0.0.0).
+The tarball bundles its ELF loader and runtime libraries, so it runs on stock
+Debian/Ubuntu/Fedora systems without matching the build host's libraries.
 Verify the checksums against the release signing key in
 [`contrib/keys/aperture-release-signing-key.asc`](contrib/keys/aperture-release-signing-key.asc)
 (fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`), as described in
