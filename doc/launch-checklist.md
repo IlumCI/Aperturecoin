@@ -5,6 +5,37 @@ A fair launch means that nobody has an information or timing advantage at
 genesis. It also means that anyone can check this independently. Every item
 below is a gate: mainnet is not announced until all of them are complete.
 
+Launch on 2026-12-26: what is different
+---------------------------------------
+
+This checklist is the target for a public mainnet announcement, not a
+description of the 2026-12-26 launch. As of 2026-12-22, the launch is
+running ahead of several gates on purpose:
+
+- **Network bootstrap (section 5):** one seed, not three. The Pi is
+  `seed.aperture.institute` (DNS-only CNAME to the `tools.moi` TCP relay,
+  port 20433 -> Pi 9433) and runs in relay mode (`-powv3nopanel`: it does
+  not validate the epoch model). It is not a DNS seeder; `vSeeds` and the
+  fixed seeds are empty, so peers must use
+  `-addnode=seed.aperture.institute:20433`.
+- **Binaries (section 4):** one signed Linux x86_64 build
+  (`aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz` + `SHA256SUMS.asc`,
+  release key fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`) and a
+  separate unsigned bookworm arm64 build for the Pi. Not Guix, not two
+  independent builders, no signed arm64 tarball. No signed git tag.
+- **Testnet soak (section 0-1):** not done. The launch is one epoch
+  (RexZar 3B) with full verification on miners, no public soak, and the
+  Pi cannot validate the epoch model.
+- **Genesis (section 3):** re-mined for 2026-12-25 00:00 UTC and announced
+  in `doc/launch.md` (`nTime 1798156800`, genesis
+  `15c311a35b3b7bc59eaceddb47db5250173ba7088a93f5633d0c4e3a32f16074`).
+- **Parameters (section 2):** epoch roots and treasury script are set; the
+  epoch's activation/advance rule and sampled verification are post-launch
+  (`doc/launch.md`, `doc/dial-c-research.md`).
+
+What is tracked for the 2026-12-26 launch itself is the operational
+checklist at the end of `doc/launch.md`.
+
 0. Viability gate (decided)
 ---------------------------
 

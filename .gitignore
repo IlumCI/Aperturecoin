@@ -148,6 +148,7 @@ db4/
 
 osx_volname
 dist/
+release-artifacts/
 *.background.tiff
 configure~
 src/univalue/configure~

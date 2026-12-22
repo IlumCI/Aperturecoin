@@ -80,7 +80,8 @@ Not blockers, and each is a first-upgrade candidate:
    against the parameters at the activation height and nothing advances the
    epoch. The launch runs one epoch; advancing it is the first upgrade.
 2. **Sampled verification and the fraud proof**: the sample rate, the
-   slashing rule, the dispute window's unit.
+   slashing rule, the dispute window's unit. The threat model and the
+   inequalities that must hold are in [`doc/dial-c-research.md`](dial-c-research.md).
 3. **The model store**: fetching the weights by root from peers (a launch
    hands every miner the file).
 4. **The elastic block interval**: not implemented; the launch runs the
@@ -97,11 +98,12 @@ still open.
   ASERT, so the genesis time cannot make the first block impossible.
 - *The first block's time.* Handled: it must exceed the genesis, which is now
   Dec 25; the window is after it.
-- *The forward pass per block.* **Open, and now half measured.** Every block
-  attempt runs the epoch model over the batch on every miner and node, and
-  the GPU miner accelerates only the weight matmuls. If one forward takes
-  longer than 120 s on a launch machine, the interval is bounded by it -
-  ASERT can lower the difficulty but not the forward's cost.
+- *The forward pass per block.* **Open, and now measured on both machines
+  that exist.** Every block attempt runs the epoch model over the batch on
+  every miner and node, and the GPU miner accelerates only the weight
+  matmuls. If one forward takes longer than 120 s on a launch machine, the
+  interval is bounded by it - ASERT can lower the difficulty but not the
+  forward's cost.
   *The memory* (measured 2026-12-17, `contrib/bench/epoch_forward.py`): the
   forward keeps a full `LayerCache` per layer per pass - the int64
   activations, q/k/v, the attention probabilities, the FFN intermediates -
@@ -110,20 +112,66 @@ still open.
   and a 32 GB box is comfortable. A trace-only forward (the PoW needs the
   quantized inputs, not the backward's caches) would cut most of it, and is
   the shape of a fix if the fleet is small-memory.
-  *The time* is still unmeasured: it was not allowed to finish. Run the
-  harness on a machine with headroom (it needs a connected node:
-  `getblocktemplate` refuses without a peer on mainnet).
+  *The path actually taken* (measured 2026-12-21): on the Pi (3.8 GB RAM,
+  4 ARM cores) block validation passed 3.2 GB anonymous memory with the
+  forward still unfinished after ~73 minutes; on the x86 laptop (15 GB) the
+  mining path (`getblocktemplate`) did not finish within 10 minutes. The
+  validation path is structurally lighter than mining, but neither machine
+  finishes in blocks.
+  *What the launch does about it.* Miners and full validating nodes run the
+  normal check and are the validators of the chain. The always-on Pi acts
+  as a **seed/relay**: `-powv3nopanel=1` in
+  `/var/lib/aperture/aperture.conf` lets it relay blocks after the cheap
+  checks (batch, corpus membership, window, stage, PoW, structure) and skip
+  the epoch model's forward pass and panel recomputation. It logs a loud
+  `WARNING` at startup on every run, and the model stays mmap'd (no
+  anonymous memory if untouched: measured ~2 MB anon, ~325 MB file-backed).
+  The trust assumption is explicit: the seed trusts the miner majority for
+  the model-dependent check. Dial C ([`doc/dial-c-research.md`](dial-c-research.md))
+  is the post-launch fix.
 - *Early-chain reorgs.* Inherent: block 1 is at the minimum difficulty, so
   early blocks are cheap to replace. A checkpoint later, or waiting, is the
   mitigation; the model forward is the real cost of an attempt.
 
 **Reaching the network.**
-- *Seeds.* **Open:** `vSeeds` is empty, so a miner needs `-addnode` until the
-  DNS seeds exist. The launch needs at least one reachable seed node.
+- *Seeds.* **Mitigated for launch, still open as a DNS seed.** `vSeeds` is
+  still empty; the fixed seed list is empty. The project's seed is the Pi
+  behind a TCP relay: `seed.aperture.institute` is a **DNS-only** CNAME to
+  `tools.moi` (not proxied - a Cloudflare proxy breaks P2P), and the Pi
+  holds a reverse SSH forward `tools.moi:20433 -> 127.0.0.1:9433`
+  (`aperture-seed-tunnel.service`). Peers join with
+  `-addnode=seed.aperture.institute:20433`; a relay forward was verified
+  end-to-end (`inbound: true`) on 2026-12-21. The hostname is not a DNS
+  seeder and does not resolve to port 9433, so it must be published with
+  the port. See "The launch seed node" below.
 - *Clock skew.* The node rejects blocks more than two hours ahead; NTP on the
-  launch machines. Handled by operations.
+  launch machines. Handled by operations. The genesis is 2026-12-25 00:00
+  UTC; a node started before then exits with `genesis block is from the
+  future`, so the Pi's unit waits for that timestamp in `ExecStartPre`
+  (`aperture-wait-genesis.sh`) instead of restart-looping.
 - *The artifacts' distribution.* Every miner needs the 4.2 GB model and the
   corpus; a mismatch refuses to start, which is the right failure.
+
+**The launch seed node (added 2026-12-22).**
+
+| Piece | State |
+|---|---|
+| Host | Pi (Raspberry Pi 4B, Debian 12 bookworm arm64, 3.8 GB RAM, 4 cores), `raspberrypi.local` / 192.168.1.120 |
+| Binary | arm64 bookworm build of `cecfd7cd6` + `-powv3nopanel`, at `/usr/local/bin/apertured` (backup of the previous binary at `apertured.pre-nopanel`) |
+| Model/corpus | `/var/lib/aperture/epoch/student.apm` (4,213,310,464 bytes), `/var/lib/aperture/epoch/corpus.bin` |
+| Mode | `powv3nopanel=1` in `/var/lib/aperture/aperture.conf`; service `apertured.service`, enabled |
+| Startup | `ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh` blocks until `date +%s >= 1798156800`; the unit is `activating` until then, and systemd does not consider the start a failure |
+| Reachability | `aperture-seed-tunnel.service` (enabled, active): `ssh -p 2222 -R 20433:127.0.0.1:9433 random@tools.moi` |
+| DNS | `seed.aperture.institute CNAME tools.moi`, Cloudflare **DNS only** (resolves to 190.2.144.16) |
+| Bootstrap string | `-addnode=seed.aperture.institute:20433` |
+| Relay trust caveat | It validates structure, PoW, batch/corpus window/stage, not the model panel. It trusts the miner majority for the model check and must not be presented as a validating node. |
+
+Port forwarding was abandoned: the gateway is a Technicolor with an SRP
+lockout. `playit.gg` was abandoned too (free tier is UDP-only; the daemon was
+stopped). The `tools.moi` relay is a free third-party TCP relay and is an
+external dependency of the launch; if it goes down the seed is unreachable
+until the tunnel reconnects, and the `-addnode` string still resolves to the
+relay host.
 
 **Money and keys.**
 - *The coinbase outputs.* Handled: the development fund and the treasury are
@@ -152,11 +200,27 @@ still open.
 What to decide before the date
 ------------------------------
 
-- **Open:** the seed nodes and DNS names, and who runs them.
-- **Open:** the release binaries' platforms, and the join docs.
-- **Open:** the block-rate benchmark above, and whether it changes the
-  launch machines.
-- Decided: the epoch's roots (set), the treasury script (the development
+- **Decided:** the seed node and its DNS name: `seed.aperture.institute`
+  (DNS-only CNAME to the `tools.moi` TCP relay, port 20433 -> Pi 9433), run
+  on the Pi as a non-validating relay (`-powv3nopanel`). Bootstrap is
+  `-addnode=seed.aperture.institute:20433`; the release announcement must
+  include it. A full DNS seeder and a second independent seed remain a
+  launch-checklist gate and are not expected before 2026-12-26 - the launch
+  runs one relay seed.
+- **Decided:** the release binaries: a signed Linux x86_64 tarball
+  (`aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz`, tag `v1.0.0.0`,
+  `SHA256SUMS` + `SHA256SUMS.asc`, release key
+  fingerprint `D55B36EA18B58C0470B1134A9F6CFEB899DB391C`;
+  `doc/release-signing.md`). The tag is GPG-signed and the tarball was rebuilt
+  from it. This is a single signed build, not Guix or multi-builder, and it
+  is dynamically linked against this build host's Boost 1.92, OpenSSL 4 and
+  GLIBC 2.38, so it is not portable to stock Debian 12 or Ubuntu releases.
+  The arm64 binary for the Pi was built separately in a bookworm cross-build
+  container to match the Pi's GLIBC 2.36 and is not part of the signed
+  release tarball.
+- **Open:** the block-rate benchmark on mining hardware; whether it changes
+  the launch machines (miners; the Pi is a relay and does not validate).
+- **Decided:** the epoch's roots (set), the treasury script (the development
   fund's), the genesis (re-mined for the window), the launch without the
   epoch's automatic advance (the first upgrade, and the release notes must
   say so).
@@ -169,14 +233,38 @@ What to decide before the date
 Operational checklist
 ---------------------
 
-- [ ] Seed nodes and DNS names, with the mainnet P2P port.
-- [ ] Signed release binaries for the platforms miners use, and the docs to
-      join (build, `-powv3model`, `-powv3corpus`, mining).
+- [x] Seed node and DNS name: `seed.aperture.institute` (CNAME to
+      `tools.moi`, DNS only) -> Pi 9433 via reverse SSH on `tools.moi:20433`.
+      One relay seed, not a DNS seeder and not three independent operators.
+- [x] A signed release binary for Linux x86_64 miners, built from the
+      signed `v1.0.0.0` tag, with `SHA256SUMS` + `SHA256SUMS.asc`.
+      Not portable to stock distros (host-linked Boost 1.92 / OpenSSL 4 /
+      GLIBC 2.38); Guix multi-builder and the arm64 release artifact are not
+      done.
+- [ ] Publish the tag, source and release artifacts (GitHub release or
+      equivalent) and push `master` + `v1.0.0.0` to origin; currently only
+      local. The release announcement must carry the genesis hash/time,
+      `-addnode=seed.aperture.institute:20433`, artifact checksums and
+      download links.
+- [ ] Public downloads for the epoch's two files. The `.apm` is in the
+      `ApertureInstitute/RexZar` Hugging Face repo
+      (`rexzar-final-q4km.apm`, 4,213,310,464 bytes); `corpus.bin` (41,193
+      bytes, root `e1297269...`) is not published anywhere public yet.
+      README/join docs need the links and startup flags.
+- [ ] `doc/devfund-key-ceremony.md` and `contrib/devfund/devfund.py` describe
+      the old Taproot `tr(H, sortedmulti_a(2,...))` design, while
+      `CMainParams` and `doc/devfund.md` use the P2WSH
+      `wsh(multi(2,...))#2064jj6x` script (the script hash matches). Reconcile
+      the docs and confirm the 2-of-3 holders can sign a test spend.
 - [ ] The explorer re-pointed at the new genesis
       (`https://explorer.aperture.institute` is deployed; the Pi services
       `aperture-explorer` and `aperture-cloudflared` are restarted only if
-      they are `aperture-*`, never the owner's other units).
-- [ ] The block-rate benchmark.
+      they are `aperture-*`, never the owner's other units). It reads the RPC
+      cookie per request and is active; verify it after the node starts.
+- [ ] The block-rate benchmark on the mining machines (end-to-end block
+      production on GPU, not just the ticket self-test).
 - [ ] A regtest rehearsal of the whole flow with the launch parameters, and
       the full test suite green (`modelprofile_tests`, the functional tests,
       the Python model tests, the GPU check).
+- [ ] Before genesis: verify the signed tag and artifact checksums, and
+      publish the join instructions with the model/corpus download links.

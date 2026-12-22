@@ -247,22 +247,22 @@
 #define LT_OBJDIR ".libs/"
 
 /* Define to the address where bug reports for this package should be sent. */
-#define PACKAGE_BUGREPORT "https://github.com/litecoin-project/litecoin/issues"
+#define PACKAGE_BUGREPORT "https://github.com/IlumCI/Aperturecoin/issues"
 
 /* Define to the full name of this package. */
-#define PACKAGE_NAME "Litecoin Core"
+#define PACKAGE_NAME "ApertureCoin Core"
 
 /* Define to the full name and version of this package. */
-#define PACKAGE_STRING "Litecoin Core 0.21.5.8"
+#define PACKAGE_STRING "ApertureCoin Core 1.0.0.0"
 
 /* Define to the one symbol short name of this package. */
-#define PACKAGE_TARNAME "litecoin"
+#define PACKAGE_TARNAME "aperture"
 
 /* Define to the home page for this package. */
-#define PACKAGE_URL "https://litecoin.org/"
+#define PACKAGE_URL "https://github.com/IlumCI/Aperturecoin"
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION "0.21.5.8"
+#define PACKAGE_VERSION "1.0.0.0"
 
 /* Define to necessary symbol if this constant uses a non-standard name on
    your system. */

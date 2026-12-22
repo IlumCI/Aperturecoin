@@ -5,6 +5,7 @@
 #ifndef BITCOIN_MODEL_DELTANET_H
 #define BITCOIN_MODEL_DELTANET_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <vector>

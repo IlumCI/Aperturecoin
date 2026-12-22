@@ -6,6 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=aperture
+# Mainnet genesis is 2026-12-25 00:00 UTC (1798156800). Before that time the
+# node rejects the genesis block as "from the future", so wait for it.
+ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh
+TimeoutStartSec=infinity
 ExecStart=/usr/local/bin/apertured -datadir=/var/lib/aperture -powv3model=/var/lib/aperture/epoch/student.apm -powv3corpus=/var/lib/aperture/epoch/corpus.bin
 Restart=on-failure
 RestartSec=10

@@ -126,6 +126,10 @@ extern bool g_parallel_script_checks;
 extern bool fRequireStandard;
 extern bool fCheckBlockIndex;
 extern bool fCheckpointsEnabled;
+/** Relay/seed mode: skip the epoch model's forward pass when checking a v3
+ * block. The batch, corpus membership, window, stage and proof of work are
+ * still checked; only the model-dependent panel is trusted to the miners. */
+extern bool fPowV3NoPanel;
 /** A fee rate smaller than this is considered zero fee (for relaying, mining and transaction creation) */
 extern CFeeRate minRelayTxFee;
 /** If the tip is older than this (in seconds), the node is considered to be in initial block download. */

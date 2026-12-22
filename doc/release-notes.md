@@ -1,5 +1,5 @@
-ApertureCoin release notes
-==========================
+ApertureCoin Core 1.0.0.0 release notes
+=======================================
 
 The first release of ApertureCoin: a proof-of-work chain whose work is the
 training of its own model, and whose market pays for measured improvement.

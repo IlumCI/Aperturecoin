@@ -148,6 +148,7 @@ bool fPruneMode = false;
 bool fRequireStandard = true;
 bool fCheckBlockIndex = false;
 bool fCheckpointsEnabled = DEFAULT_CHECKPOINTS_ENABLED;
+bool fPowV3NoPanel = false;
 uint64_t nPruneTarget = 0;
 int64_t nMaxTipAge = DEFAULT_MAX_TIP_AGE;
 
@@ -4086,7 +4087,9 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         }
         // The panel is the ticket's, so it is only checked once the ticket
         // exists: a block that is still being assembled has no ticket yet.
-        const std::string reject = powv3block::CheckBlockPowV3(block, nHeight, consensusParams, *model, fCheckTicket);
+        // A relay/seed (-powv3nopanel) skips the model's forward pass; every
+        // other check above still applies.
+        const std::string reject = powv3block::CheckBlockPowV3(block, nHeight, consensusParams, *model, fCheckTicket && !fPowV3NoPanel);
         if (!reject.empty()) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reject, "invalid proof of work batch or panel");
         }

@@ -9,6 +9,18 @@ addresses from those peers.
 
 Operators must follow [dnsseed-policy.md](dnsseed-policy.md).
 
+The 2026-12-26 launch
+---------------------
+
+The launch runs **without a DNS seeder** and with one bootstrap peer:
+`seed.aperture.institute:20433`. It is the Pi behind a third-party TCP relay
+(`tools.moi`, reverse SSH `20433 -> Pi:9433`) and a DNS-only CNAME, not a
+seeder process and not a `vSeeds` entry. New nodes join with
+`-addnode=seed.aperture.institute:20433` until a DNS seeder exists. The Pi
+runs in relay mode (`-powv3nopanel`); it is reachable and relays blocks but
+does not validate the epoch model. The three-independent-seeders gate in
+`doc/launch-checklist.md` is not met by the launch arrangement.
+
 Network constants
 -----------------
 

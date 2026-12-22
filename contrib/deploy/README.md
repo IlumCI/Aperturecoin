@@ -14,8 +14,39 @@ Installed on the Pi
 |---|---|
 | `aperture-cloudflared.service` | `/etc/systemd/system/aperture-cloudflared.service` |
 | `aperture-explorer.service` | `/etc/systemd/system/aperture-explorer.service` |
-| `apertured.service` | `/etc/systemd/system/apertured.service` (once the arm64 node exists) |
+| `apertured.service` | `/etc/systemd/system/apertured.service` |
+| `aperture-wait-genesis.sh` | `/usr/local/bin/aperture-wait-genesis.sh` (mode 755) |
+| `aperture-seed-tunnel.service` | `/etc/systemd/system/aperture-seed-tunnel.service` |
+| `aperture.conf` | `/var/lib/aperture/aperture.conf` (owner `aperture`, mode 644) |
 | `tunnel-config.yml` | `/etc/cloudflared/config.yml` |
+
+The node binary is `/usr/local/bin/apertured` (arm64 bookworm build with
+`-powv3nopanel`). The previous binary is kept as
+`/usr/local/bin/apertured.pre-nopanel`.
+
+The seed's P2P reachability is separate from the Cloudflare tunnel: the Pi
+holds a reverse SSH forward `tools.moi:20433 -> 127.0.0.1:9433`, and
+`seed.aperture.institute` is a **DNS-only** CNAME to `tools.moi` (proxying
+breaks P2P). Peers bootstrap with `-addnode=seed.aperture.institute:20433`.
+
+Relay mode
+----------
+
+`/var/lib/aperture/aperture.conf` sets `powv3nopanel=1`. The Pi checks
+structure, PoW, batch/corpus window and stage, but not the model's panel; it
+logs a `WARNING` on every start and must not be presented as a validating
+node. Miners and full nodes validate normally. The flag and the trust
+caveat are in `doc/launch.md`; the post-launch fix is in
+`doc/dial-c-research.md`.
+
+Before genesis
+--------------
+
+Mainnet genesis is 2026-12-25 00:00 UTC (1798156800). Started earlier, the
+node rejects it as "from the future" and exits. `apertured.service` runs
+`aperture-wait-genesis.sh` as `ExecStartPre` with
+`TimeoutStartSec=infinity`, so the unit stays `activating` until the
+timestamp and then starts; it does not restart-loop.
 
 The tunnel's credentials are not here and never are: they are in
 `/etc/cloudflared/<tunnel id>.json` on the machine, mode 600, copied from the

@@ -1,0 +1,18 @@
+[Unit]
+Description=ApertureCoin seed reachability tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ilum
+# Reverse SSH forward: tools.moi:20433 -> Pi:9433 (P2P). seed.aperture.institute
+# is a DNS-only CNAME to tools.moi, so peers connect to
+# seed.aperture.institute:20433. The relay is a third-party free TCP relay;
+# if it is down the seed is unreachable until ssh reconnects.
+ExecStart=/usr/bin/ssh -p 2222 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

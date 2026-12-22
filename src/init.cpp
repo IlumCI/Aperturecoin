@@ -411,6 +411,7 @@ void SetupServerArgs(NodeContext& node)
     argsman.AddArg("-blockreconstructionextratxn=<n>", strprintf("Extra transactions to keep in memory for compact block reconstructions (default: %u)", DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-powv3model=<file>", "The round's model (.apm) for ApertureMatMul v3 mining and validation (doc/pouw-v3.md). Regtest uses the built-in tiny decoder model by default.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-powv3corpus=<file>", "The epoch's corpus, in its canonical encoding, for ApertureMatMul v3 mining (doc/pouw-v3.md). Regtest uses the built-in tiny corpus by default.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-powv3nopanel", "Relay/seed mode: accept and relay v3 blocks after the cheap checks (batch, corpus membership, window, stage, proof of work) without re-executing the epoch model's forward pass. This is a seed/relay, not a validating node: it trusts the miner majority for the model check. (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-blocksonly", strprintf("Whether to reject transactions from network peers. Automatic broadcast and rebroadcast of any transactions from inbound peers is disabled, unless the peer has the 'forcerelay' permission. RPC transactions are not affected. (default: %u)", DEFAULT_BLOCKSONLY), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-conf=<file>", strprintf("Specify path to read-only configuration file. Relative paths will be prefixed by datadir location. (default: %s)", BITCOIN_CONF_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-datadir=<dir>", "Specify data directory", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -1097,6 +1098,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     fCheckBlockIndex = args.GetBoolArg("-checkblockindex", chainparams.DefaultConsistencyChecks());
 
     fCheckpointsEnabled = args.GetBoolArg("-checkpoints", DEFAULT_CHECKPOINTS_ENABLED);
+
+    fPowV3NoPanel = args.GetBoolArg("-powv3nopanel", false);
+    if (fPowV3NoPanel) {
+        LogPrintf("WARNING: -powv3nopanel is set. This node relays blocks without re-executing the epoch model's forward pass; it is a seed/relay, not a validating node, and trusts the miner majority for the model check. Do not use it where consensus must be enforced.\n");
+    }
 
     hashAssumeValid = uint256S(args.GetArg("-assumevalid", chainparams.GetConsensus().defaultAssumeValid.GetHex()));
     if (!hashAssumeValid.IsNull())

@@ -11,43 +11,63 @@ What runs where
 
 | Piece | Where | Why |
 |---|---|---|
-| `apertured` (the full node) | the Pi | it validates, it serves blocks and it holds the chain |
+| `apertured` (the seed/relay node) | the Pi | relays blocks and serves the chain; in relay mode (`powv3nopanel=1`) it does not validate the epoch model |
+| the seed's P2P relay | `tools.moi` | free third-party TCP relay; reverse SSH from the Pi, `seed.aperture.institute` CNAME |
 | the explorer (`contrib/aperture-explorer`) | the Pi | it reads the node's RPC over loopback |
-| `cloudflared` (the tunnel) | the Pi | the only inbound path, and it is outbound-initiated |
+| `cloudflared` (the tunnel) | the Pi | the HTTP inbound path (explorer), outbound-initiated |
 | DNS, the site, the tunnel's edge | Cloudflare | nothing has to be reachable on a home IP |
-| arm64 builds, releases | GitHub Actions | the Pi does not compile the node |
+| arm64 builds, releases | GitHub Actions / bookworm cross-build | the Pi does not compile the node |
 | a database | none for the chain; Supabase only for web content | the chain is the source of truth |
 
 Can the Pi be the primary node?
 -------------------------------
 
-Yes, with the numbers in `doc/pouw-v3.md` in mind:
+As a **relay/seed**, yes; as a **validating** node for the launch epoch, no:
 
-- **CPU.** The Pi's Cortex-A72 runs the profile's scalar kernel (the ticket
-  kernel has AVX-512 and scalar paths, no NEON path yet), so it is a slow
-  validator: expect roughly a third to a half of a laptop's throughput. At
-  9-29 ms per token for 100M-500M students on a laptop, the Pi validates a
-  small epoch comfortably inside the 120 s block and a large one slowly.
-- **Memory.** The student's file is mapped, not copied (`src/model/apm.cpp`),
-  so the weights can live on disk. 4 GB is workable for a small epoch, 8 GB
-  is comfortable.
+- **The model does not fit.** The launch epoch is RexZar 3B (`.apm`
+  4,213,310,464 bytes). On the Pi a block validation passed 3.2 GB anonymous
+  memory with the forward still unfinished after ~73 minutes (measured
+  2026-12-21, guard-killed at 3.2 GB), against a 120 s target. The laptop
+  (15 GB) did not finish the mining path within 10 minutes either.
+- **What the Pi runs instead.** `powv3nopanel=1` in
+  `/var/lib/aperture/aperture.conf` skips the epoch model's forward pass and
+  panel recomputation and relays blocks after the cheap checks (batch,
+  corpus membership, window, stage, PoW, structure). The model is still
+  mmap'd and verified at startup, but untouched: anon RSS measured ~2 MB,
+  file-backed ~325 MB while loading. It logs a loud `WARNING` at startup
+  every time. It is a seed that trusts the miner majority for the model
+  check, not a validating node; see `doc/launch.md` and
+  `doc/dial-c-research.md`.
 - **Disk.** The chain, the model and the corpus go on an SSD, never the SD
-  card.
+  card; the Pi's root filesystem currently has ~14 GB free on a 29 GB card
+  with the 4.2 GB model already on it.
 - **The build.** Do not compile on the Pi: `make -j2` of this tree would take
-  hours, and it would compete with everything else the machine runs. The
-  `linux-arm64` job in `.github/workflows/ci.yml` builds on a native arm64
-  runner and uploads `apertured-linux-arm64` - install that artifact.
-  (Cross-compiling from the x86 build machine works in principle, but needs
-  aarch64 Boost and OpenSSL to be built for the target first, which CI's
-  apt packages provide for free.)
+  hours, and it would compete with everything else the machine runs. CI's
+  `linux-arm64` job builds on a native arm64 runner, but its binary requires
+  a newer glibc than bookworm's 2.36. The deployed binary is a bookworm
+  cross-build (`aperture-arm64-build` container, `aarch64-linux-gnu-g++`
+  GCC 12 against `/work/depends/aarch64-linux-gnu`), including the
+  `-powv3nopanel` change on top of `cecfd7cd6`.
 
 The one thing Cloudflare cannot do
 ---------------------------------
 
 **The P2P port (9433) is not HTTP.** The tunnel carries the explorer and the
 RPC proxy; a node that should accept inbound peers needs a real port forward
-on the router, or a VPS as a seed. A node behind the tunnel alone is an
-outbound-only peer, which works but does not help the network's connectivity.
+on the router, or a relay/VPS. Router port forwarding was abandoned (the
+gateway is a Technicolor with an SRP lockout the owner has no usable
+credentials for), and `playit.gg` was abandoned (free tier UDP-only). The
+launch uses a third-party TCP relay:
+
+- the Pi runs `aperture-seed-tunnel.service`:
+  `ssh -p 2222 -R 20433:127.0.0.1:9433 random@tools.moi`;
+- `seed.aperture.institute` is a **DNS-only** CNAME to `tools.moi` (proxying
+  breaks P2P; the A record resolves to 190.2.144.16);
+- peers connect with `-addnode=seed.aperture.institute:20433`.
+
+A raw TCP connection through the relay reached the Pi's P2P listener with
+`inbound: true` (verified 2026-12-21). The relay is an external dependency:
+if `tools.moi` goes down the seed is unreachable until SSH reconnects.
 
 The DNS record
 --------------
@@ -59,6 +79,17 @@ In the `aperture.institute` zone on Cloudflare, add:
 ```
 explorer    CNAME    2ba318a3-a378-4249-9a6e-f972567a39c9.cfargotunnel.com    Proxied
 ```
+
+and the seed's record:
+
+```
+seed        CNAME    tools.moi                                                DNS only
+```
+
+`seed` must be DNS-only: a proxied record terminates TCP at Cloudflare's edge
+and P2P never reaches the Pi. There is no seeder process on the Pi and no NS
+delegation; `seed.aperture.institute:20433` is a bootstrap peer, not a DNS
+seed.
 
 There is also a stray record to delete: an earlier `cloudflared` login on the
 build machine was authorized for `euroswarms.eu`, so a route attempt created
@@ -84,9 +115,50 @@ Description=ApertureCoin node
 After=network-online.target
 
 [Service]
+Type=simple
 User=aperture
+# Mainnet genesis is 2026-12-25 00:00 UTC (1798156800). Before that time the
+# node rejects the genesis block as "from the future", so wait for it.
+ExecStartPre=/usr/local/bin/aperture-wait-genesis.sh
+TimeoutStartSec=infinity
 ExecStart=/usr/local/bin/apertured -datadir=/var/lib/aperture -powv3model=/var/lib/aperture/epoch/student.apm -powv3corpus=/var/lib/aperture/epoch/corpus.bin
 Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/var/lib/aperture/aperture.conf`:
+
+```
+# relay/seed mode: skip the epoch model's forward pass and panel check
+powv3nopanel=1
+```
+
+`/usr/local/bin/aperture-wait-genesis.sh`:
+
+```bash
+#!/bin/bash
+GENESIS=1798156800   # 2026-12-25 00:00 UTC
+while [ "$(date +%s)" -lt "$GENESIS" ]; do
+    sleep 60
+done
+```
+
+`/etc/systemd/system/aperture-seed-tunnel.service` (P2P reachability):
+
+```
+[Unit]
+Description=ApertureCoin seed reachability tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ilum
+ExecStart=/usr/bin/ssh -p 2222 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -N -R 20433:127.0.0.1:9433 random@tools.moi
+Restart=always
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
@@ -129,9 +201,10 @@ The epoch's files
 
 The node reads the student and the corpus as local files (`-powv3model`,
 `-powv3corpus`) and checks them against the chain's commitments, so the Pi
-needs its own copy: the student (hundreds of MB at a small epoch) and the
-corpus. Distributed by root, so any mirror is as good as another - serve them
-from the Pi itself or a static host.
+needs its own copy: the student (4,213,310,464 bytes at the launch epoch)
+and the corpus. Distributed by root, so any mirror is as good as another -
+serve them from the Pi itself or a static host. On the Pi they are in
+`/var/lib/aperture/epoch/`.
 
 Keys
 ----
