@@ -135,15 +135,19 @@ still open.
 
 **Reaching the network.**
 - *Seeds.* **Mitigated for launch, still open as a DNS seed.** `vSeeds` is
-  still empty; the fixed seed list is empty. The project's seed is the Pi
-  behind a TCP relay: `seed.aperture.institute` is a **DNS-only** CNAME to
-  `tools.moi` (not proxied - a Cloudflare proxy breaks P2P), and the Pi
-  holds a reverse SSH forward `tools.moi:20433 -> 127.0.0.1:9433`
-  (`aperture-seed-tunnel.service`). Peers join with
-  `-addnode=seed.aperture.institute:20433`; a relay forward was verified
-  end-to-end (`inbound: true`) on 2026-12-21. The hostname is not a DNS
-  seeder and does not resolve to port 9433, so it must be published with
-  the port. See "The launch seed node" below.
+  still empty in the `v1.0.0.0` binaries; the fixed seed list is empty. The
+  project's seed is the Pi behind a TCP relay: `seed.aperture.institute` is
+  a **DNS-only** CNAME to `tools.moi` (not proxied - a Cloudflare proxy
+  breaks P2P), and the Pi holds a reverse SSH forward
+  `tools.moi:20433 -> 127.0.0.1:9433` (`aperture-seed-tunnel.service`).
+  Peers join with `-addnode=seed.aperture.institute:20433`; a relay forward
+  was verified end-to-end (`inbound: true`) on 2026-12-21. The relay exposes
+  only 20433 (9433 is firewalled), so the hostname cannot act as a
+  default-port DNS seed. A DNS seed *publisher* now runs at
+  `dnsseed.aperture.institute` (`contrib/seeder/`: the Pi crawls and keeps
+  Cloudflare A records for peers reachable on 9433), but it is empty at
+  launch and the binaries do not query it; it serves the network as public
+  nodes appear. See "The launch seed node" below.
 - *Clock skew.* The node rejects blocks more than two hours ahead; NTP on the
   launch machines. Handled by operations. The genesis is 2026-12-25 00:00
   UTC; a node started before then exits with `genesis block is from the
@@ -205,9 +209,10 @@ What to decide before the date
   (DNS-only CNAME to the `tools.moi` TCP relay, port 20433 -> Pi 9433), run
   on the Pi as a non-validating relay (`-powv3nopanel`). Bootstrap is
   `-addnode=seed.aperture.institute:20433`; the release announcement must
-  include it. A full DNS seeder and a second independent seed remain a
-  launch-checklist gate and are not expected before 2026-12-26 - the launch
-  runs one relay seed.
+  include it. A standard-port DNS seed and a second independent seed remain
+  a launch-checklist gate and are not expected before 2026-12-26 - the
+  launch runs one relay seed. The `dnsseed.aperture.institute` publisher
+  (`contrib/seeder/`) fills in as public 9433 peers appear.
 - **Decided:** the release binaries: a signed Linux x86_64 tarball
   (`aperturecoin-1.0.0.0-x86_64-linux-gnu.tar.gz`, tag `v1.0.0.0`,
   SHA-256

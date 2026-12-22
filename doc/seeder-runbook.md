@@ -12,14 +12,21 @@ Operators must follow [dnsseed-policy.md](dnsseed-policy.md).
 The 2026-12-26 launch
 ---------------------
 
-The launch runs **without a DNS seeder** and with one bootstrap peer:
-`seed.aperture.institute:20433`. It is the Pi behind a third-party TCP relay
-(`tools.moi`, reverse SSH `20433 -> Pi:9433`) and a DNS-only CNAME, not a
-seeder process and not a `vSeeds` entry. New nodes join with
-`-addnode=seed.aperture.institute:20433` until a DNS seeder exists. The Pi
-runs in relay mode (`-powv3nopanel`); it is reachable and relays blocks but
-does not validate the epoch model. The three-independent-seeders gate in
-`doc/launch-checklist.md` is not met by the launch arrangement.
+The launch bootstrap is one peer: `seed.aperture.institute:20433`. It is the
+Pi behind a third-party TCP relay (`tools.moi`, reverse SSH `20433 ->
+Pi:9433`) and a DNS-only CNAME. New nodes join with
+`-addnode=seed.aperture.institute:20433`. The Pi runs in relay mode
+(`-powv3nopanel`); it is reachable and relays blocks but does not validate
+the epoch model.
+
+The project also runs a **DNS seed publisher** at
+`dnsseed.aperture.institute` (`contrib/seeder/`): a crawler on the Pi keeps
+Cloudflare `A` records for peers that accept connections on the default port
+9433. It cannot bootstrap the launch seed itself, because `A` records carry no
+port and the relay exposes only 20433 - so it is empty until other nodes are
+reachable on 9433. It is not a `vSeeds` entry in the `v1.0.0.0` binaries. The
+three-independent-seeders gate in `doc/launch-checklist.md` is still not met:
+there is one project-run publisher, not three independent operators.
 
 Network constants
 -----------------

@@ -19,6 +19,7 @@ Installed on the Pi
 | `aperture-seed-tunnel.service` | `/etc/systemd/system/aperture-seed-tunnel.service` |
 | `aperture.conf` | `/var/lib/aperture/aperture.conf` (owner `aperture`, mode 644) |
 | `tunnel-config.yml` | `/etc/cloudflared/config.yml` |
+| `../seeder/aperture-seeder.service`, `../seeder/aperture-seeder.timer` | `/etc/systemd/system/` (the DNS seed publisher; see `contrib/seeder/README.md`) |
 
 The node binary is `/usr/local/bin/apertured` (arm64 bookworm cross-build of
 tag `v1.0.0.0`, commit `90c10bff0`, with `-powv3nopanel`; SHA-256

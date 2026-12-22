@@ -1,0 +1,10 @@
+[Unit]
+Description=ApertureCoin DNS seed publisher (Cloudflare)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=aperture
+ExecStart=/usr/bin/python3 /usr/local/bin/aperture-seeder.py --once --zone-name=aperture.institute --token-file=/etc/aperture/cloudflare.token --name=dnsseed.aperture.institute --bootstrap=tools.moi
