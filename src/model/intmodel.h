@@ -59,8 +59,20 @@ static constexpr const char* POOL_DECODE = "decoder";
 static constexpr int64_t EXP_MIN = -30;
 static constexpr int64_t EXP_MAX = 9;
 
-int64_t FloorDiv(int64_t a, int64_t b);
-int64_t RDiv(int64_t a, int64_t b);        //!< round half up, b > 0
+inline int64_t FloorDiv(int64_t a, int64_t b)
+{
+    const uint64_t ub = static_cast<uint64_t>(b);
+    if (b > 0 && (ub & (ub - 1)) == 0) return a >> __builtin_ctzll(ub);
+    int64_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) --q;
+    return q;
+}
+inline int64_t RDiv(int64_t a, int64_t b) //!< round half up, b > 0
+{
+    const uint64_t ub = static_cast<uint64_t>(b);
+    if (b > 0 && (ub & (ub - 1)) == 0) return (a + (b >> 1)) >> __builtin_ctzll(ub);
+    return FloorDiv(2 * a + b, 2 * b);
+}
 int64_t ISqrt(int64_t n);                  //!< floor sqrt, 0 <= n < 2^62
 int BitLen(uint64_t x);                   //!< the number of significant bits, 0 for 0
 int64_t AttentionScale(uint32_t head_dim); //!< the integer 1/sqrt(d) in Q16

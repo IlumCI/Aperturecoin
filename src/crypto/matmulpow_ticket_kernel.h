@@ -31,6 +31,7 @@ namespace matmulpow_ticket {
 enum class Backend {
     SCALAR,       //!< portable C++, always available
     AVX512_VNNI,  //!< x86-64 AVX-512 F/BW + VNNI (vpdpbusd), 16-way BLAKE3
+    AVX_VNNI,     //!< x86-64 AVX2 + AVX-VNNI (256-bit vpdpbusd), 8-way BLAKE3
 };
 
 /** Fastest backend this CPU supports. */

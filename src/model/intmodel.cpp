@@ -16,9 +16,82 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <memory>
 #include <thread>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace intmodel {
+
+#if defined(__x86_64__) || defined(__i386__)
+static bool HasAvx2()
+{
+    static const bool has = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2");
+    }();
+    return has;
+}
+// 64-bit dot product of int64 vectors whose values fit signed int32. AVX2
+// VPMULDQ multiplies the low 32 bits of each 64-bit lane to 64-bit products;
+// the integer sums are the scalar definition's, hence bit-identical.
+__attribute__((target("avx2"))) static int64_t DotInt64Avx2(const int64_t* a, const int64_t* b, size_t D)
+{
+    __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+    __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+    size_t d = 0;
+    for (; d + 16 <= D; d += 16) {
+        s0 = _mm256_add_epi64(s0, _mm256_mul_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + d)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + d))));
+        s1 = _mm256_add_epi64(s1, _mm256_mul_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + d + 4)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + d + 4))));
+        s2 = _mm256_add_epi64(s2, _mm256_mul_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + d + 8)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + d + 8))));
+        s3 = _mm256_add_epi64(s3, _mm256_mul_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + d + 12)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + d + 12))));
+    }
+    __m256i sum = _mm256_add_epi64(_mm256_add_epi64(s0, s1), _mm256_add_epi64(s2, s3));
+    __m128i h = _mm_add_epi64(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    int64_t tmp[2];
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(tmp), h);
+    int64_t out = tmp[0] + tmp[1];
+    for (; d < D; ++d) out += a[d] * b[d];
+    return out;
+}
+// The attention-weighted sum of v rows for one query row: out[d] =
+// RDiv(sum_{b<=a} pr[b] * vbase[b * stride + d], ONE). pr and v fit int32.
+__attribute__((target("avx2"))) static void PvRowAvx2(const int64_t* pr, const int64_t* vbase, size_t stride,
+                                                     size_t a, size_t D, int64_t* out)
+{
+    size_t d = 0;
+    for (; d + 16 <= D; d += 16) {
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+        __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+        for (size_t b = 0; b <= a; ++b) {
+            const int64_t* vb = vbase + b * stride + d;
+            const __m256i p = _mm256_set1_epi64x(pr[b]);
+            s0 = _mm256_add_epi64(s0, _mm256_mul_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vb))));
+            s1 = _mm256_add_epi64(s1, _mm256_mul_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vb + 4))));
+            s2 = _mm256_add_epi64(s2, _mm256_mul_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vb + 8))));
+            s3 = _mm256_add_epi64(s3, _mm256_mul_epi32(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vb + 12))));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + d), s0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + d + 4), s1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + d + 8), s2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + d + 12), s3);
+    }
+    for (; d < D; ++d) {
+        int64_t sum = 0;
+        for (size_t b = 0; b <= a; ++b) sum += pr[b] * vbase[b * stride + d];
+        out[d] = sum;
+    }
+    for (size_t k = 0; k < D; ++k) out[k] = RDiv(out[k], ONE);
+}
+#else
+static bool HasAvx2() { return false; }
+#endif
+
 
 int BitLen(uint64_t x)
 {
@@ -243,15 +316,6 @@ void RmsNormRowFwd(int64_t* x, size_t d, const apm::Tensor& g, int64_t& rms_out)
     for (size_t c = 0; c < d; ++c) x[c] = RDiv(x[c] * g.i64(c), rms);
     rms_out = rms;
 }
-
-int64_t FloorDiv(int64_t a, int64_t b)
-{
-    int64_t q = a / b;
-    if ((a % b != 0) && ((a < 0) != (b < 0))) --q;
-    return q;
-}
-
-int64_t RDiv(int64_t a, int64_t b) { return FloorDiv(2 * a + b, 2 * b); }
 
 /**
  * The floor square root, by the digit-by-digit method: the profile has no
@@ -1034,9 +1098,9 @@ void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
                IntModel::Products products)
 {
     const size_t ng = din / GROUP;
-    q.assign(T * din, 0);
-    m.assign(T * ng, 0);
-    for (size_t t = 0; t < T; ++t) {
+    q.resize(T * din);
+    m.resize(T * ng);
+    ParallelFor(T, [&](size_t t) {
         // The activation scale is per tensor (doc/protocol-model-v3.md).
         int64_t mx = 0;
         for (size_t k = 0; k < din; ++k) {
@@ -1047,26 +1111,48 @@ void LinearFwd(const int64_t* in, size_t T, size_t din, size_t dout,
         for (size_t k = 0; k < din; ++k)
             q[t * din + k] = static_cast<int8_t>(RDiv(in[t * din + k] * QMAX, safe));
         for (size_t g = 0; g < ng; ++g) m[t * ng + g] = mx;
-    }
+    });
     // Exact per-group int8 products (SIMD kernel, bit-identical to the scalar definition).
-    std::vector<int32_t> accs(T * dout * ng);
-    if (products) {
-        products(q.data(), op.w, T, din, dout, accs.data());
-    } else {
-        matmulpow_ticket::GemmGroups(matmulpow_ticket::BestBackend(), q.data(), op.w, T, din, dout, accs.data());
+    // Scratch accumulators: the GEMM overwrites every entry, so a reusable
+    // uninitialised buffer avoids an mmap/page-fault/zeroing cycle of up to
+    // 150 MB on every matmul.
+    thread_local std::unique_ptr<int32_t[]> acc_buf;
+    thread_local size_t acc_cap = 0;
+    const size_t acc_n = T * dout * ng;
+    if (acc_n > acc_cap) {
+        acc_buf.reset(new int32_t[acc_n]);
+        acc_cap = acc_n;
     }
-    out.assign(T * dout, 0);
-    for (size_t t = 0; t < T; ++t) {
+    int32_t* accs = acc_buf.get();
+    if (products) {
+        products(q.data(), op.w, T, din, dout, accs);
+    } else {
+        matmulpow_ticket::GemmGroups(matmulpow_ticket::BestBackend(), q.data(), op.w, T, din, dout, accs);
+    }
+    out.resize(T * dout);
+    thread_local std::vector<int64_t> scales_buf;
+    scales_buf.resize(dout);
+    for (size_t o = 0; o < dout; ++o) scales_buf[o] = WeightScale(ws, o);
+    int64_t* const scales = scales_buf.data();
+    // Row-major walk: for one row the accumulators (o, g) and the output are
+    // all contiguous, where the old (o, t) order jumped a whole row of the
+    // 150 MB accumulator for every output channel. Rows are independent, so
+    // they run in parallel: same integers, same order per output element.
+    ParallelFor(T, [&](size_t t) {
+        const int32_t* arow = accs + t * dout * ng;
+        const int64_t* mrow = m.data() + t * ng;
+        int64_t* orow = out.data() + t * dout;
         for (size_t o = 0; o < dout; ++o) {
-            const int64_t s = WeightScale(ws, o);
+            const int64_t s = scales[o];
+            const int32_t* ag = arow + o * ng;
             int64_t y = 0;
             for (size_t g = 0; g < ng; ++g) {
-                const int64_t tt = RDiv(int64_t{accs[(t * dout + o) * ng + g]} * s, int64_t{1} << WS_SHIFT);
-                y += RDiv(tt * m[t * ng + g], QMAX);
+                const int64_t tt = RDiv(int64_t{ag[g]} * s, int64_t{1} << WS_SHIFT);
+                y += RDiv(tt * mrow[g], QMAX);
             }
-            out[t * dout + o] = y;
+            orow[o] = y;
         }
-    }
+    });
 }
 
 /**
@@ -1243,7 +1329,7 @@ struct BackwardCtx {
 };
 
 /** One layer, forward, keeping what the backward pass needs. */
-void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& c)
+void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& c, bool keep)
 {
     const apm::Config& cfg = ctx.model->GetConfig();
     const size_t H = cfg.hidden_size, NH = cfg.num_attention_heads, KV = cfg.num_key_value_heads, D = cfg.head_dim;
@@ -1256,7 +1342,7 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
     // bases have to be right for the layers it does run.
     const uint16_t ffn0 = static_cast<uint16_t>(op0 + (cfg.IsLinearLayer(l) ? 7 : 4));
 
-    c.x = x;
+    if (keep) c.x = x;
     c.h = x;
     c.h_rms.resize(T);
     for (size_t t = 0; t < T; ++t)
@@ -1277,8 +1363,13 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
         DeltaNetCore(*ctx.model, p, T, qp, kp, vp, zp, bp, ap, flat, &c.dn);
         Mat o;
         LinearFwd(flat.data(), T, VD, H, (*ctx.ops)[op0 + 6], *(*ctx.scales)[op0 + 6], c.dn.o_q, c.dn.o_m, o, ctx.products);
-        c.x1.assign(T * H, 0);
-        for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+        if (keep) {
+            c.x1.assign(T * H, 0);
+            for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+        } else {
+            for (size_t i = 0; i < T * H; ++i) x[i] += o[i];
+            c.h2 = x;
+        }
     } else {
     Mat q, k, v;
     LinearFwd(c.h.data(), T, H, NH * D, (*ctx.ops)[op0 + 0], *(*ctx.scales)[op0 + 0], c.q_q, c.m_q, q, ctx.products);
@@ -1287,24 +1378,9 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
 
     // The normed q and k: the projections, normalized per head when the
     // model has the norm (some do not - Nanbeige is Llama-shaped).
-    c.qn.assign(q.begin(), q.end());
-    c.kn.assign(k.begin(), k.end());
-    c.qn_rms.resize(T * NH, 0);
-    c.kn_rms.resize(T * KV, 0);
-    if (cfg.qk_norm) {
-        for (size_t t = 0; t < T; ++t) {
-            for (size_t hh = 0; hh < NH; ++hh)
-                RmsNormRowFwd(&c.qn[(t * NH + hh) * D], D, *ctx.model->Get(p + "q_norm"), c.qn_rms[t * NH + hh]);
-            for (size_t kk = 0; kk < KV; ++kk)
-                RmsNormRowFwd(&c.kn[(t * KV + kk) * D], D, *ctx.model->Get(p + "k_norm"), c.kn_rms[t * KV + kk]);
-        }
-    }
-
     const apm::Tensor& rc = *ctx.model->Get("rope.cos");
     const apm::Tensor& rs = *ctx.model->Get("rope.sin");
     const size_t half = D / 2;
-    c.qr = c.qn;
-    c.kr = c.kn;
     auto rope = [&](Mat& z, size_t heads) {
         for (size_t t = 0; t < T; ++t) {
             for (size_t h = 0; h < heads; ++h) {
@@ -1318,20 +1394,95 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
             }
         }
     };
-    rope(c.qr, NH);
-    rope(c.kr, KV);
+    Mat qr_local, kr_local;
+    if (keep) {
+        c.qn.assign(q.begin(), q.end());
+        c.kn.assign(k.begin(), k.end());
+        c.qn_rms.resize(T * NH, 0);
+        c.kn_rms.resize(T * KV, 0);
+        if (cfg.qk_norm) {
+            for (size_t t = 0; t < T; ++t) {
+                for (size_t hh = 0; hh < NH; ++hh)
+                    RmsNormRowFwd(&c.qn[(t * NH + hh) * D], D, *ctx.model->Get(p + "q_norm"), c.qn_rms[t * NH + hh]);
+                for (size_t kk = 0; kk < KV; ++kk)
+                    RmsNormRowFwd(&c.kn[(t * KV + kk) * D], D, *ctx.model->Get(p + "k_norm"), c.kn_rms[t * KV + kk]);
+            }
+        }
+        c.qr = c.qn;
+        c.kr = c.kn;
+        rope(c.qr, NH);
+        rope(c.kr, KV);
+    } else {
+        qr_local = std::move(q);
+        kr_local = std::move(k);
+        if (cfg.qk_norm) {
+            std::vector<int64_t> rr(std::max(NH, KV), 0);
+            for (size_t t = 0; t < T; ++t) {
+                for (size_t hh = 0; hh < NH; ++hh)
+                    RmsNormRowFwd(&qr_local[(t * NH + hh) * D], D, *ctx.model->Get(p + "q_norm"), rr[hh]);
+                for (size_t kk = 0; kk < KV; ++kk)
+                    RmsNormRowFwd(&kr_local[(t * KV + kk) * D], D, *ctx.model->Get(p + "k_norm"), rr[kk]);
+            }
+        }
+        rope(qr_local, NH);
+        rope(kr_local, KV);
+    }
+    const Mat& qr = keep ? c.qr : qr_local;
+    const Mat& kr = keep ? c.kr : kr_local;
 
-    c.pr.assign(NH * T * T, 0);
-    c.v = v;
-    c.att.assign(T * NH * D, 0);
-    for (size_t hh = 0; hh < NH; ++hh) {
+    if (keep) {
+        c.pr.assign(NH * T * T, 0);
+        c.v = v;
+    }
+    if (keep || (D % 8) != 0) c.att.assign(T * NH * D, 0);
+    else c.att.resize(T * NH * D);
+    std::vector<int64_t> qmax(NH, 0), kmax(KV, 0), vmax(KV, 0);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t hh = 0; hh < NH; ++hh)
+            for (size_t d = 0; d < D; ++d) {
+                const int64_t x = qr[(t * NH + hh) * D + d];
+                qmax[hh] = std::max(qmax[hh], x < 0 ? -x : x);
+            }
+        for (size_t kk = 0; kk < KV; ++kk) {
+            for (size_t d = 0; d < D; ++d) {
+                const int64_t kx = kr[(t * KV + kk) * D + d];
+                const int64_t vx = v[(t * KV + kk) * D + d];
+                kmax[kk] = std::max(kmax[kk], kx < 0 ? -kx : kx);
+                vmax[kk] = std::max(vmax[kk], vx < 0 ? -vx : vx);
+            }
+        }
+    }
+    const bool can_simd = HasAvx2();
+    // Heads are independent and write disjoint slices of c.pr and c.att:
+    // run them in parallel, bit-identical to the sequential order.
+    ParallelFor(NH, [&](size_t hh) {
         const size_t kv = hh / (NH / KV);
         std::vector<int64_t> sc(T), pr(T);
+        const bool dot_fast = can_simd && qmax[hh] <= INT32_MAX && kmax[kv] <= INT32_MAX &&
+            (static_cast<__int128>(qmax[hh]) * kmax[kv] * static_cast<__int128>(D) <= INT64_MAX);
+        const bool pv_fast = can_simd && vmax[kv] <= INT32_MAX &&
+            (static_cast<__int128>(ONE) * vmax[kv] * static_cast<__int128>(T) <= INT64_MAX);
         for (size_t a = 0; a < T; ++a) {
             int64_t mx = INT64_MIN;
+            const int64_t* const qa = &qr[(a * NH + hh) * D];
             for (size_t b = 0; b <= a; ++b) {
-                int64_t dot = 0;
-                for (size_t d = 0; d < D; ++d) dot += c.qr[(a * NH + hh) * D + d] * c.kr[(b * KV + kv) * D + d];
+                const int64_t* const kb = &kr[(b * KV + kv) * D];
+                int64_t dot;
+                if (dot_fast) {
+                    dot = DotInt64Avx2(qa, kb, D);
+                } else {
+                    // Eight independent partial sums: the scalar definition's
+                    // int64 sum is associative while it fits, and the dependency
+                    // chain of one accumulator made this loop four times slower.
+                    int64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+                    for (size_t d = 0; d < D; d += 8) {
+                        d0 += qa[d + 0] * kb[d + 0]; d1 += qa[d + 1] * kb[d + 1];
+                        d2 += qa[d + 2] * kb[d + 2]; d3 += qa[d + 3] * kb[d + 3];
+                        d4 += qa[d + 4] * kb[d + 4]; d5 += qa[d + 5] * kb[d + 5];
+                        d6 += qa[d + 6] * kb[d + 6]; d7 += qa[d + 7] * kb[d + 7];
+                    }
+                    dot = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+                }
                 sc[b] = RDiv(RDiv(dot, ONE) * ctx.isq, ONE);
                 mx = std::max(mx, sc[b]);
             }
@@ -1342,22 +1493,36 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
             }
             for (size_t b = 0; b <= a; ++b) pr[b] = RDiv(pr[b] * ONE, tot);
             for (size_t b = a + 1; b < T; ++b) pr[b] = 0;
-            for (size_t b = 0; b < T; ++b) c.pr[(hh * T + a) * T + b] = pr[b];
-            for (size_t d = 0; d < D; ++d) {
-                int64_t acc = 0;
-                for (size_t b = 0; b <= a; ++b) acc += pr[b] * v[(b * KV + kv) * D + d];
-                c.att[(a * NH + hh) * D + d] = RDiv(acc, ONE);
+            if (keep) for (size_t b = 0; b < T; ++b) c.pr[(hh * T + a) * T + b] = pr[b];
+            if (pv_fast) {
+                PvRowAvx2(pr.data(), v.data() + kv * D, KV * D, a, D, &c.att[(a * NH + hh) * D]);
+            } else {
+                for (size_t d = 0; d < D; d += 8) {
+                    int64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+                    for (size_t b = 0; b <= a; ++b) {
+                        const int64_t pb = pr[b];
+                        const int64_t* const vb = &v[(b * KV + kv) * D + d];
+                        a0 += pb * vb[0]; a1 += pb * vb[1]; a2 += pb * vb[2]; a3 += pb * vb[3];
+                        a4 += pb * vb[4]; a5 += pb * vb[5]; a6 += pb * vb[6]; a7 += pb * vb[7];
+                    }
+                    int64_t* const oa = &c.att[(a * NH + hh) * D + d];
+                    oa[0] = RDiv(a0, ONE); oa[1] = RDiv(a1, ONE); oa[2] = RDiv(a2, ONE); oa[3] = RDiv(a3, ONE);
+                    oa[4] = RDiv(a4, ONE); oa[5] = RDiv(a5, ONE); oa[6] = RDiv(a6, ONE); oa[7] = RDiv(a7, ONE);
+                }
             }
         }
-    }
-
+    });
     Mat o;
     LinearFwd(c.att.data(), T, NH * D, H, (*ctx.ops)[op0 + 3], *(*ctx.scales)[op0 + 3], c.o_q, c.o_m, o, ctx.products);
-    c.x1.assign(T * H, 0);
-    for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+    if (keep) {
+        c.x1.assign(T * H, 0);
+        for (size_t i = 0; i < T * H; ++i) c.x1[i] = c.x[i] + o[i];
+    } else {
+        for (size_t i = 0; i < T * H; ++i) x[i] += o[i];
+    }
     }
 
-    c.h2 = c.x1;
+    c.h2 = keep ? c.x1 : x;
     c.h2_rms.resize(T);
     for (size_t t = 0; t < T; ++t)
         RmsNormRowFwd(&c.h2[t * H], H, *ctx.model->Get(p + "post_norm"), c.h2_rms[t]);
@@ -1421,23 +1586,35 @@ void LayerFwd(const BackwardCtx& ctx, uint32_t l, Mat& x, size_t T, LayerCache& 
             for (size_t t = 0; t < T; ++t)
                 for (size_t z = 0; z < H; ++z) mixed[t * H + z] += RDiv(c.sh_dn[t * H + z] * c.sh_gate_weight[t], ONE);
         }
-        x.assign(T * H, 0);
-        for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + mixed[i];
+        if (keep) {
+            x.assign(T * H, 0);
+            for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + mixed[i];
+        } else {
+            for (size_t i = 0; i < T * H; ++i) x[i] += mixed[i];
+        }
         return;
     }
 
     Mat g, u;
     LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[ffn0 + 0], *(*ctx.scales)[ffn0 + 0], c.g_q, c.g_m, g, ctx.products);
     LinearFwd(c.h2.data(), T, H, FF, (*ctx.ops)[ffn0 + 1], *(*ctx.scales)[ffn0 + 1], c.u_q, c.u_m, u, ctx.products);
-    c.g = g;
-    c.u = u;
-    c.gu.assign(T * FF, 0);
-    for (size_t i = 0; i < T * FF; ++i) c.gu[i] = RDiv(Silu(g[i]) * u[i], ONE);
+    if (keep) {
+        c.g = g;
+        c.u = u;
+    }
+    Mat gu_local;
+    Mat& gu = keep ? c.gu : gu_local;
+    gu.resize(T * FF);
+    for (size_t i = 0; i < T * FF; ++i) gu[i] = RDiv(Silu(g[i]) * u[i], ONE);
 
     Mat dn;
-    LinearFwd(c.gu.data(), T, FF, H, (*ctx.ops)[ffn0 + 2], *(*ctx.scales)[ffn0 + 2], c.dn_q, c.dn_m, dn, ctx.products);
-    x.assign(T * H, 0);
-    for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + dn[i];
+    LinearFwd(gu.data(), T, FF, H, (*ctx.ops)[ffn0 + 2], *(*ctx.scales)[ffn0 + 2], c.dn_q, c.dn_m, dn, ctx.products);
+    if (keep) {
+        x.assign(T * H, 0);
+        for (size_t i = 0; i < T * H; ++i) x[i] = c.x1[i] + dn[i];
+    } else {
+        for (size_t i = 0; i < T * H; ++i) x[i] += dn[i];
+    }
 }
 
 /** One layer, backward. dx is updated in place; the raw gradients are added. */
@@ -1797,7 +1974,8 @@ void LayerBwd(const BackwardCtx& ctx, uint32_t l, Mat& dx, size_t T, const Layer
  * implementations of the forward would be two things that could drift.
  */
 bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCache>& caches,
-                  std::vector<OpTrace>* trace, bool keep_caches)
+                  std::vector<OpTrace>* trace, bool keep_caches,
+                  const std::vector<uint32_t>* boundaries = nullptr, std::vector<Mat>* blocks = nullptr)
 {
     const apm::Config& cfg = ctx.model->GetConfig();
     const size_t H = cfg.hidden_size, QD = cfg.num_attention_heads * cfg.head_dim,
@@ -1808,14 +1986,26 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
     // layer's trace is cut immediately after it.
     if (keep_caches) caches.assign(size_t{cfg.num_loops} * cfg.num_hidden_layers, LayerCache{});
     const size_t trace_start = trace ? trace->size() : 0;
+    LayerCache scratch;
     for (uint32_t loop = 0; loop < cfg.num_loops; ++loop) {
         // The trace keeps the last pass's activation per op (doc/loops.md):
         // the second pass is computed from the first's output, so it proves it.
         if (trace) trace->resize(trace_start);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
-        LayerCache scratch;
         LayerCache& cache = keep_caches ? caches[size_t{loop} * cfg.num_hidden_layers + l] : scratch;
-        LayerFwd(ctx, l, x, P, cache);
+        // A boundary's state is the x entering that layer on the first pass;
+        // saving only those rows avoids keeping every layer's cache (several
+        // GB on a real model) just to read a handful of boundary blocks.
+        if (blocks && boundaries && loop == 0) {
+            for (size_t bi = 0; bi < boundaries->size(); ++bi) {
+                if ((*boundaries)[bi] == l) {
+                    if (blocks->size() < boundaries->size()) blocks->resize(boundaries->size());
+                    (*blocks)[bi] = x;
+                    break;
+                }
+            }
+        }
+        LayerFwd(ctx, l, x, P, cache, keep_caches);
         if (!trace) continue;
         const LayerCache& c = cache;
         const uint16_t op0 = IntModel::LayerOpBase(cfg, l);
@@ -1850,6 +2040,14 @@ bool TrainForward(const BackwardCtx& ctx, Mat& x, size_t P, std::vector<LayerCac
             for (size_t t = 0; t < P; ++t) RmsNormRow(&x[t * H], H, gain);
         }
     }
+    if (blocks && boundaries) {
+        for (size_t bi = 0; bi < boundaries->size(); ++bi) {
+            if ((*boundaries)[bi] == cfg.num_hidden_layers) {
+                if (blocks->size() < boundaries->size()) blocks->resize(boundaries->size());
+                (*blocks)[bi] = x;
+            }
+        }
+    }
     return true;
 }
 
@@ -1878,7 +2076,7 @@ std::map<std::string, std::vector<int64_t>> IntModel::LayerBackward(uint32_t l, 
     }
     LayerCache cache;
     Mat xf = x;
-    LayerFwd(ctx, l, xf, T, cache);
+    LayerFwd(ctx, l, xf, T, cache, true);
     std::vector<RawGrad> raw;
     dx = dx_in;
     LayerBwd(ctx, l, dx, T, cache, raw);
@@ -1971,18 +2169,8 @@ bool IntModel::TrainingTrace(const std::vector<uint32_t>& ids, std::vector<OpTra
 
     Mat x = Tokens(ids_f);
     std::vector<LayerCache> caches;
-    TrainForward(ctx, x, P, caches, &trace, /*keep_caches=*/true);
-    // The state entering layer b is the layer cache's input, and the state
-    // after the last layer is the forward's own x. Both are the same numbers
-    // the trace was cut from, so a boundary and a panel cannot disagree.
-    blocks.reserve(boundaries.size());
-    for (uint32_t b : boundaries) {
-        if (b == c.num_hidden_layers) {
-            blocks.push_back(x);
-        } else {
-            blocks.push_back(caches[b].x);
-        }
-    }
+    blocks.clear();
+    TrainForward(ctx, x, P, caches, &trace, /*keep_caches=*/false, &boundaries, &blocks);
     return true;
 }
 
@@ -2026,7 +2214,7 @@ bool IntModel::Backprop(const std::vector<uint32_t>& ids, const std::vector<uint
     std::vector<std::vector<int64_t>> mid_rms;
     for (uint32_t loop = 0; loop < c.num_loops; ++loop) {
         for (uint32_t l = 0; l < c.num_hidden_layers; ++l) {
-            LayerFwd(ctx, l, x, P, caches[size_t{loop} * c.num_hidden_layers + l]);
+            LayerFwd(ctx, l, x, P, caches[size_t{loop} * c.num_hidden_layers + l], true);
         }
         if (loop + 1 < c.num_loops && !c.skip_loop_final_norm) {
             mid_x.push_back(x);

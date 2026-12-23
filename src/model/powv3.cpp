@@ -299,6 +299,15 @@ bool PoWBatchForward(const IntModel& model, const PoWBatch& batch, BatchTrace& t
     std::vector<unsigned int> rows(nops, 0);
     std::vector<unsigned int> din(nops, 0);
 
+    // The dense model's traces all have rows = sequence positions, so the
+    // final size of every per-op activation buffer is known up front. Reserve
+    // it once: the old geometric growth kept a second, nearly full copy of
+    // the multi-GB trace alive while the batch was aggregated.
+    size_t total_positions = 0;
+    for (const PoWBatchEntry& e : batch.entries) {
+        if (e.ids.size() > 1) total_positions += e.ids.size() - 1;
+    }
+    bool reserved = false;
     for (const PoWBatchEntry& e : batch.entries) {
         std::vector<OpTrace> one;
         if (boundaries.empty()) {
@@ -331,6 +340,20 @@ bool PoWBatchForward(const IntModel& model, const PoWBatch& batch, BatchTrace& t
         if (one.size() != nops) {
             error = "the training forward pass gave the wrong number of ops";
             return false;
+        }
+        if (!reserved) {
+            bool fixed_rows = true;
+            for (size_t i = 0; i < nops; ++i) {
+                if (one[i].rows != e.ids.size() - 1 ||
+                    one[i].q.size() != static_cast<size_t>(one[i].rows) * one[i].d_in) {
+                    fixed_rows = false;
+                    break;
+                }
+            }
+            if (fixed_rows) {
+                for (size_t i = 0; i < nops; ++i) q[i].reserve(total_positions * one[i].d_in);
+            }
+            reserved = true;
         }
         for (size_t i = 0; i < nops; ++i) {
             if (din[i] == 0) {

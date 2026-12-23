@@ -24,6 +24,7 @@ std::vector<Backend> Backends()
 {
     std::vector<Backend> out{Backend::SCALAR};
     if (BackendAvailable(Backend::AVX512_VNNI)) out.push_back(Backend::AVX512_VNNI);
+    if (BackendAvailable(Backend::AVX_VNNI)) out.push_back(Backend::AVX_VNNI);
     return out;
 }
 
