@@ -145,3 +145,22 @@ matrix-multiplication proof of work and the Komargodski-Weinstein construction
 it extends.
 
 The software is provided as is, without warranty of any kind.
+
+ApertureCoin Core 1.0.0.1
+=========================
+
+A bit-identical mining performance and memory fix on top of v1.0.0.0, released
+before the 2026-12-24 12:00 UTC freeze. Consensus, genesis and the v1.0.0.0
+tag are unchanged; the fix is out of consensus.
+
+- AVX-VNNI backend for the ticket kernel (dispatch: AVX-512 VNNI, then
+  AVX-VNNI, then scalar), all outputs verified bit-identical to scalar.
+- Inlined power-of-two FloorDiv/RDiv; boundary-block capture without retaining
+  per-layer caches.
+- Peak anonymous memory on the mainnet forward benchmark: ~1.9 GiB (down from
+  ~2.1 GiB); template forward ~164 s on a 16-thread laptop (down from ~170 s).
+
+Linux x86_64 tarball: `aperturecoin-1.0.0.1-x86_64-linux-gnu.tar.gz`, SHA-256
+`cb81883df12ae3c84590669d057eb3572eead5466c52639350622ef1e7ebc487`,
+tag `v1.0.0.1`, release key
+`D55B36EA18B58C0470B1134A9F6CFEB899DB391C`.
