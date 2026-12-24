@@ -39,7 +39,11 @@ repository:
 
 Linux x86_64 binaries, `SHA256SUMS` / `SHA256SUMS.asc` and `BUILD-INFO.txt`
 are attached to the
-[`v1.0.0.0` release](https://github.com/IlumCI/Aperturecoin/releases/tag/v1.0.0.0).
+[`v1.0.0.1` release](https://github.com/IlumCI/Aperturecoin/releases/tag/v1.0.0.1)
+(`aperturecoin-1.0.0.1-x86_64-linux-gnu.tar.gz`, SHA-256
+`cb81883df12ae3c84590669d057eb3572eead5466c52639350622ef1e7ebc487`), the
+bit-identical mining performance/memory fix on top of `v1.0.0.0` (tag
+`v1.0.0.0` is unchanged and remains the consensus/genesis release).
 The tarball bundles its ELF loader and runtime libraries, so it runs on stock
 Debian/Ubuntu/Fedora systems without matching the build host's libraries.
 Verify the checksums against the release signing key in

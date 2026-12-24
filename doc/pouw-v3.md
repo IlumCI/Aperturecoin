@@ -903,11 +903,13 @@ Implementation plan
 1. **The profile.** `doc/protocol-model-v3.md`: the dense-code architecture,
    the backward pass, the fixed-point optimizer, and the determinism rules.
    Python reference in `contrib/aperture-model/`, C++ in `src/model/`, golden
-   vectors shared between them, as `protocolmodel_tests` already does for the
-   forward pass.
+   vectors shared between them. **Implemented in both languages for the
+   forward, backward and optimizer paths**; the `protocolmodel_tests` suite
+   checks agreement.
 2. **The backward pass and optimizer**, bit-exact and reproducible across
-   CPU (AVX-512 VNNI) and GPU (int8 tensor cores). The cross-hardware
-   equality test is part of the deliverable, not a follow-up.
+   CPU (AVX-512 VNNI) and GPU (int8 tensor cores). The CPU implementations and
+   golden vectors are implemented; the cross-hardware GPU equality test is
+   still part of the deliverable.
 3. **Tickets over a training step.** The kernel keeps the machinery's
    structure: one nonce runs entirely on the device, and every ticket is
    bit-identical to the CPU reference.
@@ -929,8 +931,11 @@ Implementation plan
 Open items
 ----------
 
-- **The backward pass does not exist.** This is the largest risk in the
-  document. The int8 profile is forward-only today.
+- **The backward pass and optimizer exist in the int-v1 profile but are not
+  ticketed or wired into the launch chain.** The launch epoch runs the
+  forward proof-of-work path only; ticketing a training step, sampled
+  re-execution and the round/settlement path remain unbuilt
+  (`doc/protocol-model-v3.md` records the implemented profile arithmetic).
 - **The pinned model's size and quality are unproven together.** A dense model
   of at most 0.5B parameters distilled from a much larger teacher may not be
   worth using for code. The activation rule does not care about the absolute

@@ -118,6 +118,19 @@ still open.
   mining path (`getblocktemplate`) did not finish within 10 minutes. The
   validation path is structurally lighter than mining, but neither machine
   finishes in blocks.
+  *The v1.0.0.1 fix and the launch numbers* (measured 2026-12-23/24 on the
+  16-thread x86 laptop, 15 GB RAM): trace-only forward passes, AVX-VNNI
+  ticket kernels with AVX-512 VNNI dispatch, SIMD GEMM, inlined power-of-two
+  floor/div and parallel quantize/dequantize, all bit-identical to the scalar
+  reference. Mainnet `getblocktemplate`: **163.8 s** template forward, peak
+  RSS **5,951 MiB**, peak anonymous **1,919 MiB**. Full block generation
+  (`generatetoaddress 1`): **313.4 s**, peak RSS **7,538 MiB**, peak
+  anonymous **3,507 MiB**. This is a launch performance risk, not a
+  correctness gap: the forward pass (~164 s) exceeds the 120 s target
+  interval on one laptop, so early block intervals will be bound by the
+  forward until ASERT adjusts difficulty or faster hardware joins. The
+  release artifact is `aperturecoin-1.0.0.1-x86_64-linux-gnu.tar.gz`
+  (SHA-256 `cb81883df12ae3c84590669d057eb3572eead5466c52639350622ef1e7ebc487`).
   *What the launch does about it.* Miners and full validating nodes run the
   normal check and are the validators of the chain. The always-on Pi acts
   as a **seed/relay**: `-powv3nopanel=1` in
@@ -228,9 +241,15 @@ What to decide before the date
   slim, Ubuntu 22.04/24.04 and Fedora 40. This is a single signed build, not
   Guix or multi-builder. The arm64 binary for the Pi was built separately from
   the same tag in a bookworm cross-build container and is not part of the
-  signed release tarball.
-- **Open:** the block-rate benchmark on mining hardware; whether it changes
-  the launch machines (miners; the Pi is a relay and does not validate).
+  signed release tarball. On 2026-12-23 the bit-identical mining fix was
+  released as `v1.0.0.1`
+  (`aperturecoin-1.0.0.1-x86_64-linux-gnu.tar.gz`, SHA-256
+  `cb81883df12ae3c84590669d057eb3572eead5466c52639350622ef1e7ebc487`, commit
+  `a9b6beef7`); `v1.0.0.0` and the Pi's arm64 binary remain unchanged and the
+  consensus rules are identical. The laptop benchmark above is complete; a
+  GPU end-to-end block-rate benchmark remains open.
+- **Open:** the block-rate benchmark on GPU mining hardware (the CPU laptop
+  numbers above are measured; the Pi is a relay and does not validate).
 - **Decided:** the epoch's roots (set), the treasury script (the development
   fund's), the genesis (re-mined for the window), the launch without the
   epoch's automatic advance (the first upgrade, and the release notes must
@@ -285,8 +304,11 @@ Operational checklist
       and polls every second in the final minute; the seed relay path was
       verified end-to-end through `seed.aperture.institute:20433`; NTP is
       synchronized; no operator access is needed before or after genesis.
-- [ ] The block-rate benchmark on the mining machines (end-to-end block
-      production on GPU, not just the ticket self-test).
+- [x] CPU end-to-end block-rate benchmark on the 16-thread laptop with
+      `v1.0.0.1` (2026-12-23/24): `getblocktemplate` 163.8 s, peak RSS
+      5,951 MiB / anon 1,919 MiB; `generatetoaddress 1` 313.4 s, peak RSS
+      7,538 MiB / anon 3,507 MiB. [ ] GPU end-to-end block-rate benchmark
+      (not just the ticket self-test) remains open.
 - [x] The release test suite on `v1.0.0.0` (2026-12-22): the C++ unit suite
       547/548 passed (1 known warning, 7,110,977 assertions), the Python
       model tests 133 passed, `gpu_selftest` passed on the RTX 3050
